@@ -150,7 +150,10 @@ class TestSettings(V2Base):
     def test_defaults_and_update(self):
         self.assertEqual(self.assistant.settings(),
                          {"ollama_url": DEFAULT_OLLAMA_URL,
-                          "ollama_model": DEFAULT_OLLAMA_MODEL})
+                          "ollama_model": DEFAULT_OLLAMA_MODEL,
+                          "ollama_model_fast": "", "ollama_model_write": "",
+                          "ollama_model_vision": "", "ollama_timeout": "300",
+                          "ollama_last_error": ""})
         updated = self.assistant.update_settings(
             self.emperor, "http://127.0.0.1:11434/", "qwen2.5:7b")
         self.assertEqual(updated["ollama_url"], "http://127.0.0.1:11434")
@@ -194,7 +197,7 @@ class TestMigrationV1ToV2(unittest.TestCase):
             conn.close()
 
             db = Database(path)  # migration schéma v2 -> v3
-            self.assertEqual(db.schema_version(), 4)
+            self.assertEqual(db.schema_version(), 5)
             identity = IdentityService(db)
             user, _token = identity.authenticate("empereur", PASSWORD)
             self.assertTrue(user.intro_enabled)  # défaut v2.0
@@ -207,7 +210,7 @@ class TestMigrationV1ToV2(unittest.TestCase):
             self.assertEqual(result["source"], "systeme")
             # Réouverture : idempotent, historique conservé.
             db2 = Database(path)
-            self.assertEqual(db2.schema_version(), 4)
+            self.assertEqual(db2.schema_version(), 5)
             self.assertEqual(
                 db2.query_one("SELECT COUNT(*) AS n FROM chat_messages")["n"], 2)
 

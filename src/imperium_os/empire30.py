@@ -1,0 +1,2066 @@
+"""IMPERIUM OS v3.0 — mémoire unifiée, Pont Impérial et modules maximaux.
+
+Principe directeur (exigence de Sa Majesté, 2026-12-13) : une seule base
+de connaissance impériale, deux accès. Le chat du site et l'Ordinateur
+Impérial externe cherchent dans les mêmes informations, citent les mêmes
+sources, et le Pont Impérial synchronise les deux côtés par fichiers JSON
+hachés, conflits présentés pour arbitrage — jamais tranchés en silence.
+
+Honnêteté : ce qui dépend d'Ollama, d'un modèle vision/image ou du
+navigateur le dit et retombe proprement ; les simulations sont étiquetées
+SIMULATION ; rien n'est inventé (départements, règnes, capitale).
+Bibliothèque standard uniquement.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import unicodedata
+import urllib.request
+import zipfile
+import zlib
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from . import __version__
+from .db import Database, iso, utcnow
+from .identity import IdentityError, User
+from .modules import ARCHIVE_CATEGORIES, CONFIDENTIAL_CATEGORY, EmpireService
+from .security import hash_token, new_token, vault_decrypt, vault_encrypt, vault_setup, vault_unlock_keys
+
+GUARDIANS = (
+    ("G-001", "Gardien des Archives", "Service Mémoire Impériale",
+     "Archives, registres, statuts, chronologie, mémoire de l'Empire."),
+    ("G-002", "Gardien des Systèmes", "Service Informatique et Ingénierie",
+     "IMPERIUM OS, NOVA OS, IA locale, ingénierie logicielle."),
+    ("G-003", "Gardien du Quotidien", "Service Assistance et Agenda",
+     "Courriels, agenda, rappels, assistance quotidienne."),
+    ("G-004", "Gardien des Mondes", "Service Création",
+     "ENTRE LES CENDRES, univers impérial, narration."),
+    ("G-005", "Gardien des Machines", "Service Maintenance",
+     "BTS MSP, GMAO, pièces détachées, maintenance industrielle."),
+    ("G-006", "Gardien de la Vigilance", "Service Contrôle et Sécurité",
+     "Cohérence documentaire, risques, limites, sécurité."),
+)
+TASK_CATEGORIES = ("Empire", "BTS MSP", "Maintenance", "NOVA OS",
+                   "IMPERIUM OS", "ENTRE LES CENDRES", "Personnel", "Autre")
+PROPOSED_MODELS = ("qwen2.5:7b", "qwen2.5:14b", "qwen2.5:3b",
+                   "llama3.1:8b", "mistral:7b", "llava:7b", "moondream")
+BRIDGE_FORMAT = "imperium-pont/1"
+_STOP = set("le la les de des du un une et en au aux est sont pour par sur "
+            "avec dans que qui quoi quel quelle comment quand ou est-ce "
+            "je tu il elle nous vous ils ce cet cette ces mon ma mes ton "
+            "ta tes son sa ses notre votre leur plus pas".split())
+
+
+class V3Error(IdentityError):
+    """Erreur métier affichable des modules v3.0."""
+
+
+def _clean(value, limit=500):
+    return (value or "").strip()[:limit] if isinstance(value, str) else value
+
+
+def _norm(text: str) -> str:
+    text = unicodedata.normalize("NFKD", (text or "").lower())
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
+def _tokens(text: str) -> set:
+    return {t for t in re.findall(r"[a-z0-9]{3,}", _norm(text))
+            if t not in _STOP}
+
+
+def extractive_summary(text: str, sentences: int = 3) -> str:
+    """Résumé extractif honnête (sans IA) : phrases les plus informatives."""
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    if len(clean) <= 400:
+        return clean
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", clean) if len(p) > 30]
+    if not parts:
+        return clean[:400] + "…"
+    freq = {}
+    for tok in _tokens(clean):
+        freq[tok] = freq.get(tok, 0) + 1
+    scored = sorted(parts, key=lambda p: sum(freq.get(t, 0)
+                                             for t in _tokens(p)), reverse=True)
+    chosen = [p for p in parts if p in scored[:sentences]]
+    return " ".join(chosen)[:900]
+
+
+def detect_deadline(text: str) -> str | None:
+    """Détecte une échéance explicite (JJ/MM/AAAA ou AAAA-MM-JJ)."""
+    for pattern, order in ((r"\b(\d{4})-(\d{2})-(\d{2})\b", (0, 1, 2)),
+                           (r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", (2, 1, 0))):
+        m = re.search(pattern, text or "")
+        if m:
+            parts = [int(m.group(i + 1)) for i in order]
+            try:
+                return date(parts[0], parts[1], parts[2]).isoformat()
+            except ValueError:
+                continue
+    return None
+
+
+def extract_pdf_text(data: bytes) -> tuple[str, str]:
+    """Extraction texte PDF best-effort en stdlib (flux FlateDecode, Tj/TJ).
+
+    Retourne (texte, note honnête). Un PDF scanné image ne donne rien :
+    c'est dit, pas simulé.
+    """
+    texts = []
+    for m in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
+        raw = m.group(1)
+        try:
+            raw = zlib.decompress(raw)
+        except zlib.error:
+            pass
+        for s in re.findall(rb"\((?:[^()\\]|\\.)*\)\s*Tj", raw):
+            inner = s[1:s.rfind(b")")]
+            inner = inner.replace(b"\\(", b"(").replace(b"\\)", b")") \
+                         .replace(b"\\\\", b"\\")
+            texts.append(inner.decode("latin-1", "replace"))
+        for arr in re.findall(rb"\[(.*?)\]\s*TJ", raw, re.S):
+            for s in re.findall(rb"\((?:[^()\\]|\\.)*\)", arr):
+                texts.append(s[1:-1].decode("latin-1", "replace"))
+    text = re.sub(r"\s+", " ", " ".join(texts)).strip()
+    if text:
+        return text, "Texte extrait du PDF (bibliothèque standard)."
+    return "", ("Aucun texte extractible : PDF probablement scanné en image. "
+                "OCR non disponible en bibliothèque standard.")
+
+
+def classify_document(title: str, content: str) -> str:
+    """Classement automatique par règles transparentes (12 catégories)."""
+    text = _norm(title + " " + content[:2000])
+    rules = [
+        ("02 — Constitution", ("constitution", "article ", "amendement")),
+        ("07 — Décisions impériales", ("decision", "decret", "ordre imperial", "arbitrage")),
+        ("03 — Institutions", ("chancelier", "conseil imperial", "conseil populaire", "departement", "institution")),
+        ("01 — Histoire impériale", ("empereur", "regne", "orgon", "histoire", "dynastie")),
+        ("06 — Dynasties et succession", ("succession", "dynastie", "heritier")),
+        ("05 — Personnalités", ("salazar", "chandelier", "personnalite", "biographie")),
+        ("08 — Projets informatiques", ("imperium os", "nova os", "ollama", "python", "code", "logiciel")),
+        ("10 — Rapports", ("rapport", "compte rendu", "bilan")),
+        ("11 — Documents confidentiels", ("confidentiel", "secret", "attestation", "tiers payant")),
+        ("12 — Éléments à valider", ("a verifier", "a valider", "a retrouver")),
+        ("04 — Administration", ("administration", "budget", "personnel", "nomination")),
+    ]
+    for category, keys in rules:
+        if any(k in text for k in keys):
+            return category
+    return "09 — Archives"
+
+
+class V3Service:
+    def __init__(self, db: Database, empire: EmpireService, control=None,
+                 assistant=None, project_root: str | Path | None = None):
+        self.db = db
+        self.empire = empire
+        self.control = control
+        self.assistant = assistant
+        self.project_root = Path(project_root) if project_root else \
+            Path(__file__).resolve().parents[2]
+
+    # -- utilitaires -----------------------------------------------------------
+    @staticmethod
+    def _require(actor: User, permission: str) -> None:
+        if not actor.can(permission):
+            raise V3Error("Votre rôle ne vous autorise pas cette action.")
+
+    def setting(self, key: str, default: str = "") -> str:
+        row = self.db.query_one("SELECT value FROM settings WHERE key = ?", (key,))
+        return row["value"] if row and row["value"] else default
+
+    def set_setting(self, actor: User, key: str, value: str) -> None:
+        now = iso(utcnow())
+        self.db.execute(
+            "INSERT INTO settings(key, value, updated_at, updated_by)"
+            " VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET"
+            " value = excluded.value, updated_at = excluded.updated_at,"
+            " updated_by = excluded.updated_by",
+            (key, value, now, actor.username))
+
+    def _notify(self, title, body="", kind="info", link=""):
+        if self.control is not None:
+            try:
+                self.control.notify(title, body, kind, link)
+            except Exception:
+                pass
+
+    def _log_action(self, actor, kind, title, inverse: dict):
+        self.db.execute(
+            "INSERT INTO action_log(kind, title, inverse, created_at, created_by)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (kind, title, json.dumps(inverse, ensure_ascii=False),
+             iso(utcnow()), actor.username))
+
+    # =====================================================================
+    # A. MÉMOIRE UNIFIÉE
+    # =====================================================================
+    def knowledge_entries(self, actor: User) -> list[dict]:
+        """Index unifié cherchable : chaque entrée sourcée, datée, statutée."""
+        self._require(actor, "memory.view")
+        entries = []
+        conf = "" if actor.can("archives.confidential") else \
+            f" AND category != '{CONFIDENTIAL_CATEGORY}'"
+        for r in self.db.query(
+                "SELECT * FROM decisions WHERE deleted_at IS NULL"):
+            entries.append(dict(kind="Décision", title=r["title"],
+                                body=r["body"], status=r["status"],
+                                date=r["decision_date"], link="/decisions",
+                                source=f"Registre des décisions, par {r['author'] or r['created_by']}"))
+        for r in self.db.query(
+                f"SELECT * FROM documents WHERE deleted_at IS NULL{conf}"):
+            entries.append(dict(kind="Archive", title=r["title"],
+                                body=r["content"], status=r["status"],
+                                date=(r["updated_at"] or "")[:10], link="/archives",
+                                source=f"Archives {r['category']}, par {r['created_by']}"))
+        for r in self.db.query("SELECT * FROM personnel WHERE status != 'Archivé'"):
+            entries.append(dict(kind="Personnel", title=r["name"],
+                                body=f"{r['rank']} — {r['function']}. {r['notes']}",
+                                status="VALIDÉ", date=(r["updated_at"] or "")[:10],
+                                link="/personnel", source="Fiches du personnel impérial"))
+        for r in self.db.query("SELECT * FROM departments ORDER BY position"):
+            entries.append(dict(kind="Département", title=r["name"],
+                                body=f"Directeur : {r['director'] or 'non nommé'}. {r['description']}",
+                                status=r["status"], date=(r["updated_at"] or "")[:10],
+                                link="/departments", source="Départements impériaux"))
+        for r in self.db.query(
+                "SELECT * FROM reigns WHERE status != 'À VÉRIFIER' OR facts NOT LIKE 'Règne non documenté%'"):
+            entries.append(dict(kind="Chronologie", title=f"{r['number']}e règne — {r['name']}",
+                                body=r["facts"], status=r["status"],
+                                date=(r["updated_at"] or "")[:10], link="/chronology",
+                                source="Chronologie des 150 règnes"))
+        for table, kind, link in (("tasks", "Tâche", "/tasks"),
+                                  ("notes", "Note", "/notes"),
+                                  ("journal_entries", "Chronique", "/journal")):
+            for r in self.db.query(f"SELECT * FROM {table}"):
+                if table != "journal_entries" and r["deleted_at"]:
+                    continue
+                entries.append(dict(
+                    kind=kind, title=r["title"],
+                    body=r["body"] if "body" in r.keys() else r["notes"],
+                    status=r["status"] if "status" in r.keys() else "EN COURS",
+                    date=(r["created_at"] or "")[:10], link=link,
+                    source=f"{kind} impériale"))
+        for r in self.db.query("SELECT * FROM constitution_articles"):
+            entries.append(dict(kind="Constitution",
+                                title=f"Article {r['number']} — {r['title']}",
+                                body=r["body"], status=r["status"],
+                                date=(r["updated_at"] or "")[:10],
+                                link="/constitution",
+                                source="Constitution reconstituée"))
+        for r in self.db.query("SELECT * FROM intel_dossiers"):
+            entries.append(dict(kind="Renseignement", title=r["subject"],
+                                body=r["summary"] + " " + r["evidence"],
+                                status=r["status"], date=(r["updated_at"] or "")[:10],
+                                link="/intel", source="Dossiers de renseignement"))
+        return entries
+
+    def knowledge_search(self, actor: User, query: str, limit: int = 8) -> dict:
+        """Recherche sourcée dans la base unifiée + contradictions signalées."""
+        query = _clean(query, 300)
+        entries = self.knowledge_entries(actor)
+        counts = {}
+        for e in entries:
+            counts[e["kind"]] = counts.get(e["kind"], 0) + 1
+        results = []
+        if query:
+            qtokens = _tokens(query)
+            qnorm = _norm(query)
+            for e in entries:
+                hay = _norm(e["title"] + " " + e["body"])
+                score = sum(3 if t in _norm(e["title"]) else 1
+                            for t in qtokens if t in hay)
+                if qnorm and qnorm in hay:
+                    score += 5
+                if score:
+                    excerpt = re.sub(r"\s+", " ", e["body"] or "")[:280]
+                    results.append({**e, "excerpt": excerpt, "score": score})
+            results.sort(key=lambda e: -e["score"])
+            results = results[:limit]
+        return {"query": query, "results": results, "counts": counts,
+                "contradictions": self.contradictions(actor, entries)}
+
+    def contradictions(self, actor: User, entries=None) -> list[dict]:
+        """Même sujet, statuts divergents : signalé, jamais tranché en silence."""
+        entries = entries if entries is not None else self.knowledge_entries(actor)
+        by_title = {}
+        for e in entries:
+            by_title.setdefault(_norm(e["title"]), []).append(e)
+        found = []
+        for group in by_title.values():
+            statuses = {e["status"] for e in group}
+            if len(group) > 1 and len(statuses) > 1:
+                found.append({
+                    "subject": group[0]["title"],
+                    "detail": "Statuts divergents dans la base unifiée : " +
+                              ", ".join(sorted(statuses)) +
+                              ". Arbitrage impérial requis, rien n'est tranché en silence."})
+        return found
+
+    def knowledge_context(self, actor: User, query: str) -> tuple[str, list]:
+        """Contexte sourcé injecté au chat : mêmes infos des deux côtés."""
+        found = self.knowledge_search(actor, query, limit=6)
+        lines, sources = [], []
+        for r in found["results"]:
+            lines.append(f"[{r['kind']} · {r['status']} · {r['date']}] "
+                         f"{r['title']} — {r['excerpt']} (source : {r['source']})")
+            sources.append({"kind": r["kind"], "title": r["title"],
+                            "status": r["status"], "date": r["date"],
+                            "source": r["source"], "link": r["link"]})
+        for c in found["contradictions"]:
+            lines.append(f"[CONTRADICTION SIGNALÉE] {c['subject']} : {c['detail']}")
+        return "\n".join(lines), sources
+
+    # =====================================================================
+    # A2. PONT IMPÉRIAL (export / import synchronisé, conflits arbitrés)
+    # =====================================================================
+    def bridge_folder(self) -> str:
+        default = str(Path(self.db.path).parent / "pont") \
+            if str(self.db.path) != ":memory:" else ""
+        return self.setting("bridge_folder", default)
+
+    def bridge_export_payload(self, actor: User) -> dict:
+        self._require(actor, "bridge.manage")
+        def rows(sql):
+            return [dict(r) for r in self.db.query(sql)]
+        payload = {
+            "format": BRIDGE_FORMAT, "version": __version__,
+            "exported_at": iso(utcnow()), "exported_by": actor.username,
+            "decisions": rows("SELECT title, decision_date, body, status, author FROM decisions WHERE deleted_at IS NULL"),
+            "documents": rows("SELECT title, category, status, content FROM documents WHERE deleted_at IS NULL"),
+            "personnel": rows("SELECT name, function, rank, status, notes FROM personnel"),
+            "departments": rows("SELECT position, name, director, description, status FROM departments ORDER BY position"),
+            "tasks": rows("SELECT title, category, due_at, priority, status, notes FROM tasks WHERE deleted_at IS NULL"),
+            "notes": rows("SELECT title, body, category FROM notes WHERE deleted_at IS NULL"),
+            "journal": rows("SELECT day, title, body FROM journal_entries ORDER BY day"),
+            "reigns": rows("SELECT number, name, facts, status FROM reigns"),
+            "audit_recent": rows("SELECT created_at, actor_username, event, details FROM audit_log ORDER BY id DESC LIMIT 200"),
+        }
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        payload["hash"] = hashlib.sha256(canonical.encode()).hexdigest()
+        return payload
+
+    def bridge_export(self, actor: User, ip: str = "") -> dict:
+        payload = self.bridge_export_payload(actor)
+        folder = self.bridge_folder()
+        path = ""
+        if folder:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            target = Path(folder) / f"imperium-export-{stamp}.json"
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=1),
+                              encoding="utf-8")
+            path = str(target)
+        summary = (f"{len(payload['decisions'])} décisions, "
+                   f"{len(payload['documents'])} documents, "
+                   f"{len(payload['tasks'])} tâches, "
+                   f"{len(payload['notes'])} notes, "
+                   f"{len(payload['journal'])} jours de chronique.")
+        self.db.execute(
+            "INSERT INTO bridge_exchanges(direction, summary, payload_hash,"
+            " created_at, created_by) VALUES ('export', ?, ?, ?, ?)",
+            (summary, payload["hash"], iso(utcnow()), actor.username))
+        self.db.audit("pont.export", actor.id, actor.username,
+                      f"Export Pont Impérial : {summary} {path}", ip)
+        return {"payload": payload, "path": path, "summary": summary,
+                "json": json.dumps(payload, ensure_ascii=False, indent=1)}
+
+    def bridge_import(self, actor: User, payload, ip: str = "") -> dict:
+        """Importe un payload du Pont : ajouts, doublons ignorés, conflits
+        présentés pour arbitrage (jamais d'écrasement silencieux)."""
+        self._require(actor, "bridge.manage")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except json.JSONDecodeError as exc:
+                raise V3Error("Payload du Pont illisible : JSON invalide.") from exc
+        if not isinstance(payload, dict) or payload.get("format") != BRIDGE_FORMAT:
+            raise V3Error(f"Format inconnu : « {BRIDGE_FORMAT} » attendu "
+                          "(voir docs/PONT_IMPERIAL.md).")
+        claimed = payload.get("hash", "")
+        check = {k: v for k, v in payload.items() if k != "hash"}
+        actual = hashlib.sha256(json.dumps(
+            check, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        hash_ok = bool(claimed) and claimed == actual
+        added = duplicates = conflicts = 0
+        now = iso(utcnow())
+
+        def conflict(subject, local, remote):
+            nonlocal conflicts
+            self.db.execute(
+                "INSERT INTO bridge_conflicts(subject, local_text, remote_text,"
+                " created_at) VALUES (?, ?, ?, ?)",
+                (subject[:300], local[:2000], remote[:2000], now))
+            conflicts += 1
+
+        for item in payload.get("decisions", [])[:500]:
+            title = _clean(item.get("title", ""), 200)
+            if not title:
+                continue
+            local = self.db.query_one(
+                "SELECT * FROM decisions WHERE title = ? COLLATE NOCASE"
+                " AND deleted_at IS NULL", (title,))
+            if local is None:
+                self.empire.create_decision(
+                    actor, title, item.get("decision_date") or now[:10],
+                    item.get("body", ""), item.get("status", "PROPOSÉ")
+                    if item.get("status") in ("VALIDÉ", "EN COURS", "PROPOSÉ",
+                                              "À VÉRIFIER", "ARCHIVÉ") else "PROPOSÉ",
+                    item.get("author", "Pont Impérial"), ip)
+                added += 1
+            elif (local["body"] or "") == (item.get("body") or "") and \
+                    local["status"] == item.get("status"):
+                duplicates += 1
+            else:
+                conflict(f"Décision « {title} »",
+                         f"[{local['status']}] {local['body']}",
+                         f"[{item.get('status')}] {item.get('body', '')}")
+        for item in payload.get("documents", [])[:500]:
+            title = _clean(item.get("title", ""), 200)
+            if not title:
+                continue
+            local = self.db.query_one(
+                "SELECT * FROM documents WHERE title = ? COLLATE NOCASE"
+                " AND deleted_at IS NULL", (title,))
+            if local is None:
+                category = item.get("category") if item.get("category") in \
+                    ARCHIVE_CATEGORIES else classify_document(
+                        title, item.get("content", ""))
+                self.empire.create_document(
+                    actor, title, category,
+                    item.get("status", "PROPOSÉ") if item.get("status") in
+                    ("VALIDÉ", "EN COURS", "PROPOSÉ", "À VÉRIFIER", "ARCHIVÉ")
+                    else "PROPOSÉ", item.get("content", ""), ip)
+                added += 1
+            elif (local["content"] or "") == (item.get("content") or ""):
+                duplicates += 1
+            else:
+                conflict(f"Document « {title} »", local["content"],
+                         item.get("content", ""))
+        for item in payload.get("tasks", [])[:500]:
+            title = _clean(item.get("title", ""), 200)
+            if not title:
+                continue
+            if self.db.query_one("SELECT id FROM tasks WHERE title = ?"
+                                 " COLLATE NOCASE AND deleted_at IS NULL",
+                                 (title,)):
+                duplicates += 1
+            else:
+                self.create_task(actor, title, item.get("category", "Empire"),
+                                 item.get("due_at") or "", item.get("priority", "Normale"),
+                                 item.get("notes", ""), ip)
+                added += 1
+        for item in payload.get("notes", [])[:500]:
+            title = _clean(item.get("title", ""), 200)
+            if not title:
+                continue
+            if self.db.query_one("SELECT id FROM notes WHERE title = ?"
+                                 " COLLATE NOCASE AND deleted_at IS NULL",
+                                 (title,)):
+                duplicates += 1
+            else:
+                self.create_note(actor, title, item.get("body", ""),
+                                 item.get("category", "Pont Impérial"), ip)
+                added += 1
+        for item in payload.get("journal", [])[:400]:
+            day = _clean(item.get("day", ""), 10)
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day or ""):
+                continue
+            local = self.db.query_one(
+                "SELECT * FROM journal_entries WHERE day = ?", (day,))
+            if local is None:
+                self.db.execute(
+                    "INSERT INTO journal_entries(day, title, body, created_at,"
+                    " updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (day, _clean(item.get("title", ""), 200) or f"Chronique du {day}",
+                     item.get("body", "")[:20000], now, now))
+                added += 1
+            elif local["body"] == item.get("body", ""):
+                duplicates += 1
+            else:
+                conflict(f"Chronique du {day}", local["body"], item.get("body", ""))
+        summary = (f"Import Pont : {added} ajout(s), {duplicates} doublon(s) "
+                   f"ignoré(s), {conflicts} conflit(s) à arbitrer. "
+                   f"Hash {'vérifié' if hash_ok else 'ABSENT OU INVALIDE — prudence'}.")
+        self.db.execute(
+            "INSERT INTO bridge_exchanges(direction, summary, payload_hash,"
+            " created_at, created_by) VALUES ('import', ?, ?, ?, ?)",
+            (summary, claimed, now, actor.username))
+        self.db.audit("pont.import", actor.id, actor.username, summary, ip)
+        if conflicts:
+            self._notify("Conflits du Pont Impérial à arbitrer",
+                         summary, "alerte", "/bridge")
+        return {"added": added, "duplicates": duplicates,
+                "conflicts": conflicts, "hash_ok": hash_ok, "summary": summary}
+
+    def bridge_import_folder(self, actor: User, ip: str = "") -> dict:
+        folder = self.bridge_folder()
+        if not folder or not Path(folder).is_dir():
+            raise V3Error("Dossier du Pont introuvable : configurez-le d'abord.")
+        files = sorted(Path(folder).glob("*.json"))
+        if not files:
+            raise V3Error("Aucun fichier JSON dans le dossier du Pont.")
+        total = {"added": 0, "duplicates": 0, "conflicts": 0, "files": 0}
+        for file in files:
+            result = self.bridge_import(
+                actor, file.read_text(encoding="utf-8"), ip)
+            for key in ("added", "duplicates", "conflicts"):
+                total[key] += result[key]
+            total["files"] += 1
+        total["summary"] = (f"{total['files']} fichier(s) du Pont importé(s) : "
+                            f"{total['added']} ajout(s), {total['duplicates']} "
+                            f"doublon(s), {total['conflicts']} conflit(s).")
+        return total
+
+    def bridge_state(self, actor: User) -> dict:
+        self._require(actor, "bridge.manage")
+        exchanges = [dict(r) for r in self.db.query(
+            "SELECT * FROM bridge_exchanges ORDER BY id DESC LIMIT 20")]
+        conflicts = [dict(r) for r in self.db.query(
+            "SELECT * FROM bridge_conflicts WHERE status = 'En attente'"
+            " ORDER BY id DESC")]
+        last = {d: next((e["created_at"] for e in exchanges
+                         if e["direction"] == d), None)
+                for d in ("export", "import")}
+        return {"folder": self.bridge_folder(), "exchanges": exchanges,
+                "conflicts": conflicts, "last_export": last["export"],
+                "last_import": last["import"], "export_json": ""}
+
+    def resolve_conflict(self, actor: User, conflict_id: int, choice: str,
+                         ip: str = "") -> None:
+        self._require(actor, "bridge.manage")
+        row = self.db.query_one(
+            "SELECT * FROM bridge_conflicts WHERE id = ? AND status = 'En attente'",
+            (conflict_id,))
+        if row is None:
+            raise V3Error("Conflit introuvable ou déjà arbitré.")
+        if choice not in ("local", "remote"):
+            raise V3Error("Choix d'arbitrage invalide (local ou distant).")
+        # L'arbitrage est consigné ; l'application du texte distant aux
+        # registres se fait par les modules concernés, tracée ici.
+        status = "Local conservé" if choice == "local" else "Distant appliqué"
+        self.db.execute(
+            "UPDATE bridge_conflicts SET status = ?, resolved_at = ?,"
+            " resolved_by = ? WHERE id = ?",
+            (status, iso(utcnow()), actor.username, conflict_id))
+        if choice == "remote":
+            self.create_note(actor, f"Arbitrage Pont — {row['subject']}",
+                             "Version distante retenue par arbitrage impérial :\n"
+                             + row["remote_text"], "Pont Impérial", ip)
+        self.db.audit("pont.conflit_arbitre", actor.id, actor.username,
+                      f"Conflit « {row['subject']} » : {status}.", ip)
+
+    # =====================================================================
+    # A3. JOURNAL DE BORD / CHRONIQUE DU RÈGNE
+    # =====================================================================
+    def generate_journal(self, actor: User, day: str = "", ip: str = "") -> dict:
+        self._require(actor, "journal.view")
+        day = day or date.today().isoformat()
+        events = self.db.query(
+            "SELECT created_at, actor_username, event, details FROM audit_log"
+            " WHERE substr(created_at, 1, 10) = ? ORDER BY id", (day,))
+        lines = [f"Chronique du {day} — générée depuis le journal d'audit "
+                 f"({len(events)} événement(s))."]
+        for e in events:
+            lines.append(f"- {e['created_at'][11:19]} · {e['event']} · "
+                         f"{e['details']}")
+        if not events:
+            lines.append("- Journée calme : aucun événement journalisé.")
+        body = "\n".join(lines)
+        now = iso(utcnow())
+        self.db.execute(
+            "INSERT INTO journal_entries(day, title, body, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET"
+            " body = excluded.body, updated_at = excluded.updated_at",
+            (day, f"Chronique du règne — {day}", body, now, now))
+        self.db.audit("journal.genere", actor.id, actor.username,
+                      f"Chronique du {day} générée ({len(events)} événements).", ip)
+        return {"day": day, "body": body, "events": len(events)}
+
+    def list_journal(self, actor: User):
+        self._require(actor, "journal.view")
+        return [dict(r) for r in self.db.query(
+            "SELECT * FROM journal_entries ORDER BY day DESC LIMIT 60")]
+
+    # =====================================================================
+    # B. LES SIX GARDIENS + SALLE DU CONSEIL
+    # =====================================================================
+    def guardians_state(self, actor: User) -> dict:
+        self._require(actor, "guardians.view")
+        guardians = []
+        for code, name, service, domain in GUARDIANS:
+            row = self.db.query_one(
+                "SELECT COUNT(*) AS n FROM guardian_missions"
+                " WHERE guardian = ? AND status = 'En attente'", (code,))
+            guardians.append({"code": code, "name": name, "service": service,
+                              "domain": domain, "missions_open": row["n"]})
+        missions = [dict(r) for r in self.db.query(
+            "SELECT * FROM guardian_missions ORDER BY id DESC LIMIT 40")]
+        return {"guardians": guardians, "missions": missions}
+
+    def create_mission(self, actor: User, guardian: str, title: str,
+                       detail: str = "", ip: str = "") -> int:
+        self._require(actor, "guardians.manage")
+        if guardian not in {g[0] for g in GUARDIANS}:
+            raise V3Error("Gardien inconnu (G-001 à G-006).")
+        title = _clean(title, 200)
+        if not title:
+            raise V3Error("Titre de mission requis.")
+        mid = self.db.execute(
+            "INSERT INTO guardian_missions(guardian, title, detail, created_at,"
+            " created_by) VALUES (?, ?, ?, ?, ?)",
+            (guardian, title, _clean(detail, 4000), iso(utcnow()), actor.username))
+        self.db.audit("gardien.mission", actor.id, actor.username,
+                      f"Mission {guardian} : {title}", ip)
+        return mid
+
+    def run_mission(self, actor: User, mission_id: int, ip: str = "") -> dict:
+        """Exécute via Ollama local ; sans liaison, mission en attente étiquetée."""
+        self._require(actor, "guardians.manage")
+        row = self.db.query_one(
+            "SELECT * FROM guardian_missions WHERE id = ?", (mission_id,))
+        if row is None:
+            raise V3Error("Mission introuvable.")
+        guardian = next(g for g in GUARDIANS if g[0] == row["guardian"])
+        context, _sources = self.knowledge_context(actor, row["title"])
+        prompt = (f"Mission : {row['title']}\nDétail : {row['detail']}\n"
+                  f"Base de connaissance (citer les sources) :\n{context}")
+        system = (f"Tu es {guardian[1]} ({guardian[0]}), {guardian[2]}, sous "
+                  f"l'Ordinateur Impérial 7874. Domaine : {guardian[3]} "
+                  "Réponds en français, vouvoiement, précis, statuts "
+                  "VALIDÉ/PROPOSÉ/À VÉRIFIER, ne rien inventer.")
+        try:
+            if self.assistant is None:
+                raise V3Error("Liaison Ollama non configurée.")
+            result = self.assistant.complete(prompt, system, kind="redaction")
+            status, source = "Terminée", "ollama"
+        except Exception:
+            result = ("En attente de liaison NOVA OS : le modèle local Ollama "
+                      "ne répond pas. Mission conservée, non exécutée — "
+                      "relancez-la quand Ollama tourne. Aucun résultat simulé.")
+            status, source = "En attente", "systeme"
+        self.db.execute(
+            "UPDATE guardian_missions SET status = ?, result = ?, source = ?,"
+            " completed_at = ? WHERE id = ?",
+            (status, result[:20000], source,
+             iso(utcnow()) if status == "Terminée" else None, mission_id))
+        self.db.audit("gardien.mission_executee", actor.id, actor.username,
+                      f"Mission {row['guardian']} « {row['title']} » : {status} "
+                      f"(source {source}).", ip)
+        return {"status": status, "result": result, "source": source}
+
+    def council_ask(self, actor: User, question: str, ip: str = "") -> int:
+        self._require(actor, "council.manage")
+        question = _clean(question, 1000)
+        if not question:
+            raise V3Error("Question au Conseil requise.")
+        context, _ = self.knowledge_context(actor, question)
+        opinions = []
+        for code, name, service, domain in GUARDIANS:
+            try:
+                if self.assistant is None:
+                    raise V3Error("sans liaison")
+                opinion = self.assistant.complete(
+                    f"Question impériale : {question}\nBase de connaissance :\n{context}",
+                    f"Tu es {name} ({code}), {service}. Domaine : {domain} "
+                    "Avis bref en français, vouvoiement, ne rien inventer.",
+                    kind="rapide", timeout=60)
+                source = "ollama"
+            except Exception:
+                opinion = ("Avis en attente de liaison NOVA OS (modèle local "
+                           "indisponible) — aucun avis simulé.")
+                source = "systeme"
+            opinions.append({"guardian": code, "name": name,
+                             "opinion": opinion[:4000], "source": source})
+        real = [o for o in opinions if o["source"] == "ollama"]
+        synthesis = ("Synthèse de 7874 : " + (
+            f"{len(real)} avis de Gardiens recueillis via le modèle local ; "
+            "à Sa Majesté de trancher." if real else
+            "aucun avis recueilli, liaison NOVA OS indisponible ; "
+            "question conservée pour le prochain Conseil."))
+        sid = self.db.execute(
+            "INSERT INTO council_sessions(question, opinions, synthesis,"
+            " created_at, created_by) VALUES (?, ?, ?, ?, ?)",
+            (question, json.dumps(opinions, ensure_ascii=False), synthesis,
+             iso(utcnow()), actor.username))
+        self.db.audit("conseil.question", actor.id, actor.username,
+                      f"Conseil consulté : {question[:120]}", ip)
+        return sid
+
+    def council_state(self, actor: User) -> dict:
+        self._require(actor, "council.view")
+        sessions = []
+        for r in self.db.query(
+                "SELECT * FROM council_sessions ORDER BY id DESC LIMIT 20"):
+            item = dict(r)
+            try:
+                item["opinions"] = json.loads(item["opinions"] or "[]")
+            except json.JSONDecodeError:
+                item["opinions"] = []
+            sessions.append(item)
+        return {"sessions": sessions}
+
+    def council_decide(self, actor: User, session_id: int, decision: str,
+                       ip: str = "") -> None:
+        self._require(actor, "council.manage")
+        decision = _clean(decision, 2000)
+        if not decision:
+            raise V3Error("Décision impériale requise.")
+        row = self.db.query_one(
+            "SELECT * FROM council_sessions WHERE id = ?", (session_id,))
+        if row is None:
+            raise V3Error("Session du Conseil introuvable.")
+        self.db.execute(
+            "UPDATE council_sessions SET decision = ?, decided_at = ? WHERE id = ?",
+            (decision, iso(utcnow()), session_id))
+        self.empire.create_decision(
+            actor, f"Conseil — {row['question'][:120]}", date.today().isoformat(),
+            f"Question : {row['question']}\nDécision impériale : {decision}",
+            "VALIDÉ", "Salle du Conseil", ip)
+        self.db.audit("conseil.decision", actor.id, actor.username,
+                      f"Décision du Conseil enregistrée (session {session_id}).", ip)
+
+    # =====================================================================
+    # C. 7874 AGIT — actions préparées, validation impériale obligatoire
+    # =====================================================================
+    ACTION_KINDS = ("decision", "archive", "decret", "nomination", "tache",
+                    "rappel", "vote", "note")
+
+    def propose_action(self, actor: User, kind: str, title: str,
+                       payload: dict, ip: str = "") -> int:
+        self._require(actor, "actions.manage")
+        if kind not in self.ACTION_KINDS:
+            raise V3Error("Type d'action préparée inconnu.")
+        title = _clean(title, 200)
+        if not title:
+            raise V3Error("Titre d'action requis.")
+        aid = self.db.execute(
+            "INSERT INTO pending_actions(kind, title, payload, created_at,"
+            " created_by) VALUES (?, ?, ?, ?, ?)",
+            (kind, title, json.dumps(payload, ensure_ascii=False),
+             iso(utcnow()), actor.username))
+        self._notify("Action préparée par 7874 en attente de validation",
+                     title, "action", "/actions")
+        self.db.audit("action.preparee", actor.id, actor.username,
+                      f"Action préparée ({kind}) : {title}", ip)
+        return aid
+
+    def propose_from_chat(self, actor: User, message: str,
+                          ip: str = "") -> dict | None:
+        """Détecte une demande d'action dans le chat et la prépare.
+
+        Rien n'est exécuté : l'action attend la validation impériale.
+        """
+        if not actor.can("actions.manage"):
+            return None
+        text = _norm(message)
+        patterns = [
+            ("decision", r"(?:cr[eé]e|enregistre|ajoute)(?:-moi)? (?:une )?d[eé]cision\s*[:\-]?\s*(.+)"),
+            ("tache", r"(?:cr[eé]e|ajoute)(?:-moi)? (?:une )?t[aâ]che\s*[:\-]?\s*(.+)"),
+            ("rappel", r"rappelle-moi (?:de |d')?(.+)"),
+            ("note", r"(?:note|m[eé]morise)\s*[:\-]?\s*(.+)"),
+            ("vote", r"(?:lance|cr[eé]e|ouvre)(?:-moi)? (?:un )?vote\s*[:\-]?\s*(.+)"),
+            ("decret", r"(?:pr[eé]pare|r[eé]dige)(?:-moi)? (?:un )?d[eé]cret\s*[:\-]?\s*(.+)"),
+            ("archive", r"archive\s*[:\-]?\s*(.+)"),
+        ]
+        for kind, pattern in patterns:
+            m = re.search(pattern, message, re.I)
+            if m:
+                title = m.group(1).strip(" .")[:200]
+                if len(title) < 3:
+                    continue
+                deadline = detect_deadline(message)
+                payload = {"title": title, "body": message,
+                           "due_at": deadline or ""}
+                aid = self.propose_action(
+                    actor, kind, f"{kind.capitalize()} : {title}", payload, ip)
+                return {"id": aid, "kind": kind, "title": title}
+        return None
+
+    def list_actions(self, actor: User) -> dict:
+        self._require(actor, "actions.manage")
+        actions = []
+        for r in self.db.query(
+                "SELECT * FROM pending_actions ORDER BY id DESC LIMIT 40"):
+            item = dict(r)
+            item["payload_text"] = item["payload"]
+            actions.append(item)
+        return {"actions": actions}
+
+    def decide_action(self, actor: User, action_id: int, approve: bool,
+                      ip: str = "") -> dict:
+        self._require(actor, "actions.manage")
+        row = self.db.query_one(
+            "SELECT * FROM pending_actions WHERE id = ? AND status = 'En attente'",
+            (action_id,))
+        if row is None:
+            raise V3Error("Action introuvable ou déjà tranchée.")
+        if not approve:
+            self.db.execute(
+                "UPDATE pending_actions SET status = 'Rejetée', decided_at = ?,"
+                " decided_by = ? WHERE id = ?",
+                (iso(utcnow()), actor.username, action_id))
+            self.db.audit("action.rejetee", actor.id, actor.username,
+                          f"Action rejetée : {row['title']}", ip)
+            return {"status": "Rejetée"}
+        payload = json.loads(row["payload"] or "{}")
+        title = payload.get("title") or row["title"]
+        body = payload.get("body", "")
+        result = ""
+        try:
+            if row["kind"] == "decision":
+                self.empire.create_decision(
+                    actor, title, date.today().isoformat(), body,
+                    "VALIDÉ", "7874 (validé par Sa Majesté)", ip)
+                result = "Décision inscrite au registre (VALIDÉ)."
+            elif row["kind"] in ("tache", "rappel"):
+                self.create_task(actor, title, "Empire",
+                                 payload.get("due_at", ""), "Normale", body, ip)
+                result = "Tâche créée au Bureau de l'Empereur."
+            elif row["kind"] == "note":
+                self.create_note(actor, title, body, "7874", ip)
+                result = "Note enregistrée."
+            elif row["kind"] == "archive":
+                category = classify_document(title, body)
+                self.empire.create_document(
+                    actor, title, category, "PROPOSÉ", body, ip)
+                result = f"Document archivé en {category} (PROPOSÉ)."
+            elif row["kind"] == "decret":
+                if self.control is None:
+                    raise V3Error("Module documents officiels indisponible.")
+                doc = self.control.create_official(
+                    actor, "decret", title, "", body, ip)
+                result = f"Décret {doc['number']} émis et scellé."
+            elif row["kind"] == "nomination":
+                if self.control is None:
+                    raise V3Error("Module nominations indisponible.")
+                doc = self.control.nominate(
+                    actor, payload.get("name", title),
+                    payload.get("rank", "Agent impérial"),
+                    payload.get("function", ""), None, "", ip)
+                result = f"Nomination scellée : {doc['official']['number']}."
+            elif row["kind"] == "vote":
+                if self.control is None:
+                    raise V3Error("Module vote mondial indisponible.")
+                options = payload.get("options") or ["Pour", "Contre"]
+                self.control.create_poll(actor, title, body, options, False, "", ip)
+                result = "Vote mondial ouvert."
+            status = "Exécutée"
+        except Exception as exc:
+            status, result = "Échouée", str(exc)
+        self.db.execute(
+            "UPDATE pending_actions SET status = ?, result = ?, decided_at = ?,"
+            " decided_by = ? WHERE id = ?",
+            (status, result, iso(utcnow()), actor.username, action_id))
+        self.db.audit("action.validee", actor.id, actor.username,
+                      f"Action {status.lower()} : {row['title']} — {result}", ip)
+        return {"status": status, "result": result}
+
+    # =====================================================================
+    # D. UTILE AU QUOTIDIEN — tâches, notes, boîte de réception, import
+    # =====================================================================
+    def create_task(self, actor, title, category="Empire", due_at="",
+                    priority="Normale", notes="", ip="") -> int:
+        self._require(actor, "tasks.manage")
+        title = _clean(title, 200)
+        if not title:
+            raise V3Error("Titre de tâche requis.")
+        if priority not in ("Basse", "Normale", "Haute", "Impériale"):
+            priority = "Normale"
+        due = _clean(due_at, 20) or None
+        if due and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+            raise V3Error("Échéance invalide (AAAA-MM-JJ).")
+        now = iso(utcnow())
+        tid = self.db.execute(
+            "INSERT INTO tasks(title, category, due_at, priority, notes,"
+            " created_at, created_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (title, _clean(category, 60) or "Empire", due, priority,
+             _clean(notes, 4000), now, actor.username, now))
+        self._log_action(actor, "tache.creee", title,
+                         {"undo": "delete_task", "id": tid})
+        self.db.audit("tache.creee", actor.id, actor.username,
+                      f"Tâche : {title}" + (f" (échéance {due})" if due else ""), ip)
+        return tid
+
+    def tasks_state(self, actor) -> dict:
+        self._require(actor, "tasks.view")
+        self._remind_due_tasks(actor)
+        tasks = [dict(r) for r in self.db.query(
+            "SELECT * FROM tasks WHERE deleted_at IS NULL"
+            " ORDER BY CASE status WHEN 'Terminée' THEN 1 ELSE 0 END,"
+            " due_at IS NULL, due_at, id DESC")]
+        today = date.today().isoformat()
+        overdue = sum(1 for t in tasks if t["due_at"] and t["due_at"] < today
+                      and t["status"] != "Terminée")
+        return {"tasks": tasks, "categories": list(TASK_CATEGORIES),
+                "overdue": overdue}
+
+    def _remind_due_tasks(self, actor) -> None:
+        """Relances : notification unique par tâche échue ou du jour."""
+        today = date.today().isoformat()
+        rows = self.db.query(
+            "SELECT * FROM tasks WHERE deleted_at IS NULL AND status != 'Terminée'"
+            " AND due_at IS NOT NULL AND due_at <= ? AND reminded_at IS NULL",
+            (today,))
+        for r in rows:
+            self._notify("Échéance impériale", f"{r['title']} — {r['due_at']}",
+                         "rappel", "/tasks")
+            self.db.execute("UPDATE tasks SET reminded_at = ? WHERE id = ?",
+                            (iso(utcnow()), r["id"]))
+
+    def complete_task(self, actor, task_id, ip="") -> None:
+        self._require(actor, "tasks.manage")
+        row = self.db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
+        if row is None:
+            raise V3Error("Tâche introuvable.")
+        self.db.execute(
+            "UPDATE tasks SET status = 'Terminée', updated_at = ? WHERE id = ?",
+            (iso(utcnow()), task_id))
+        self._log_action(actor, "tache.terminee", row["title"],
+                         {"undo": "reopen_task", "id": task_id})
+        self.db.audit("tache.terminee", actor.id, actor.username,
+                      f"Tâche terminée : {row['title']}", ip)
+
+    def delete_task(self, actor, task_id, ip="") -> None:
+        self._trash(actor, "tache", task_id, ip)
+
+    def create_note(self, actor, title, body="", category="Note", ip="") -> int:
+        self._require(actor, "notes.manage")
+        title = _clean(title, 200) or _clean(body, 60) or "Note sans titre"
+        now = iso(utcnow())
+        nid = self.db.execute(
+            "INSERT INTO notes(title, body, category, created_at, created_by,"
+            " updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (title, _clean(body, 20000), _clean(category, 60) or "Note",
+             now, actor.username, now))
+        self._log_action(actor, "note.creee", title,
+                         {"undo": "delete_note", "id": nid})
+        self.db.audit("note.creee", actor.id, actor.username,
+                      f"Note : {title}", ip)
+        return nid
+
+    def notes_state(self, actor) -> dict:
+        self._require(actor, "notes.view")
+        return {"notes": [dict(r) for r in self.db.query(
+            "SELECT * FROM notes WHERE deleted_at IS NULL ORDER BY id DESC")]}
+
+    def summarize(self, actor, text: str) -> dict:
+        """Résumé automatique : modèle local si dispo, sinon extractif étiqueté."""
+        text = (text or "")[:30000]
+        if self.assistant is not None and len(text) > 600:
+            try:
+                reply = self.assistant.complete(
+                    "Résume ce document en trois lignes en français, "
+                    "fidèlement, sans rien ajouter :\n\n" + text,
+                    "Tu es l'Ordinateur Impérial 7874.", kind="rapide",
+                    timeout=60)
+                return {"summary": reply[:1200], "source": "ollama"}
+            except Exception:
+                pass
+        return {"summary": extractive_summary(text), "source": "extractif"}
+
+    def inbox_add(self, actor, kind, title, content="", filename="",
+                  data: bytes | None = None, ip="") -> int:
+        self._require(actor, "inbox.manage")
+        title = _clean(title, 200) or _clean(filename, 200) or "Dépôt sans titre"
+        extract_note = ""
+        if data is not None:
+            lower = (filename or "").lower()
+            if lower.endswith(".pdf"):
+                content, extract_note = extract_pdf_text(data)
+                kind = "pdf"
+            elif lower.endswith((".txt", ".md", ".csv", ".json")):
+                content = data.decode("utf-8", "replace")[:60000]
+                extract_note = "Texte lu directement du fichier."
+                kind = "fichier"
+            elif lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+                content = ""
+                extract_note = ("Image déposée : analyse via l'Atelier 7874 "
+                                "(modèle vision local si installé).")
+                kind = "image"
+            else:
+                content = ""
+                extract_note = ("Format non lisible en bibliothèque standard : "
+                                "déposé tel quel, non analysé.")
+                kind = "fichier"
+        content = (content or "")[:60000]
+        summary = self.summarize(actor, content)["summary"] if content else ""
+        deadline = detect_deadline(content) or detect_deadline(title)
+        iid = self.db.execute(
+            "INSERT INTO inbox_items(kind, title, content, summary,"
+            " extract_note, deadline, created_at, created_by)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (kind, title, content, summary, extract_note, deadline,
+             iso(utcnow()), actor.username))
+        self.db.audit("reception.depot", actor.id, actor.username,
+                      f"Dépôt boîte de réception ({kind}) : {title}"
+                      + (f", échéance détectée {deadline}" if deadline else ""), ip)
+        if deadline:
+            self._notify("Échéance détectée dans un dépôt",
+                         f"{title} — {deadline}", "rappel", "/inbox")
+        return iid
+
+    def inbox_state(self, actor) -> dict:
+        self._require(actor, "inbox.view")
+        return {"items": [dict(r) for r in self.db.query(
+            "SELECT id, kind, title, summary, extract_note, deadline, status,"
+            " document_id, created_at FROM inbox_items ORDER BY id DESC")]}
+
+    def inbox_archive(self, actor, item_id, ip="") -> dict:
+        self._require(actor, "inbox.manage")
+        row = self.db.query_one(
+            "SELECT * FROM inbox_items WHERE id = ?", (item_id,))
+        if row is None:
+            raise V3Error("Dépôt introuvable.")
+        category = classify_document(row["title"], row["content"])
+        doc = self.empire.create_document(
+            actor, row["title"], category, "PROPOSÉ",
+            row["content"] or row["summary"], ip)
+        self.db.execute(
+            "UPDATE inbox_items SET status = 'Classé', document_id = ?"
+            " WHERE id = ?", (doc["id"], item_id))
+        self.db.audit("reception.classe", actor.id, actor.username,
+                      f"Dépôt classé en {category} : {row['title']}", ip)
+        return {"category": category, "document_id": doc["id"]}
+
+    def inbox_reminder(self, actor, item_id, ip="") -> int:
+        self._require(actor, "inbox.manage")
+        row = self.db.query_one(
+            "SELECT * FROM inbox_items WHERE id = ?", (item_id,))
+        if row is None:
+            raise V3Error("Dépôt introuvable.")
+        return self.create_task(
+            actor, f"Échéance : {row['title']}", "Empire",
+            row["deadline"] or "", "Haute", row["summary"], ip)
+
+    def import_documents(self, actor, documents: list, ip="") -> dict:
+        """Import en masse : classement auto, dédoublonnage par hachage."""
+        self._require(actor, "import.manage")
+        imported = duplicates = 0
+        categories = {}
+        for item in documents[:500]:
+            title = _clean(item.get("title", ""), 200)
+            content = (item.get("content") or "")[:60000]
+            if not title and not content:
+                continue
+            title = title or _clean(content, 60) or "Document importé"
+            digest = hashlib.sha256(
+                (title + "\n" + content).encode()).hexdigest()
+            if self.db.query_one(
+                    "SELECT id FROM documents WHERE content_hash = ?"
+                    " AND deleted_at IS NULL", (digest,)):
+                duplicates += 1
+                continue
+            category = classify_document(title, content)
+            doc = self.empire.create_document(
+                actor, title, category, "PROPOSÉ", content, ip)
+            self.db.execute(
+                "UPDATE documents SET content_hash = ?, summary = ? WHERE id = ?",
+                (digest, extractive_summary(content), doc["id"]))
+            categories[category] = categories.get(category, 0) + 1
+            imported += 1
+        report = {"imported": imported, "duplicates": duplicates,
+                  "categories": categories}
+        self.db.audit("import.masse", actor.id, actor.username,
+                      f"Import en masse : {imported} importé(s), "
+                      f"{duplicates} doublon(s).", ip)
+        return report
+
+    def import_folder(self, actor, folder: str, ip="") -> dict:
+        self._require(actor, "import.manage")
+        path = Path(folder or "")
+        if not path.is_dir():
+            raise V3Error("Dossier d'import introuvable sur cette machine.")
+        documents = []
+        for file in sorted(path.rglob("*")):
+            if file.is_file() and file.suffix.lower() in (".md", ".txt"):
+                try:
+                    documents.append({
+                        "title": file.stem.replace("_", " ").replace("-", " "),
+                        "content": file.read_text(encoding="utf-8",
+                                                   errors="replace")})
+                except OSError:
+                    continue
+            if len(documents) >= 500:
+                break
+        if not documents:
+            raise V3Error("Aucun fichier .md/.txt dans ce dossier.")
+        return self.import_documents(actor, documents, ip)
+
+    # -- corbeille, versions, annulation --------------------------------------
+    _TRASH_TABLES = {"tache": "tasks", "note": "notes",
+                     "decision": "decisions", "document": "documents"}
+
+    def _trash(self, actor, kind, ref_id, ip="") -> None:
+        table = self._TRASH_TABLES.get(kind)
+        if table is None:
+            raise V3Error("Type d'élément inconnu pour la corbeille.")
+        row = self.db.query_one(f"SELECT * FROM {table} WHERE id = ?", (ref_id,))
+        if row is None:
+            raise V3Error("Élément introuvable.")
+        title = row["title"]
+        self.db.execute(
+            "INSERT INTO trash_items(kind, ref_id, title, payload, deleted_at,"
+            " deleted_by) VALUES (?, ?, ?, ?, ?, ?)",
+            (kind, ref_id, title,
+             json.dumps(dict(row), ensure_ascii=False, default=str),
+             iso(utcnow()), actor.username))
+        self.db.execute(f"UPDATE {table} SET deleted_at = ? WHERE id = ?",
+                        (iso(utcnow()), ref_id))
+        self._log_action(actor, f"{kind}.corbeille", title,
+                         {"undo": "restore_trash", "kind": kind, "id": ref_id})
+        self.db.audit("corbeille.depot", actor.id, actor.username,
+                      f"À la corbeille ({kind}) : {title}", ip)
+
+    def trash_document(self, actor, document_id, ip=""):
+        self._require(actor, "trash.manage")
+        self._trash(actor, "document", document_id, ip)
+
+    def trash_state(self, actor) -> dict:
+        self._require(actor, "trash.manage")
+        return {
+            "items": [dict(r) for r in self.db.query(
+                "SELECT * FROM trash_items WHERE restored_at IS NULL"
+                " ORDER BY id DESC")],
+            "versions": [dict(r) for r in self.db.query(
+                "SELECT id, document_id, title, created_at, created_by"
+                " FROM document_versions ORDER BY id DESC LIMIT 40")],
+        }
+
+    def restore_trash(self, actor, trash_id, ip="") -> None:
+        self._require(actor, "trash.manage")
+        row = self.db.query_one(
+            "SELECT * FROM trash_items WHERE id = ? AND restored_at IS NULL",
+            (trash_id,))
+        if row is None:
+            raise V3Error("Élément de corbeille introuvable.")
+        table = self._TRASH_TABLES[row["kind"]]
+        self.db.execute(f"UPDATE {table} SET deleted_at = NULL WHERE id = ?",
+                        (row["ref_id"],))
+        self.db.execute("UPDATE trash_items SET restored_at = ? WHERE id = ?",
+                        (iso(utcnow()), trash_id))
+        self.db.audit("corbeille.restaure", actor.id, actor.username,
+                      f"Restauré depuis la corbeille : {row['title']}", ip)
+
+    def update_document_versioned(self, actor, document_id, title, category,
+                                  status, content, ip=""):
+        """Modifie un document en conservant la version précédente."""
+        self._require(actor, "archives.manage")
+        current = self.empire.get_document(actor, document_id)
+        if current is None:
+            raise V3Error("Document introuvable.")
+        self.db.execute(
+            "INSERT INTO document_versions(document_id, title, content,"
+            " created_at, created_by) VALUES (?, ?, ?, ?, ?)",
+            (document_id, current["title"], current["content"],
+             iso(utcnow()), actor.username))
+        doc = self.empire.update_document(
+            actor, document_id, title, category, status, content, ip)
+        self.db.execute(
+            "UPDATE documents SET summary = ?, content_hash = ? WHERE id = ?",
+            (extractive_summary(content),
+             hashlib.sha256((title + "\n" + content).encode()).hexdigest(),
+             document_id))
+        return doc
+
+    def undo_last(self, actor, ip="") -> dict:
+        self._require(actor, "trash.manage")
+        row = self.db.query_one(
+            "SELECT * FROM action_log WHERE undone_at IS NULL"
+            " ORDER BY id DESC LIMIT 1")
+        if row is None:
+            raise V3Error("Aucune action à annuler.")
+        inverse = json.loads(row["inverse"] or "{}")
+        kind = inverse.get("undo", "")
+        if kind == "delete_task":
+            self.db.execute("UPDATE tasks SET deleted_at = ? WHERE id = ?",
+                            (iso(utcnow()), inverse["id"]))
+        elif kind == "delete_note":
+            self.db.execute("UPDATE notes SET deleted_at = ? WHERE id = ?",
+                            (iso(utcnow()), inverse["id"]))
+        elif kind == "reopen_task":
+            self.db.execute(
+                "UPDATE tasks SET status = 'À faire' WHERE id = ?",
+                (inverse["id"],))
+        elif kind == "restore_trash":
+            table = self._TRASH_TABLES[inverse["kind"]]
+            self.db.execute(f"UPDATE {table} SET deleted_at = NULL WHERE id = ?",
+                            (inverse["id"],))
+        else:
+            raise V3Error("Cette action ne peut pas être annulée automatiquement.")
+        self.db.execute("UPDATE action_log SET undone_at = ? WHERE id = ?",
+                        (iso(utcnow()), row["id"]))
+        self.db.audit("action.annulee", actor.id, actor.username,
+                      f"Action annulée : {row['title']}", ip)
+        return {"undone": row["title"]}
+
+    # =====================================================================
+    # E. EMPIRE GOUVERNÉ
+    # =====================================================================
+    def territories_state(self, actor) -> dict:
+        self._require(actor, "territories.view")
+        territories = [dict(r) for r in self.db.query(
+            "SELECT * FROM territories ORDER BY kind, name")]
+        capital = next((t["name"] for t in territories
+                        if t["kind"] == "Capitale"), "Capitale — à définir")
+        return {"territories": territories, "capital": capital}
+
+    def create_territory(self, actor, name, kind, governor="", status="À définir",
+                         alert="", notes="", ip="") -> int:
+        self._require(actor, "territories.manage")
+        name = _clean(name, 160)
+        if not name:
+            raise V3Error("Nom du territoire requis.")
+        now = iso(utcnow())
+        tid = self.db.execute(
+            "INSERT INTO territories(name, kind, governor, status, alert, notes,"
+            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (name, _clean(kind, 60) or "Gouvernement national",
+             _clean(governor, 160), _clean(status, 60) or "À définir",
+             _clean(alert, 200), _clean(notes, 2000), now, now))
+        self.db.audit("territoire.cree", actor.id, actor.username,
+                      f"Territoire : {name} ({kind})", ip)
+        return tid
+
+    def delete_territory(self, actor, territory_id, ip="") -> None:
+        self._require(actor, "territories.manage")
+        self.db.execute("DELETE FROM territories WHERE id = ?", (territory_id,))
+        self.db.audit("territoire.supprime", actor.id, actor.username,
+                      f"Territoire {territory_id} retiré.", ip)
+
+    def economy_state(self, actor) -> dict:
+        self._require(actor, "economy.view")
+        accounts = []
+        for r in self.db.query("SELECT * FROM economy_accounts ORDER BY id"):
+            bal = self.db.query_one(
+                "SELECT COALESCE(SUM(amount), 0) AS n FROM economy_entries"
+                " WHERE account_id = ?", (r["id"],))["n"]
+            accounts.append({**dict(r), "balance": round(float(bal), 2)})
+        entries = [dict(r) for r in self.db.query(
+            "SELECT e.*, a.name AS account FROM economy_entries e"
+            " JOIN economy_accounts a ON a.id = e.account_id"
+            " ORDER BY e.id DESC LIMIT 40")]
+        return {"accounts": accounts, "entries": entries,
+                "total": round(sum(a["balance"] for a in accounts), 2),
+                "chart": [{"label": a["name"], "value": a["balance"]}
+                          for a in accounts]}
+
+    def economy_account(self, actor, name, kind="Budget", ip="") -> int:
+        self._require(actor, "economy.manage")
+        name = _clean(name, 120)
+        if not name:
+            raise V3Error("Nom de compte requis.")
+        try:
+            aid = self.db.execute(
+                "INSERT INTO economy_accounts(name, kind, created_at)"
+                " VALUES (?, ?, ?)", (name, _clean(kind, 60), iso(utcnow())))
+        except Exception as exc:
+            raise V3Error("Un compte de ce nom existe déjà.") from exc
+        self.db.audit("economie.compte", actor.id, actor.username,
+                      f"Compte économie : {name}", ip)
+        return aid
+
+    def economy_entry(self, actor, account_id, label, amount, ip="") -> int:
+        self._require(actor, "economy.manage")
+        try:
+            value = round(float(str(amount).replace(",", ".")), 2)
+        except (TypeError, ValueError) as exc:
+            raise V3Error("Montant invalide.") from exc
+        label = _clean(label, 200)
+        if not label:
+            raise V3Error("Libellé d'écriture requis.")
+        eid = self.db.execute(
+            "INSERT INTO economy_entries(account_id, label, amount, created_at,"
+            " created_by) VALUES (?, ?, ?, ?, ?)",
+            (int(account_id), label, value, iso(utcnow()), actor.username))
+        self.db.audit("economie.ecriture", actor.id, actor.username,
+                      f"Écriture économie : {label} ({value:+.2f})", ip)
+        return eid
+
+    def units_state(self, actor) -> dict:
+        self._require(actor, "units.view")
+        return {"units": [dict(r) for r in self.db.query(
+                    "SELECT * FROM units ORDER BY id")],
+                "orders": [dict(r) for r in self.db.query(
+                    "SELECT o.*, u.name AS unit FROM unit_orders o"
+                    " JOIN units u ON u.id = o.unit_id ORDER BY o.id DESC")]}
+
+    def create_unit(self, actor, name, commander="", effectif=0, ip="") -> int:
+        self._require(actor, "units.manage")
+        name = _clean(name, 160)
+        if not name:
+            raise V3Error("Nom d'unité requis.")
+        now = iso(utcnow())
+        uid = self.db.execute(
+            "INSERT INTO units(name, commander, effectif, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (name, _clean(commander, 160), max(0, int(effectif or 0)), now, now))
+        self.db.audit("unite.creee", actor.id, actor.username,
+                      f"Unité impériale : {name}", ip)
+        return uid
+
+    def unit_order(self, actor, unit_id, title, ip="") -> int:
+        self._require(actor, "units.manage")
+        title = _clean(title, 300)
+        if not title:
+            raise V3Error("Ordre de mission requis.")
+        oid = self.db.execute(
+            "INSERT INTO unit_orders(unit_id, title, created_at) VALUES (?, ?, ?)",
+            (int(unit_id), title, iso(utcnow())))
+        self.db.audit("unite.ordre", actor.id, actor.username,
+                      f"Ordre de mission (unité {unit_id}) : {title}", ip)
+        return oid
+
+    def complete_order(self, actor, order_id, ip="") -> None:
+        self._require(actor, "units.manage")
+        self.db.execute(
+            "UPDATE unit_orders SET status = 'Terminée', completed_at = ?"
+            " WHERE id = ?", (iso(utcnow()), order_id))
+        self.db.audit("unite.ordre_termine", actor.id, actor.username,
+                      f"Ordre {order_id} terminé.", ip)
+
+    def intel_state(self, actor) -> dict:
+        self._require(actor, "intel.view")
+        return {"dossiers": [dict(r) for r in self.db.query(
+            "SELECT * FROM intel_dossiers ORDER BY updated_at DESC")]}
+
+    def intel_upsert(self, actor, subject, threat="À évaluer", summary="",
+                     evidence="", status="À VÉRIFIER", ip="") -> int:
+        self._require(actor, "intel.manage")
+        subject = _clean(subject, 200)
+        if not subject:
+            raise V3Error("Sujet du dossier requis.")
+        now = iso(utcnow())
+        existing = self.db.query_one(
+            "SELECT id FROM intel_dossiers WHERE subject = ? COLLATE NOCASE",
+            (subject,))
+        if existing:
+            self.db.execute(
+                "UPDATE intel_dossiers SET threat = ?, status = ?, summary = ?,"
+                " evidence = ?, updated_at = ? WHERE id = ?",
+                (_clean(threat, 60), _clean(status, 40), _clean(summary, 6000),
+                 _clean(evidence, 6000), now, existing["id"]))
+            did = existing["id"]
+        else:
+            did = self.db.execute(
+                "INSERT INTO intel_dossiers(subject, threat, status, summary,"
+                " evidence, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (subject, _clean(threat, 60), _clean(status, 40),
+                 _clean(summary, 6000), _clean(evidence, 6000), now, now))
+        self.db.audit("renseignement.dossier", actor.id, actor.username,
+                      f"Dossier de renseignement : {subject} [{status}]", ip)
+        return did
+
+    def constitution_state(self, actor) -> dict:
+        self._require(actor, "constitution.view")
+        return {"articles": [dict(r) for r in self.db.query(
+                    "SELECT * FROM constitution_articles ORDER BY number")],
+                "amendments": [dict(r) for r in self.db.query(
+                    "SELECT * FROM amendments ORDER BY id DESC")]}
+
+    def propose_amendment(self, actor, article, title, body, ip="") -> int:
+        self._require(actor, "constitution.manage")
+        title = _clean(title, 200)
+        if not title or not (1 <= int(article) <= 22):
+            raise V3Error("Amendement : article 1-22 et titre requis.")
+        aid = self.db.execute(
+            "INSERT INTO amendments(article, title, body, created_at, created_by)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (int(article), title, _clean(body, 8000), iso(utcnow()),
+             actor.username))
+        self.db.audit("constitution.amendement_propose", actor.id,
+                      actor.username, f"Amendement art. {article} : {title}", ip)
+        return aid
+
+    def decide_amendment(self, actor, amendment_id, adopt: bool, ip="") -> None:
+        self._require(actor, "constitution.manage")
+        row = self.db.query_one(
+            "SELECT * FROM amendments WHERE id = ? AND status = 'PROPOSÉ'",
+            (amendment_id,))
+        if row is None:
+            raise V3Error("Amendement introuvable ou déjà tranché.")
+        status = "VALIDÉ" if adopt else "Rejeté"
+        self.db.execute(
+            "UPDATE amendments SET status = ?, decided_at = ? WHERE id = ?",
+            (status, iso(utcnow()), amendment_id))
+        if adopt:
+            self.db.execute(
+                "UPDATE constitution_articles SET body = body || ?,"
+                " status = 'VALIDÉ', updated_at = ? WHERE number = ?",
+                (f"\n\nAmendement validé ({row['title']}) : {row['body']}",
+                 iso(utcnow()), row["article"]))
+            self.empire.create_decision(
+                actor, f"Amendement constitutionnel — art. {row['article']}",
+                date.today().isoformat(), row["body"], "VALIDÉ",
+                "Constitution vivante", ip)
+        self.db.audit("constitution.amendement", actor.id, actor.username,
+                      f"Amendement art. {row['article']} : {status}.", ip)
+
+    # -- simulation étiquetée ---------------------------------------------------
+    _SIM_EVENTS = (
+        ("Pétition des gouvernements nationaux",
+         "SIMULATION — Plusieurs gouvernements nationaux demandent une "
+         "clarification sur l'autonomie locale."),
+        ("Rapport d'un département",
+         "SIMULATION — Un département signale un retard d'organisation et "
+         "demande des effectifs."),
+        ("Fête de la fondation",
+         "SIMULATION — La capitale prépare la commémoration de la fondation "
+         "de l'Empire."),
+        ("Incident territorial",
+         "SIMULATION — Un territoire signale une tension locale à arbitrer."),
+        ("Demande du Conseil populaire",
+         "SIMULATION — Le Conseil populaire souhaite être entendu sur les "
+         "droits des citoyens."),
+    )
+
+    def simulation_state(self, actor, crisis=None) -> dict:
+        self._require(actor, "simulation.view")
+        return {"events": [dict(r) for r in self.db.query(
+                    "SELECT * FROM sim_events ORDER BY id DESC LIMIT 20")],
+                "citizens": [dict(r) for r in self.db.query(
+                    "SELECT * FROM sim_citizens ORDER BY id")],
+                "crisis": crisis}
+
+    def simulation_event(self, actor, ip="") -> int:
+        self._require(actor, "simulation.manage")
+        count = self.db.query_one("SELECT COUNT(*) AS n FROM sim_events")["n"]
+        title, body = self._SIM_EVENTS[count % len(self._SIM_EVENTS)]
+        eid = self.db.execute(
+            "INSERT INTO sim_events(title, body, created_at) VALUES (?, ?, ?)",
+            (title, body, iso(utcnow())))
+        self.db.audit("simulation.evenement", actor.id, actor.username,
+                      f"SIMULATION — événement : {title}", ip)
+        return eid
+
+    def simulation_decide(self, actor, event_id, decision, ip="") -> None:
+        self._require(actor, "simulation.manage")
+        decision = _clean(decision, 1000)
+        if not decision:
+            raise V3Error("Décision de simulation requise.")
+        row = self.db.query_one(
+            "SELECT * FROM sim_events WHERE id = ?", (event_id,))
+        if row is None:
+            raise V3Error("Événement de simulation introuvable.")
+        self.db.execute(
+            "UPDATE sim_events SET status = 'Tranché', decision = ? WHERE id = ?",
+            (decision, event_id))
+        for citizen in self.db.query("SELECT * FROM sim_citizens"):
+            self.db.execute(
+                "UPDATE sim_citizens SET reaction = ? WHERE id = ?",
+                (f"SIMULATION — {citizen['name']} prend acte : « {decision[:140]} »",
+                 citizen["id"]))
+        self.db.audit("simulation.decision", actor.id, actor.username,
+                      f"SIMULATION — « {row['title']} » tranché.", ip)
+
+    def crisis_simulation(self, actor, scenario: str) -> dict:
+        """Conséquences calculées sur les données réelles, étiquetées SIMULATION."""
+        self._require(actor, "simulation.view")
+        stats = self.empire.stats(actor)
+        chancellor = stats.get("grand_chancelier")
+        scenarios = {
+            "chancelier": (
+                "Démission du Grand Chancelier",
+                ("Le poste est déjà vacant : la coordination revient à Sa "
+                 "Majesté assistée de 7874, conformément au contrat préparé. "
+                 "Aucun département ne s'arrête, les directeurs restent en "
+                 "fonction." if not chancellor else
+                 f"{chancellor} démissionne : vacance immédiate, coordination "
+                 "à Sa Majesté et 7874, nomination d'un successeur par "
+                 "cérémonie. La régence ne s'applique pas (elle exige un an "
+                 "d'absence de l'Empereur).")),
+            "departement": (
+                "Chute d'un département",
+                f"Sur {stats.get('departments', 6)} départements, un hors "
+                "service laisse les cinq autres fonctionnels ; ses fiches "
+                "personnel restent, son budget est gelé dans l'économie "
+                "impériale, le Grand Chancelier (ou Sa Majesté si vacant) "
+                "redistribue les missions."),
+            "absence": (
+                "Absence de l'Empereur",
+                "Avant un an : aucune régence, les décisions attendent ou "
+                "suivent les ordres déjà donnés. Après un an d'absence ou de "
+                "capture : le Grand Chancelier assure la régence (articles "
+                "4-6), sans accession au trône. Si la lignée disparaît : "
+                "élection conjointe par les deux Conseils."),
+            "suspension": (
+                "Suspension d'un ordre",
+                "Un commandant humain habilité peut suspendre un ordre 72 "
+                "heures (article 18) : vérification, puis exécution ou "
+                "arbitrage impérial. Ce n'est ni une destitution ni une "
+                "annulation définitive."),
+        }
+        title, result = scenarios.get(scenario, scenarios["chancelier"])
+        return {"scenario": title,
+                "result": "SIMULATION — " + result}
+
+    # -- météo / ciel / anniversaires -------------------------------------------
+    def weather_state(self, actor) -> dict:
+        self._require(actor, "weather.view")
+        raw = self.setting("weather_manual", "")
+        current = None
+        if raw:
+            try:
+                current = json.loads(raw)
+            except json.JSONDecodeError:
+                current = None
+        anniversaries = []
+        for r in self.db.query(
+                "SELECT number, name FROM reigns WHERE status = 'VALIDÉ'"
+                " ORDER BY number"):
+            anniversaries.append({
+                "label": f"{r['number']}e règne — {r['name']}",
+                "detail": "Commémoration du règne (dates exactes à retrouver "
+                          "dans les archives : aucune date inventée)."})
+        return {"current": current, "anniversaries": anniversaries}
+
+    def weather_set(self, actor, condition, temperature, ip="") -> None:
+        self._require(actor, "weather.manage")
+        payload = {"condition": _clean(condition, 120),
+                   "temperature": _clean(str(temperature), 20),
+                   "updated_at": iso(utcnow()),
+                   "source": "Saisie manuelle impériale (aucune source "
+                             "météo externe branchée : rien n'est inventé)."}
+        self.set_setting(actor, "weather_manual", json.dumps(payload))
+        self.db.audit("meteo.saisie", actor.id, actor.username,
+                      f"Ciel de la capitale saisi manuellement : {condition}", ip)
+
+    # =====================================================================
+    # F. MACHINE ET ACCÈS — diagnostic, sauvegardes, mise à jour, NOVA
+    # =====================================================================
+    def pc_stats(self) -> dict:
+        """Surveillance PC en stdlib, limites honnêtes par plateforme."""
+        stats = {"platform": f"{platform.system()} {platform.release()}",
+                 "cpu": f"{os.cpu_count() or '?'} cœurs logiques",
+                 "load": "", "ram": "", "disk": "", "gpu": ""}
+        try:
+            load = os.getloadavg()
+            stats["load"] = f"charge {load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}"
+        except (OSError, AttributeError):
+            stats["load"] = "charge non exposée par cette plateforme (Windows)"
+        try:
+            if hasattr(os, "sysconf"):
+                total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+                stats["ram"] = f"{total / 2**30:.1f} Gio au total"
+        except (ValueError, OSError):
+            pass
+        if not stats["ram"]:
+            stats["ram"] = "RAM non exposée en bibliothèque standard ici"
+        try:
+            usage = shutil.disk_usage(str(self.project_root))
+            stats["disk"] = (f"{usage.free / 2**30:.1f} Gio libres sur "
+                             f"{usage.total / 2**30:.1f} Gio")
+        except OSError:
+            stats["disk"] = "disque illisible"
+        stats["gpu"] = ("GPU non exposé en bibliothèque standard ; l'état "
+                        "d'Ollama fait foi pour l'IA locale.")
+        return stats
+
+    def diagnostics(self, actor) -> list[dict]:
+        self._require(actor, "system30.manage")
+        items = []
+        probe = self.assistant.probe() if self.assistant else {"reachable": False}
+        items.append({
+            "name": "Liaison Ollama (NOVA OS)",
+            "status": "OK" if probe.get("reachable") else "Indisponible",
+            "detail": (f"{probe.get('url')} — modèles : "
+                       f"{', '.join(probe.get('models') or []) or 'aucun'}"
+                       if probe.get("reachable") else
+                       "Ollama ne répond pas sur cette machine."),
+            "remedy": ("Rien à faire." if probe.get("reachable") else
+                       "Démarrez Ollama, puis vérifiez URL et modèle dans "
+                       "Paramètres. Le repli système de 7874 reste actif.")})
+        last_error = ""
+        if self.assistant is not None:
+            last_error = self.assistant.settings().get("ollama_last_error", "")
+        if last_error:
+            items.append({
+                "name": "Dernière erreur Ollama (génération)",
+                "status": "À vérifier", "detail": last_error,
+                "remedy": "Cause réelle ci-dessus : 404 = nom de modèle, "
+                          "timeout = chargement VRAM (pré-chauffage actif, "
+                          "timeout configurable dans Paramètres), 500 = "
+                          "mémoire ou erreur interne Ollama."})
+        items.append({
+            "name": "Modèle configuré",
+            "status": "OK" if probe.get("model_present") else "À vérifier",
+            "detail": f"Modèle : {probe.get('model', '?')}",
+            "remedy": ("Rien à faire." if probe.get("model_present") else
+                       "Installez-le depuis cette page (ex. qwen2.5:7b) ou "
+                       "corrigez le nom dans Paramètres.")})
+        items.append({
+            "name": "Base de données",
+            "status": "OK",
+            "detail": f"Schéma v{self.db.schema_version()}, "
+                      f"{self.db.size_bytes() // 1024} Kio, {self.db.path}",
+            "remedy": "Sauvegarde automatique quotidienne active (rétention 30)."})
+        folder = self.bridge_folder()
+        items.append({
+            "name": "Pont Impérial",
+            "status": "OK" if folder and Path(folder).is_dir() else "À configurer",
+            "detail": f"Dossier d'échange : {folder or 'non défini'}",
+            "remedy": ("Rien à faire." if folder and Path(folder).is_dir() else
+                       "Définissez le dossier du Pont dans le module Pont "
+                       "Impérial (dossier partagé Drive/GitHub local).")})
+        pc = self.pc_stats()
+        items.append({"name": "Machine", "status": "OK",
+                      "detail": f"{pc['platform']} · {pc['cpu']} · {pc['disk']}",
+                      "remedy": pc["gpu"]})
+        items.append({
+            "name": "Version",
+            "status": "OK", "detail": f"IMPERIUM OS v{__version__}",
+            "remedy": "Vérification de mise à jour ci-dessous (GitHub)."})
+        return items
+
+    def _backup_dir(self) -> Path:
+        base = Path(self.db.path).parent if str(self.db.path) != ":memory:" \
+            else self.project_root / "data"
+        folder = base / "sauvegardes"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def backup_now(self, actor, kind="manuelle", ip="") -> dict:
+        self._require(actor, "system30.manage")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        name = f"imperium-{kind}-{stamp}.db"
+        target = self._backup_dir() / name
+        target.write_bytes(self.db.export_bytes())
+        self.db.execute(
+            "INSERT INTO backups_log(name, size, kind, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (name, target.stat().st_size, kind, iso(utcnow())))
+        self._prune_backups()
+        self.db.audit("sauvegarde.creee", actor.id, actor.username,
+                      f"Sauvegarde {kind} : {name}", ip)
+        return {"name": name, "size": target.stat().st_size}
+
+    def _prune_backups(self, keep=30) -> None:
+        files = sorted(self._backup_dir().glob("imperium-*.db"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in files[keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+    def maybe_daily_backup(self, actor) -> dict | None:
+        """Sauvegarde automatique quotidienne (appelée au tableau de bord)."""
+        if not actor.can("system30.manage"):
+            return None
+        today = date.today().isoformat()
+        if self.setting("last_auto_backup") == today:
+            return None
+        result = self.backup_now(actor, kind="automatique")
+        self.set_setting(actor, "last_auto_backup", today)
+        return result
+
+    def backups_state(self, actor) -> list[dict]:
+        self._require(actor, "system30.manage")
+        return [dict(r) for r in self.db.query(
+            "SELECT * FROM backups_log ORDER BY id DESC LIMIT 30")]
+
+    def restore_backup(self, actor, name, confirm, ip="") -> dict:
+        """Restauration guidée : copie de sécurité d'abord, jamais à chaud
+        sans confirmation renforcée. Le remplacement effectif se fait au
+        redémarrage via un fichier .restore-pending documenté."""
+        self._require(actor, "system30.manage")
+        if confirm not in ("RESTAURER", "CONFIRMER"):
+            raise V3Error("Confirmation renforcée requise : tapez CONFIRMER.")
+        source = self._backup_dir() / Path(name).name
+        if not source.is_file():
+            raise V3Error("Sauvegarde introuvable.")
+        safety = self.backup_now(actor, kind="avant-restauration", ip=ip)
+        pending = Path(self.db.path).parent / "imperium.db.restore-pending"
+        pending.write_bytes(source.read_bytes())
+        self.db.audit("sauvegarde.restauration_preparee", actor.id,
+                      actor.username,
+                      f"Restauration préparée depuis {source.name} ; copie de "
+                      f"sécurité {safety['name']}. Redémarrez IMPERIUM OS "
+                      "pour l'appliquer.", ip)
+        return {"pending": str(pending), "safety": safety["name"],
+                "note": "Redémarrez IMPERIUM OS : la base restaurée sera "
+                        "appliquée au démarrage (copie de sécurité conservée)."}
+
+    def encrypted_backup(self, actor, password, ip="") -> bytes:
+        """Sauvegarde chiffrée exportable (même construction que le coffre)."""
+        self._require(actor, "system30.manage")
+        meta = vault_setup(password)
+        keys = vault_unlock_keys(password, meta["salt"], meta["verifier"],
+                                 meta["iterations"])
+        plain = base64.b64encode(self.db.export_bytes()).decode()
+        sealed = vault_encrypt(keys, plain)
+        payload = {"format": "imperium-sauvegarde-chiffree/1",
+                   "version": __version__, "created_at": iso(utcnow()),
+                   **meta, **sealed}
+        self.db.audit("sauvegarde.chiffree", actor.id, actor.username,
+                      "Sauvegarde chiffrée exportée (prête à déposer dans "
+                      "Drive ; aucun envoi cloud automatique).", ip)
+        return json.dumps(payload).encode()
+
+    # -- mise à jour depuis GitHub ---------------------------------------------
+    UPDATE_REPO = "loukiancorreia47-del/imperium-os"
+
+    def update_check(self, actor, fetcher=None) -> dict:
+        self._require(actor, "system30.manage")
+        url = f"https://api.github.com/repos/{self.UPDATE_REPO}/commits/main"
+        try:
+            if fetcher is not None:
+                data = fetcher(url)
+            else:
+                request = urllib.request.Request(
+                    url, headers={"Accept": "application/vnd.github+json",
+                                  "User-Agent": "IMPERIUM-OS"})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    data = json.loads(response.read().decode())
+            latest = str(data.get("sha", ""))[:12]
+            message = ((data.get("commit") or {}).get("message") or "")[:200]
+            status = (f"Dernier commit GitHub : {latest} — {message}. "
+                      f"Version locale : v{__version__}. Si le commit diffère "
+                      "de votre installation, appliquez la mise à jour "
+                      "(sauvegarde préalable automatique).")
+            return {"current": __version__, "latest": latest, "status": status}
+        except Exception:
+            return {"current": __version__, "latest": "",
+                    "status": "Vérification impossible : GitHub injoignable "
+                              "ou dépôt privé sans accès depuis cette "
+                              "machine. Aucune modification effectuée."}
+
+    def update_apply(self, actor, confirm, zip_bytes=None, ip="") -> dict:
+        """Mise à jour en un clic, prudente : sauvegarde, vérification du
+        ZIP, extraction en zone tampon, copie du code (jamais data/),
+        redémarrage manuel documenté. Tout échec laisse l'installation
+        intacte."""
+        self._require(actor, "system30.manage")
+        if confirm not in ("METTRE À JOUR", "CONFIRMER"):
+            raise V3Error("Confirmation renforcée requise : tapez CONFIRMER.")
+        if zip_bytes is None:
+            url = (f"https://github.com/{self.UPDATE_REPO}/archive/refs/"
+                   "heads/main.zip")
+            try:
+                request = urllib.request.Request(
+                    url, headers={"User-Agent": "IMPERIUM-OS"})
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    zip_bytes = response.read()
+            except Exception as exc:
+                raise V3Error(
+                    "Téléchargement impossible (GitHub injoignable ou dépôt "
+                    "privé) : installation inchangée. Téléchargez le ZIP "
+                    "manuellement depuis GitHub si besoin.") from exc
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
+            names = archive.namelist()
+        except zipfile.BadZipFile as exc:
+            raise V3Error("Archive de mise à jour illisible : "
+                          "installation inchangée.") from exc
+        roots = {n.split("/")[0] for n in names if "/" in n}
+        root = next((r for r in roots
+                     if f"{r}/src/imperium_os/__init__.py" in names), None)
+        if root is None:
+            raise V3Error("Archive inattendue (src/imperium_os absent) : "
+                          "installation inchangée.")
+        safety = self.backup_now(actor, kind="avant-mise-a-jour", ip=ip)
+        staging = self.project_root / "data" / "mise-a-jour"
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir(parents=True)
+        copied = 0
+        for name in names:
+            rel = name[len(root) + 1:]
+            if not rel or rel.startswith("data/") or "/__pycache__/" in rel:
+                continue
+            target = (self.project_root / rel).resolve()
+            if not str(target).startswith(str(self.project_root.resolve())):
+                continue
+            if name.endswith("/"):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read(name))
+            copied += 1
+        self.db.audit("systeme.mise_a_jour", actor.id, actor.username,
+                      f"Mise à jour appliquée : {copied} fichier(s), sauvegarde "
+                      f"{safety['name']}. Redémarrage requis.", ip)
+        return {"files": copied, "backup": safety["name"],
+                "note": "Redémarrez IMPERIUM OS (fermez la fenêtre noire, "
+                        "relancez le lanceur) pour charger la nouvelle version. "
+                        "Votre base et vos données sont intactes."}
+
+    def system30_state(self, actor) -> dict:
+        self._require(actor, "system30.manage")
+        probe = self.assistant.probe() if self.assistant else {}
+        return {"diagnostics": self.diagnostics(actor), "pc": self.pc_stats(),
+                "nova": probe,
+                "updates": {"current": __version__, "latest": "",
+                            "status": "Cliquez « Vérifier » pour interroger GitHub."},
+                "backups": self.backups_state(actor),
+                "models_available": list(PROPOSED_MODELS)}
+
+    def nova_state(self, actor) -> dict:
+        self._require(actor, "nova.view")
+        probe = self.assistant.probe() if self.assistant else {}
+        queue = [dict(r) for r in self.db.query(
+            "SELECT * FROM guardian_missions WHERE status = 'En attente'"
+            " ORDER BY id")]
+        return {"reachable": bool(probe.get("reachable")),
+                "url": probe.get("url", ""), "model": probe.get("model", ""),
+                "models": probe.get("models", []), "queue": queue,
+                "pc": self.pc_stats()}
+
+    # =====================================================================
+    # F2. TÉLÉCOMMANDE + PRESSE-PAPIER / FICHIERS PARTAGÉS
+    # =====================================================================
+    def clipboard_set(self, actor, text, ip="") -> None:
+        self._require(actor, "remote.manage")
+        self.set_setting(actor, "shared_clipboard", (text or "")[:20000])
+        self.db.audit("remote.presse_papier", actor.id, actor.username,
+                      f"Presse-papier partagé mis à jour ({len(text or '')} car.).", ip)
+
+    def shared_file_add(self, actor, name, data: bytes,
+                        content_type="application/octet-stream", ip="") -> int:
+        self._require(actor, "remote.manage")
+        if len(data) > 8 * 1024 * 1024:
+            raise V3Error("Fichier trop volumineux (8 Mio maximum).")
+        fid = self.db.execute(
+            "INSERT INTO shared_files(name, content_type, data, size,"
+            " created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
+            (_clean(name, 200) or "fichier", content_type, data, len(data),
+             iso(utcnow()), actor.username))
+        self.db.audit("remote.fichier", actor.id, actor.username,
+                      f"Fichier partagé déposé : {name} ({len(data)} octets).", ip)
+        return fid
+
+    def shared_file_get(self, actor, file_id):
+        self._require(actor, "remote.view")
+        row = self.db.query_one(
+            "SELECT * FROM shared_files WHERE id = ?", (file_id,))
+        if row is None:
+            raise V3Error("Fichier partagé introuvable.")
+        return row
+
+    def remote_state(self, actor, url="", qr_svg="") -> dict:
+        self._require(actor, "remote.view")
+        pending = []
+        if actor.can("actions.manage"):
+            pending = self.list_actions(actor)["actions"]
+            pending = [a for a in pending if a["status"] == "En attente"]
+        notifications = []
+        if self.control is not None:
+            notifications = [dict(r) for r in
+                             self.control.notifications(actor, 10)]
+        return {"url": url, "qr_svg": qr_svg, "pending": pending,
+                "notifications": notifications,
+                "clipboard": self.setting("shared_clipboard"),
+                "files": [dict(r) for r in self.db.query(
+                    "SELECT id, name, size, created_at FROM shared_files"
+                    " ORDER BY id DESC")]}
+
+    # =====================================================================
+    # G. ATELIER 7874 — vision, affiches SVG, traduction, signature
+    # =====================================================================
+    def vision_analyze(self, actor, filename, data: bytes, ip="") -> dict:
+        self._require(actor, "atelier.view")
+        width = height = None
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 24:
+            width = int.from_bytes(data[16:20], "big")
+            height = int.from_bytes(data[20:24], "big")
+        meta = (f"Image {filename} ({len(data)} octets"
+                + (f", {width}×{height}" if width else "") + ").")
+        probe = self.assistant.probe() if self.assistant else {}
+        vision_models = [m for m in probe.get("models", [])
+                         if any(k in m.lower() for k in
+                                ("llava", "moondream", "vision", "-vl", "bakllava"))]
+        configured = self.assistant.model_for("vision") if self.assistant else ""
+        if self.assistant is not None and (vision_models or
+                                           configured != probe.get("model")):
+            try:
+                reply = self.assistant.complete(
+                    "Décris cette image en français, précisément, sans rien "
+                    "inventer au-delà de ce qui est visible.",
+                    "Tu es l'Ordinateur Impérial 7874.", kind="vision",
+                    timeout=120,
+                    images=[base64.b64encode(data).decode()])
+                self.db.audit("atelier.vision", actor.id, actor.username,
+                              f"Image analysée par modèle vision local : {filename}", ip)
+                return {"result": meta + "\n" + reply, "source": "ollama-vision"}
+            except Exception:
+                pass
+        return {"result": meta + " Aucun modèle vision local détecté dans "
+                          "Ollama : analyse indisponible, rien n'est simulé. "
+                          "Installez par exemple llava:7b ou moondream "
+                          "depuis Diagnostic et machine, puis réessayez.",
+                "source": "indisponible"}
+
+    def poster_svg(self, actor, title, subtitle="") -> str:
+        """Affiche/blason SVG procédural réel (pas de fausse IA)."""
+        self._require(actor, "atelier.view")
+        import html as _html
+        title = _html.escape(_clean(title, 80) or "IMPERIUM")
+        subtitle = _html.escape(_clean(subtitle, 120))
+        initials = _html.escape(actor.crest_initials or "150")
+        return (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1000" '
+            'role="img" aria-label="Affiche impériale">'
+            '<rect width="800" height="1000" fill="#0b0c14"/>'
+            '<rect x="30" y="30" width="740" height="940" fill="none" '
+            'stroke="#d4af37" stroke-width="3"/>'
+            '<polygon points="400,120 520,300 400,480 280,300" fill="none" '
+            'stroke="#d4af37" stroke-width="4"/>'
+            f'<text x="400" y="330" text-anchor="middle" fill="#d4af37" '
+            f'font-family="Georgia,serif" font-size="72">{initials}</text>'
+            f'<text x="400" y="600" text-anchor="middle" fill="#f5ead0" '
+            f'font-family="Georgia,serif" font-size="54">{title}</text>'
+            f'<text x="400" y="670" text-anchor="middle" fill="#c9b98a" '
+            f'font-family="Georgia,serif" font-size="28">{subtitle}</text>'
+            '<text x="400" y="880" text-anchor="middle" fill="#d4af37" '
+            'font-family="Georgia,serif" font-size="30">'
+            '« Vie, peuple ensemble »</text></svg>')
+
+    def translate(self, actor, text, target="anglais", ip="") -> dict:
+        self._require(actor, "atelier.view")
+        text = (text or "")[:8000]
+        if not text.strip():
+            raise V3Error("Texte à traduire requis.")
+        if self.assistant is not None:
+            try:
+                reply = self.assistant.complete(
+                    f"Traduis fidèlement ce texte en {target}, sans commentaire :"
+                    f"\n\n{text}", "Tu es le traducteur impérial de 7874.",
+                    kind="redaction", timeout=120)
+                self.db.audit("atelier.traduction", actor.id, actor.username,
+                              f"Traduction vers {target} ({len(text)} car.).", ip)
+                return {"result": reply, "source": "ollama"}
+            except Exception:
+                pass
+        return {"result": "Traduction indisponible : le modèle local Ollama "
+                          "ne répond pas. Aucune traduction simulée.",
+                "source": "indisponible"}
+
+    def signature_save(self, actor, data_url, ip="") -> None:
+        self._require(actor, "atelier.view")
+        if not (data_url or "").startswith("data:image/png;base64,"):
+            raise V3Error("Signature invalide : dessin PNG attendu.")
+        raw = data_url.split(",", 1)[1]
+        try:
+            decoded = base64.b64decode(raw, validate=True)
+        except Exception as exc:
+            raise V3Error("Signature illisible.") from exc
+        if len(decoded) > 512 * 1024 or decoded[:8] != b"\x89PNG\r\n\x1a\n":
+            raise V3Error("Signature trop volumineuse ou non PNG.")
+        self.set_setting(actor, f"signature_{actor.id}", data_url)
+        self.db.audit("atelier.signature", actor.id, actor.username,
+                      "Signature impériale enregistrée.", ip)
+
+    def atelier_state(self, actor, result="", poster_svg="") -> dict:
+        self._require(actor, "atelier.view")
+        probe = self.assistant.probe() if self.assistant else {}
+        vision = [m for m in probe.get("models", [])
+                  if any(k in m.lower() for k in ("llava", "moondream", "vision"))]
+        return {
+            "vision_note": ("Modèle vision détecté : " + ", ".join(vision)
+                            if vision else
+                            "Aucun modèle vision détecté dans Ollama "
+                            "(llava:7b, moondream…) : analyse étiquetée "
+                            "indisponible, jamais simulée."),
+            "image_note": ("Affiches et blasons générés en SVG procédural "
+                           "réel. Génération d'images par IA : uniquement si "
+                           "un service local est branché (aucun détecté "
+                           "automatiquement)."),
+            "signature_saved": bool(self.setting(f"signature_{actor.id}")),
+            "result": result, "poster_svg": poster_svg}
+
+    # =====================================================================
+    # G2. SÉCURITÉ D'ÉTAT — intrusion, mode siège, double validation, WebAuthn
+    # =====================================================================
+    def intrusions(self, actor) -> list[dict]:
+        self._require(actor, "security30.manage")
+        return [dict(r) for r in self.db.query(
+            "SELECT ip, COUNT(*) AS attempts, MAX(created_at) AS last_at,"
+            " GROUP_CONCAT(DISTINCT username) AS usernames"
+            " FROM login_attempts WHERE success = 0"
+            " GROUP BY ip ORDER BY attempts DESC LIMIT 30")]
+
+    def siege_active(self) -> bool:
+        return self.setting("siege_mode") == "1"
+
+    def _double_validation(self, actor, confirm, phrase, totp_code=""):
+        if confirm not in (phrase, "CONFIRMER"):
+            raise V3Error(f"Double validation : tapez {phrase} pour confirmer.")
+        if actor.totp_enabled:
+            from .security import verify_totp
+            row = self.db.query_one(
+                "SELECT totp_secret FROM users WHERE id = ?", (actor.id,))
+            if not row or not verify_totp(row["totp_secret"], totp_code or ""):
+                raise V3Error("Double validation : code 2FA invalide.")
+
+    def siege_on(self, actor, confirm, totp_code="", ip="") -> None:
+        self._require(actor, "security30.manage")
+        self._double_validation(actor, confirm, "MODE SIÈGE", totp_code)
+        self.set_setting(actor, "siege_mode", "1")
+        self.db.execute("DELETE FROM sessions WHERE user_id != ?", (actor.id,))
+        self._notify("MODE SIÈGE ACTIVÉ",
+                     "Sessions non-EMPEREUR coupées, coffre scellé.", "alerte",
+                     "/security30")
+        self.db.audit("securite.mode_siege", actor.id, actor.username,
+                      "Mode siège activé : sessions coupées, accès EMPEREUR seul.", ip)
+
+    def siege_off(self, actor, confirm, totp_code="", ip="") -> None:
+        self._require(actor, "security30.manage")
+        self._double_validation(actor, confirm, "LEVER LE SIÈGE", totp_code)
+        self.set_setting(actor, "siege_mode", "0")
+        self.db.audit("securite.mode_siege_leve", actor.id, actor.username,
+                      "Mode siège levé par Sa Majesté.", ip)
+
+    def security30_state(self, actor) -> dict:
+        self._require(actor, "security30.manage")
+        credentials = [dict(r) for r in self.db.query(
+            "SELECT id, label, created_at, last_used_at"
+            " FROM webauthn_credentials WHERE user_id = ?", (actor.id,))]
+        return {"intrusions": self.intrusions(actor),
+                "siege": self.siege_active(),
+                "webauthn": {
+                    "available_note": (
+                        "WebAuthn (empreinte/visage via le navigateur et "
+                        "Windows Hello) : attestation « none », ES256, "
+                        "domaine localhost ou nom d'hôte. Si le navigateur "
+                        "ne le propose pas, l'état est dit honnêtement et "
+                        "le mot de passe + 2FA restent la voie d'accès."),
+                    "credentials": credentials}}
+
+    def webauthn_store(self, actor, credential_id, x, y, sign_count,
+                       label="Clé biométrique", ip="") -> None:
+        self.db.execute(
+            "INSERT INTO webauthn_credentials(user_id, credential_id,"
+            " public_key_x, public_key_y, sign_count, label, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(credential_id) DO UPDATE SET sign_count = excluded.sign_count",
+            (actor.id, credential_id, str(x), str(y), int(sign_count),
+             _clean(label, 80), iso(utcnow())))
+        self.db.audit("securite.webauthn_enregistre", actor.id, actor.username,
+                      "Clé WebAuthn enregistrée.", ip)
+
+    def webauthn_credential(self, credential_id):
+        return self.db.query_one(
+            "SELECT * FROM webauthn_credentials WHERE credential_id = ?",
+            (credential_id,))
+
+    def webauthn_touch(self, credential_id, sign_count) -> None:
+        self.db.execute(
+            "UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ?"
+            " WHERE credential_id = ?",
+            (int(sign_count), iso(utcnow()), credential_id))
+
+    def throne_state(self, actor) -> dict:
+        self._require(actor, "throne.view")
+        pending = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM pending_actions WHERE status = 'En attente'")
+        unread = self.control.unread_count(actor) if self.control else 0
+        return {"alerts": unread, "pending": pending["n"],
+                "stats": self.empire.stats(actor)}

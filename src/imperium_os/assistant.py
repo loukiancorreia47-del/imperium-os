@@ -34,12 +34,51 @@ DEFAULT_OLLAMA_MODEL = "qwen2.5"
 MAX_MESSAGE_CHARS = 2000
 HISTORY_CONTEXT = 12          # messages récents transmis au modèle
 PROBE_TIMEOUT = 2.0  # sonde rapide : ne jamais bloquer une page (retour terrain v2.0)           # secondes, test de liaison
-CHAT_TIMEOUT = 120.0          # secondes, génération locale parfois lente
+CHAT_TIMEOUT = 300.0          # secondes, 1er chargement VRAM parfois très lent
+KEEP_ALIVE = "30m"            # modèle gardé chargé entre les messages
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-:/]{0,79}$")
 
 
 class AssistantError(IdentityError):
     """Erreur affichable du module Ordinateur Impérial."""
+
+
+def describe_ollama_error(exc: Exception) -> str:
+    """Cause technique réelle d'un échec Ollama, pour le diagnostic.
+
+    Retour terrain v2.5 : sonde OK mais génération en échec à chaque
+    message, erreur avalée en message générique. On distingue désormais
+    code HTTP + message d'Ollama, timeout, connexion refusée, JSON
+    illisible — sans prétendre une cause certaine au-delà de la preuve.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        detail = ""
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+            parsed = json.loads(raw)
+            detail = str(parsed.get("error") or raw)[:300]
+        except Exception:
+            detail = ""
+        hint = ""
+        if exc.code == 404:
+            hint = (" Modèle probablement absent sous ce nom exact : "
+                    "comparez « ollama list » et le modèle configuré "
+                    "(qwen2.5 ≠ qwen2.5:7b).")
+        elif exc.code >= 500:
+            hint = (" Erreur interne d'Ollama : mémoire VRAM insuffisante "
+                    "ou modèle en cours de chargement sont des causes "
+                    "fréquentes.")
+        return f"HTTP {exc.code} d'Ollama : {detail or exc.reason}.{hint}"
+    if isinstance(exc, (TimeoutError,)) or "timed out" in str(exc).lower():
+        return ("Délai de génération dépassé (timeout) : le premier "
+                "chargement du modèle en mémoire vidéo peut être très "
+                "lent. Le pré-chauffage à l'ouverture du chat et un "
+                "timeout plus généreux (Paramètres) couvrent ce cas.")
+    if isinstance(exc, urllib.error.URLError):
+        return f"Connexion à Ollama impossible : {exc.reason}."
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        return "Réponse d'Ollama illisible (JSON invalide)."
+    return f"{type(exc).__name__} : {exc}"[:400]
 
 
 def _normalize(text: str) -> str:
@@ -108,6 +147,11 @@ class AssistantService:
         return {
             "ollama_url": values.get("ollama_url") or DEFAULT_OLLAMA_URL,
             "ollama_model": values.get("ollama_model") or DEFAULT_OLLAMA_MODEL,
+            "ollama_model_fast": values.get("ollama_model_fast") or "",
+            "ollama_model_write": values.get("ollama_model_write") or "",
+            "ollama_model_vision": values.get("ollama_model_vision") or "",
+            "ollama_timeout": values.get("ollama_timeout") or str(int(CHAT_TIMEOUT)),
+            "ollama_last_error": values.get("ollama_last_error") or "",
         }
 
     def update_settings(self, actor: User, ollama_url: str, ollama_model: str,
@@ -208,9 +252,119 @@ class AssistantService:
             " VALUES (?, ?, ?, ?, ?)",
             (user.id, role, source, content, iso(utcnow())))
 
+    def model_for(self, kind: str = "chat") -> str:
+        """Modèle selon la tâche : rapide / rédaction / vision / défaut."""
+        config = self.settings()
+        key = {"rapide": "ollama_model_fast", "redaction": "ollama_model_write",
+               "vision": "ollama_model_vision"}.get(kind, "")
+        return (config.get(key) or config["ollama_model"]) if key else config["ollama_model"]
+
+    def chat_timeout(self) -> float:
+        try:
+            return max(30.0, min(1800.0,
+                                 float(self.settings()["ollama_timeout"])))
+        except (TypeError, ValueError):
+            return CHAT_TIMEOUT
+
+    def _record_error(self, detail: str) -> None:
+        now = iso(utcnow())
+        self.db.execute(
+            "INSERT INTO settings(key, value, updated_at, updated_by)"
+            " VALUES ('ollama_last_error', ?, ?, '7874')"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
+            " updated_at = excluded.updated_at",
+            (f"{now} — {detail}"[:600], now))
+
+    def prewarm(self, user: User, ip: str = "") -> dict:
+        """Pré-chauffe le modèle (keep_alive) à l'ouverture du chat.
+
+        Appel léger /api/generate sans prompt : force le chargement en
+        VRAM avant le premier vrai message. Échec = cause réelle rendue,
+        jamais avalée.
+        """
+        import time as _time
+        if not user.can("chat.view"):
+            raise AssistantError("Votre rôle ne vous autorise pas cette conversation.")
+        config = self.settings()
+        started = _time.monotonic()
+        try:
+            self._transport(
+                config["ollama_url"] + "/api/generate",
+                {"model": config["ollama_model"], "prompt": "",
+                 "stream": False, "keep_alive": KEEP_ALIVE},
+                self.chat_timeout())
+        except Exception as exc:
+            detail = describe_ollama_error(exc)
+            self._record_error(detail)
+            self.db.audit("chat.prechauffage_echec", user.id, user.username,
+                          f"Pré-chauffage du modèle {config['ollama_model']} "
+                          f"en échec : {detail}", ip)
+            return {"ok": False, "model": config["ollama_model"],
+                    "detail": detail,
+                    "duration": round(_time.monotonic() - started, 1)}
+        duration = round(_time.monotonic() - started, 1)
+        self.db.audit("chat.prechauffage", user.id, user.username,
+                      f"Modèle {config['ollama_model']} chargé "
+                      f"({duration} s, keep_alive {KEEP_ALIVE}).", ip)
+        return {"ok": True, "model": config["ollama_model"],
+                "detail": f"Modèle chargé en {duration} s, gardé en mémoire "
+                          f"{KEEP_ALIVE}.",
+                "duration": duration}
+
+    def complete(self, prompt: str, system: str = "", kind: str = "chat",
+                 timeout: float | None = None, images: list | None = None) -> str:
+        """Appel ponctuel au modèle local ; lève AssistantError si indisponible.
+
+        Ne stocke rien, n'audite pas le contenu : l'appelant journalise.
+        """
+        config = self.settings()
+        message = {"role": "user", "content": prompt}
+        if images:
+            message["images"] = images
+        messages = ([{"role": "system", "content": system}] if system else []) + [message]
+        try:
+            data = self._transport(
+                config["ollama_url"] + "/api/chat",
+                {"model": self.model_for(kind), "messages": messages,
+                 "stream": False, "keep_alive": KEEP_ALIVE},
+                timeout or self.chat_timeout())
+        except Exception as exc:
+            detail = describe_ollama_error(exc)
+            self._record_error(detail)
+            raise AssistantError(
+                "Liaison NOVA OS indisponible. Cause technique : "
+                + detail) from exc
+        content = ((data.get("message") or {}).get("content") or "").strip()
+        if not content:
+            raise AssistantError("Réponse vide du modèle local.")
+        return content[:30000]
+
+    def pull_model(self, actor: User, model: str, ip: str = "") -> dict:
+        """Demande à Ollama d'installer un modèle (API /api/pull, non streamé
+        côté interface : l'appel attend la fin, timeout long)."""
+        if not actor.can("settings.manage"):
+            raise AssistantError("Seul l'EMPEREUR peut installer un modèle.")
+        model = (model or "").strip()
+        if not _MODEL_RE.match(model):
+            raise AssistantError("Nom de modèle invalide (ex. qwen2.5:7b).")
+        config = self.settings()
+        try:
+            data = self._transport(
+                config["ollama_url"] + "/api/pull",
+                {"model": model, "stream": False}, 3600.0)
+        except Exception as exc:
+            detail = describe_ollama_error(exc)
+            self._record_error(detail)
+            raise AssistantError(
+                "Installation impossible. Cause technique : " + detail) from exc
+        self._probe_cache = None
+        self.db.audit("parametres.modele_installe", actor.id, actor.username,
+                      f"Modèle Ollama installé depuis le site : {model}.", ip)
+        return {"model": model, "status": str(data.get("status", "ok"))}
+
     # -- conversation -------------------------------------------------------------
     def ask(self, user: User, message: str, stats: dict | None = None,
-            ip: str = "") -> dict:
+            ip: str = "", knowledge: str = "", sources: list | None = None) -> dict:
         """Pose une question à 7874 ; retourne {reply, source, liaison}.
 
         source vaut « ollama » si le modèle local a réellement répondu,
@@ -227,29 +381,48 @@ class AssistantService:
                 f"Message trop long ({MAX_MESSAGE_CHARS} caractères maximum).")
         self._store(user, "user", "utilisateur", message)
         config = self.settings()
-        reply, source = None, "systeme"
+        reply, source, result_error = None, "systeme", ""
         try:
             recent = self.history(user, HISTORY_CONTEXT)
-            messages = [{"role": "system", "content": system_prompt(user, stats)}]
+            prompt = system_prompt(user, stats)
+            if knowledge:
+                prompt += ("\n\nBase de connaissance impériale unifiée "
+                           "(sources à citer, ne rien inventer au-delà) :\n"
+                           + knowledge[:6000])
+            messages = [{"role": "system", "content": prompt}]
             messages += [{"role": r["role"], "content": r["content"]}
                          for r in recent]
             data = self._transport(
                 config["ollama_url"] + "/api/chat",
                 {"model": config["ollama_model"], "messages": messages,
-                 "stream": False},
-                CHAT_TIMEOUT)
+                 "stream": False, "keep_alive": KEEP_ALIVE,
+                 "options": {"num_ctx": 8192}},
+                self.chat_timeout())
             content = ((data.get("message") or {}).get("content") or "").strip()
             if not content:
-                raise AssistantError("Réponse vide du modèle local.")
+                raise AssistantError(
+                    "Réponse vide du modèle local (HTTP 200 sans contenu) : "
+                    "modèle peut-être encore en chargement, réessayez.")
             reply, source = content[:20000], "ollama"
-        except Exception:
+        except Exception as exc:
+            detail = describe_ollama_error(exc)
+            self._record_error(detail)
+            self.db.audit("chat.erreur_ollama", user.id, user.username,
+                          f"Échec génération modèle {config['ollama_model']} : "
+                          f"{detail}", ip)
             reply = self.fallback_reply(user, message, stats)
+            if user.role == "EMPEREUR":
+                reply += ("\n\nCause technique (diagnostic EMPEREUR) : "
+                          + detail
+                          + " Détail aussi dans Diagnostic et machine.")
+            result_error = detail
         self._store(user, "assistant", source, reply)
         self.db.audit("chat.message", user.id, user.username,
                       f"Échange avec 7874 : question de {len(message)} caractères, "
                       f"réponse source « {source} » ({len(reply)} caractères).", ip)
         return {"reply": reply, "source": source,
-                "model": config["ollama_model"], "url": config["ollama_url"]}
+                "model": config["ollama_model"], "url": config["ollama_url"],
+                "sources": sources or [], "error_detail": result_error}
 
     # -- repli système (sans IA, et il le dit) -------------------------------------
     def fallback_reply(self, user: User, message: str,

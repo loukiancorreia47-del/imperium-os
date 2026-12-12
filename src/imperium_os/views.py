@@ -385,6 +385,13 @@ CHAT_JS = """
     input.value='';input.disabled=true;
     var typing=bubble('assistant','Ordinateur Impérial 7874','','7874 réfléchit…');
     typing.classList.add('typing');
+    var started=Date.now();
+    var timer=setInterval(function(){
+      var secs=Math.round((Date.now()-started)/1000);
+      typing.lastChild.textContent='7874 réfléchit… '+secs+' s'
+        +(secs>20?' (génération locale, parfois lente au premier '
+          +'chargement du modèle — patience, Votre Majesté)':'');
+    },1000);
     var body=new URLSearchParams();
     body.set('csrf',form.querySelector('input[name=csrf]').value);
     body.set('message',text);
@@ -394,7 +401,7 @@ CHAT_JS = """
     .then(function(r){return r.json().then(function(d){
       return {ok:r.ok,data:d};});})
     .then(function(res){
-      typing.remove();
+      clearInterval(timer);typing.remove();
       if(!res.ok){bubble('assistant','7874','src-systeme',
         res.data.error||'Requête refusée.');return;}
       var meta=res.data.source==='ollama'
@@ -402,7 +409,7 @@ CHAT_JS = """
         : '7874 · réponse système (sans IA)';
       bubble('assistant',meta,'src-'+res.data.source,res.data.reply);
       if(window.__imperiumSpeak)window.__imperiumSpeak(res.data.reply);})
-    .catch(function(){typing.remove();
+    .catch(function(){clearInterval(timer);typing.remove();
       bubble('assistant','7874','src-systeme',
         'Liaison interrompue avec IMPERIUM OS. Rechargez la page.');})
     .finally(function(){input.disabled=false;input.focus();});
@@ -460,6 +467,34 @@ def layout(title: str, body: str, user=None, csrf: str = "",
           {link('/official', 'official', 'Documents officiels', 'official.view')}
           {link('/polls', 'polls', 'Vote mondial', 'polls.view')}
           {link('/search', 'search', 'Recherche', 'search.view')}
+          <div class="nav-section">Mémoire et Pont</div>
+          {link('/memory', 'archives', 'Mémoire unifiée', 'memory.view')}
+          {link('/bridge', 'globe', 'Pont Impérial', 'bridge.manage')}
+          {link('/journal', 'audit', 'Chronique du règne', 'journal.view')}
+          {link('/guardians', 'personnel', 'Les six Gardiens', 'guardians.view')}
+          {link('/council', 'decisions', 'Salle du Conseil', 'council.view')}
+          {link('/actions', 'control', 'Actions préparées', 'actions.manage')}
+          <div class="nav-section">Quotidien</div>
+          {link('/tasks', 'audit', "Bureau de l'Empereur", 'tasks.view')}
+          {link('/notes', 'chat', 'Notes rapides', 'notes.view')}
+          {link('/inbox', 'archives', 'Boîte de réception', 'inbox.view')}
+          {link('/import', 'archives', 'Import en masse', 'import.manage')}
+          {link('/trash', 'audit', 'Corbeille et versions', 'trash.manage')}
+          <div class="nav-section">Empire gouverné</div>
+          {link('/territories', 'globe', 'Carte territoriale', 'territories.view')}
+          {link('/economy', 'decisions', 'Économie impériale', 'economy.view')}
+          {link('/units', 'personnel', 'Unités impériales', 'units.view')}
+          {link('/intel', 'search', 'Renseignement', 'intel.view')}
+          {link('/constitution', 'decisions', 'Constitution vivante', 'constitution.view')}
+          {link('/simulation', 'globe', 'Simulation', 'simulation.view')}
+          {link('/weather', 'globe', 'Ciel de la capitale', 'weather.view')}
+          <div class="nav-section">Machine et présence</div>
+          {link('/nova', 'system', 'NOVA OS intégré', 'nova.view')}
+          {link('/system30', 'system', 'Diagnostic et machine', 'system30.manage')}
+          {link('/remote', 'chat', 'Télécommande', 'remote.view')}
+          {link('/throne', 'control', 'Mode trône', 'throne.view')}
+          {link('/atelier', 'search', 'Atelier 7874', 'atelier.view')}
+          {link('/security30', 'users', "Sécurité d'État", 'security30.manage')}
           <div class="nav-section">Système</div>
           {link('/notifications', 'notifications', 'Notifications' + (f' <span class="notif-badge">{unread}</span>' if unread else ''), 'notifications.view')}
           {link('/vault', 'vault', 'Coffre-fort', 'vault.manage')}
@@ -563,6 +598,51 @@ def auth_page(title: str, heading: str, intro: str, action: str,
           {confirm_field}
           <button class="btn" type="submit">{'Fonder l’Empire' if setup else 'Entrer dans l’Empire'}</button>
         </form>
+        {'' if setup else '''
+        <button class="btn ghost" type="button" id="webauthn-login-btn"
+          style="margin-top:.8rem;width:100%">Connexion biométrique (WebAuthn)</button>
+        <p class="sub" id="webauthn-login-status" style="margin-top:.5rem"></p>
+        <script>(function(){
+          var btn=document.getElementById('webauthn-login-btn');
+          var status=document.getElementById('webauthn-login-status');
+          if(!window.PublicKeyCredential||!navigator.credentials){
+            btn.disabled=true;
+            status.textContent='Biométrie non disponible sur cette '
+              +'configuration (navigateur ou contexte non sécurisé). '
+              +'Mot de passe et double authentification restent actifs.';
+            return;}
+          function b64u(buf){var bin='';new Uint8Array(buf).forEach(
+            function(b){bin+=String.fromCharCode(b);});
+            return btoa(bin).split('+').join('-').split('/').join('_')
+              .replace(/=+$/,'');}
+          function unb64u(str){str=str.replace(/-/g,'+').replace(/_/g,'/');
+            while(str.length%4)str+='=';
+            var bin=atob(str);var buf=new Uint8Array(bin.length);
+            for(var i=0;i<bin.length;i++)buf[i]=bin.charCodeAt(i);
+            return buf.buffer;}
+          function postJson(url,data){return fetch(url,{method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(data)}).then(function(r){
+              return r.json().then(function(d){
+                if(!r.ok)throw new Error(d.error||'Refusé.');return d;});});}
+          btn.addEventListener('click',function(){
+            status.textContent='Vérification biométrique en cours…';
+            postJson('/webauthn/login/options',{}).then(function(opts){
+              return navigator.credentials.get({publicKey:{
+                challenge:unb64u(opts.challenge),rpId:opts.rpId,
+                userVerification:'required',timeout:60000}});
+            }).then(function(cred){
+              return postJson('/webauthn/login',{id:cred.id,
+                authenticatorData:b64u(cred.response.authenticatorData),
+                clientDataJSON:b64u(cred.response.clientDataJSON),
+                signature:b64u(cred.response.signature)});
+            }).then(function(){window.location='/dashboard';})
+            .catch(function(err){
+              status.textContent='Biométrie refusée ou clé non '
+                +'enregistrée ('+err.message+'). Enregistrez-la d\\'abord '
+                +'dans Sécurité d\\'État, connecté par mot de passe.';});
+          });
+        })();</script>'''}
       </div></div>
     </section>"""
     return f"""{_head(title)}
@@ -1315,7 +1395,22 @@ def chat_page(user, csrf: str, history, liaison: dict,
     if liaison.get("reachable") and liaison.get("model_present"):
         liaison_html = (f'<span class="dot on"></span>'
                         f'<span>Liaison NOVA OS établie · modèle local '
-                        f'« {esc(liaison["model"])} »</span>')
+                        f'« {esc(liaison["model"])} »</span>'
+                        f'<span class="muted" id="prewarm-status">'
+                        f'Chargement du modèle en mémoire…</span>'
+                        f'<script>(function(){{'
+                        f'var el=document.getElementById("prewarm-status");'
+                        f'var body=new URLSearchParams();'
+                        f'body.set("csrf","{esc(csrf)}");'
+                        f'fetch("/chat/prewarm",{{method:"POST",headers:'
+                        f'{{"Content-Type":"application/x-www-form-urlencoded"}},'
+                        f'body:body.toString()}}).then(function(r){{return r.json();}})'
+                        f'.then(function(d){{el.textContent=d.ok?'
+                        f'"Modèle chargé ("+d.duration+" s), prêt.":'
+                        f'"Chargement en échec : "+d.detail;}})'
+                        f'.catch(function(){{el.textContent='
+                        f'"Pré-chauffage interrompu, le premier message '
+                        f'chargera le modèle.";}});}})();</script>')
     elif liaison.get("reachable"):
         liaison_html = (f'<span class="dot"></span>'
                         f'<span>Ollama répond, mais le modèle '
@@ -1443,6 +1538,23 @@ def settings_page(user, csrf: str, settings: dict, liaison: dict,
         (par exemple qwen2.5 ou qwen2.5:7b).</p>
         <p style="margin-top:1.3rem"><button class="btn" type="submit">
         Enregistrer et tester la liaison</button></p>
+      </form>
+      <form method="post" action="/settings/models" style="margin-top:1.6rem">
+        <input type="hidden" name="csrf" value="{esc(csrf)}">
+        <h2>Modèle selon la tâche</h2>
+        <label>Modèle rapide (chat, résumés)</label>
+        <input name="ollama_model_fast" value="{esc(settings.get('ollama_model_fast',''))}" placeholder="vide = modèle par défaut">
+        <label>Modèle rédaction (Gardiens, traduction)</label>
+        <input name="ollama_model_write" value="{esc(settings.get('ollama_model_write',''))}" placeholder="vide = modèle par défaut">
+        <label>Modèle vision (Atelier)</label>
+        <input name="ollama_model_vision" value="{esc(settings.get('ollama_model_vision',''))}" placeholder="ex. llava:7b">
+        <label>Délai de génération maximal (secondes)</label>
+        <input name="ollama_timeout" type="number" min="30" max="1800" value="{esc(settings.get('ollama_timeout','300'))}">
+        <p class="sub" style="margin:.4rem 0 0">Le premier chargement du modèle
+        en mémoire vidéo peut être très lent : 300 s par défaut, pré-chauffage
+        automatique à l'ouverture du chat.</p>
+        <p style="margin-top:1rem"><button class="btn ghost" type="submit">
+        Enregistrer les modèles par tâche</button></p>
       </form>
     </div>"""
 

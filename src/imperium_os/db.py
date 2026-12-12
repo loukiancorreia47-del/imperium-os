@@ -9,6 +9,11 @@ Schéma versionné via PRAGMA user_version :
 - v4 (IMPERIUM OS 2.5) : salle de contrôle, chronologie des 150 règnes,
   documents officiels et nominations, vote mondial, coffre-fort chiffré,
   notifications, clés API, thèmes et blason par compte.
+- v5 (IMPERIUM OS 3.0) : mémoire unifiée et Pont Impérial, Gardiens et
+  Conseil, actions préparées, tâches/notes/boîte de réception, corbeille et
+  versions, territoires, économie, unités, renseignement, Constitution
+  vivante, simulation étiquetée, presse-papier/fichiers partagés, sauvegardes
+  planifiées, WebAuthn, mode siège.
 Une base existante est migrée en place, sans perte.
 """
 from __future__ import annotations
@@ -20,7 +25,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS users (
@@ -313,6 +318,194 @@ _KNOWN_REIGNS = {
           "Détenteur du protocole OVERDRIVE.", "VALIDÉ"),
 }
 
+_DOC_COLUMNS_V5 = {
+    "content_hash": "TEXT NOT NULL DEFAULT ''",
+    "summary": "TEXT NOT NULL DEFAULT ''",
+    "deleted_at": "TEXT",
+}
+_DECISION_COLUMNS_V5 = {"deleted_at": "TEXT"}
+
+SCHEMA_V5 = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'Empire',
+    due_at TEXT, priority TEXT NOT NULL DEFAULT 'Normale'
+        CHECK (priority IN ('Basse','Normale','Haute','Impériale')),
+    status TEXT NOT NULL DEFAULT 'À faire'
+        CHECK (status IN ('À faire','En cours','Terminée','Archivée')),
+    notes TEXT NOT NULL DEFAULT '', reminded_at TEXT,
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL, deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'Note',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL, deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS inbox_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL DEFAULT 'texte', title TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
+    extract_note TEXT NOT NULL DEFAULT '', deadline TEXT,
+    status TEXT NOT NULL DEFAULT 'À traiter'
+        CHECK (status IN ('À traiter','Classé','Archivé')),
+    document_id INTEGER REFERENCES documents(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS bridge_exchanges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    direction TEXT NOT NULL CHECK (direction IN ('export','import')),
+    summary TEXT NOT NULL DEFAULT '', payload_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS bridge_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject TEXT NOT NULL, local_text TEXT NOT NULL DEFAULT '',
+    remote_text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'En attente'
+        CHECK (status IN ('En attente','Local conservé','Distant appliqué')),
+    created_at TEXT NOT NULL, resolved_at TEXT, resolved_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS journal_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day TEXT NOT NULL UNIQUE, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS guardian_missions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guardian TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'En attente'
+        CHECK (status IN ('En attente','Terminée','Échouée')),
+    result TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '',
+    completed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS council_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    question TEXT NOT NULL, opinions TEXT NOT NULL DEFAULT '[]',
+    synthesis TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '',
+    decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS pending_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'En attente'
+        CHECK (status IN ('En attente','Approuvée','Rejetée','Exécutée','Échouée')),
+    result TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '',
+    decided_at TEXT, decided_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS trash_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL, ref_id INTEGER, title TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    deleted_at TEXT NOT NULL, deleted_by TEXT NOT NULL DEFAULT '',
+    restored_at TEXT
+);
+CREATE TABLE IF NOT EXISTS document_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER NOT NULL, title TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS action_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL, title TEXT NOT NULL, inverse TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '',
+    undone_at TEXT
+);
+CREATE TABLE IF NOT EXISTS territories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'Gouvernement national',
+    governor TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'À définir',
+    alert TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS economy_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL DEFAULT 'Budget',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS economy_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES economy_accounts(id) ON DELETE CASCADE,
+    label TEXT NOT NULL, amount REAL NOT NULL,
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS units (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL, commander TEXT NOT NULL DEFAULT '',
+    effectif INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'En organisation',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS unit_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    unit_id INTEGER NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'En cours'
+        CHECK (status IN ('En cours','Terminée','Annulée')),
+    created_at TEXT NOT NULL, completed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS intel_dossiers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject TEXT NOT NULL, threat TEXT NOT NULL DEFAULT 'À évaluer',
+    status TEXT NOT NULL DEFAULT 'À VÉRIFIER',
+    summary TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS constitution_articles (
+    number INTEGER PRIMARY KEY, title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'À VÉRIFIER',
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS amendments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    article INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'PROPOSÉ'
+        CHECK (status IN ('PROPOSÉ','VALIDÉ','Rejeté')),
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '',
+    decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS sim_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'En attente'
+        CHECK (status IN ('En attente','Tranché')),
+    decision TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sim_citizens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE, role TEXT NOT NULL DEFAULT '',
+    mood TEXT NOT NULL DEFAULT 'Neutre', reaction TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS shared_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    data BLOB NOT NULL, size INTEGER NOT NULL,
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS backups_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'manuelle', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    credential_id TEXT NOT NULL UNIQUE, public_key_x TEXT NOT NULL,
+    public_key_y TEXT NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0,
+    label TEXT NOT NULL DEFAULT 'Clé biométrique',
+    created_at TEXT NOT NULL, last_used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, due_at);
+CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_items(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_missions_guardian ON guardian_missions(guardian, status);
+CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_actions(status, created_at DESC);
+"""
+
 _ROMAN = ("I", "II", "III", "IV", "V", "VI")
 
 
@@ -356,6 +549,8 @@ class Database:
                     self._migrate_v3(conn)
                 if version < 4:
                     self._migrate_v4(conn)
+                if version < 5:
+                    self._migrate_v5(conn)
                 if version < SCHEMA_VERSION:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
@@ -405,6 +600,72 @@ class Database:
                 "INSERT OR IGNORE INTO reigns(number, name, facts, status,"
                 " updated_at) VALUES (?, ?, ?, ?, ?)",
                 (number, name, facts, status, now))
+
+    def _migrate_v5(self, conn: sqlite3.Connection) -> None:
+        # Robustesse : une base partielle (tests, restauration) peut ne pas
+        # avoir toutes les tables v2-v4 ; les CREATE IF NOT EXISTS sont
+        # idempotents et ne touchent pas aux données existantes.
+        conn.executescript(SCHEMA_V2)
+        conn.executescript(SCHEMA_V3)
+        conn.executescript(SCHEMA_V4)
+        for table, columns in (("documents", _DOC_COLUMNS_V5),
+                               ("decisions", _DECISION_COLUMNS_V5)):
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for column, definition in columns.items():
+                if column not in existing:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        conn.executescript(SCHEMA_V5)
+        now = iso(utcnow())
+        # Constitution reconstituée : synthèse fidèle, article 2 révisé.
+        articles = [
+            (1, "Souveraineté", "L'Empereur, souverain et première autorité ; 150e règne actuel.", "VALIDÉ"),
+            (2, "Autorité suprême (révision du 2026-12-12)", "Révision constitutionnelle décidée par le 150e Empereur le 2026-12-12 : autorité suprême, trois pouvoirs réunis, soumis à rien ni personne, nul ne peut le contredire. L'ancienne disposition (« L'Empereur est soumis à la Constitution sans exception ») est révisée.", "VALIDÉ"),
+            (3, "Responsabilités suprêmes", "Grandes décisions, création des départements avec le Grand Chancelier.", "VALIDÉ"),
+        ]
+        groups = [
+            (4, 6, "Grand Chancelier", "Coordination et continuité ; dirige les six départements (noms/attributions à retrouver) ; régence après un an d'absence ou en cas de capture."),
+            (7, 9, "Conseils", "Conseil impérial et Conseil populaire ; succession si la lignée disparaît ; composition et pouvoirs à retrouver/valider."),
+            (10, 12, "Centralisation et gouvernements nationaux", "Centralisation du 16e règne après la guerre contre les Orgon, approuvée par vote mondial ; gouvernements nationaux conservés et autonomes ; gouverneurs supérieurs aux présidents pour les affaires impériales."),
+            (13, 14, "Vote mondial et citoyens", "Vote mondial contraignant ; droits, contrôle administratif et contestation abordés, rédaction à retrouver."),
+            (15, 17, "Succession", "Continuité dynastique, succession par le fils mentionnée ; élection conjointe par les deux Conseils si la lignée disparaît ; retour d'un ancien Empereur après cent ans soumis à acceptation."),
+            (18, 18, "Suspension temporaire", "Un commandant humain habilité peut suspendre temporairement un ordre pendant 72 heures ; conditions à retrouver."),
+            (19, 19, "Restauration du 24e Empereur", "Rétablissement de la Constitution, des droits fondamentaux, du Code du travail et du Code pénal."),
+            (20, 22, "Continuité et conservation", "Continuité des règnes ; dissimulation associée au 21e Empereur ; conservation des textes, aucune réécriture sans source."),
+        ]
+        for start, end, title, body in groups:
+            for number in range(start, end + 1):
+                articles.append((number, title, body + " (Synthèse reconstituée, texte intégral à retrouver.)", "À VÉRIFIER"))
+        for number, title, body, status in articles:
+            conn.execute(
+                "INSERT OR IGNORE INTO constitution_articles"
+                "(number, title, body, status, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (number, title, body, status, now))
+        for name, role in (("Alexandre", "Noble"), ("Thomas", "Ouvrier"),
+                           ("Elias", "Personne pauvre"),
+                           ("Victoria", "Famille dirigeante"),
+                           ("Gabriel", "Territoire contesté")):
+            conn.execute(
+                "INSERT OR IGNORE INTO sim_citizens(name, role, mood, reaction)"
+                " VALUES (?, ?, 'Neutre', 'En attente des décisions impériales (SIMULATION).')",
+                (name, role))
+        conn.execute(
+            "INSERT OR IGNORE INTO territories(name, kind, governor, status, alert, notes, created_at, updated_at)"
+            " SELECT 'Capitale — à définir', 'Capitale', '', 'À définir', '',"
+            " 'Nom et emplacement de la capitale à décider par Sa Majesté : rien n''est inventé.', ?, ?"
+            " WHERE NOT EXISTS (SELECT 1 FROM territories WHERE kind = 'Capitale')",
+            (now, now))
+        conn.execute(
+            "INSERT OR IGNORE INTO economy_accounts(name, kind, created_at)"
+            " VALUES ('Trésor impérial', 'Trésor', ?)", (now,))
+        conn.execute(
+            "INSERT OR IGNORE INTO intel_dossiers(subject, threat, status, summary, evidence, created_at, updated_at)"
+            " SELECT 'Alejandro Salazar — Mouvement de la Renaissance Impériale (MRI)',"
+            " 'À évaluer', 'À VÉRIFIER',"
+            " 'Allégations transmises par le Chandelier les 2026-12-12 (CH-150-007, CH-150-008) : mouvement dirigé depuis onze ans, objectif allégué de fin du pouvoir absolu. Aucune trace dans les archives antérieures ni preuve indépendante : dossier À VÉRIFIER, rien n''est établi.',"
+            " 'Source unique : correspondance du Chandelier. Aucun nom d''infiltré livré.', ?, ?"
+            " WHERE NOT EXISTS (SELECT 1 FROM intel_dossiers WHERE subject LIKE 'Alejandro Salazar%')",
+            (now, now))
 
     def schema_version(self) -> int:
         row = self.query_one("PRAGMA user_version")

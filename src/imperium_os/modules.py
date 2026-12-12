@@ -93,10 +93,10 @@ class EmpireService:
         self._require(actor, "decisions.view")
         if status in STATUSES:
             return self.db.query(
-                "SELECT * FROM decisions WHERE status = ?"
+                "SELECT * FROM decisions WHERE deleted_at IS NULL AND status = ?"
                 " ORDER BY decision_date DESC, id DESC", (status,))
         return self.db.query(
-            "SELECT * FROM decisions ORDER BY decision_date DESC, id DESC")
+            "SELECT * FROM decisions WHERE deleted_at IS NULL ORDER BY decision_date DESC, id DESC")
 
     def get_decision(self, actor: User, decision_id: int):
         self._require(actor, "decisions.view")
@@ -165,7 +165,7 @@ class EmpireService:
     def list_documents(self, actor: User, category: str = "", query: str = ""):
         self._require(actor, "archives.view")
         clause, params = self._visible_category_clause(actor)
-        sql = "SELECT * FROM documents WHERE 1 = 1" + clause
+        sql = "SELECT * FROM documents WHERE deleted_at IS NULL" + clause
         args = list(params)
         if category in ARCHIVE_CATEGORIES:
             sql += " AND category = ?"
@@ -338,11 +338,11 @@ class EmpireService:
         clause, params = self._visible_category_clause(actor)
         return {
             "decisions": self.db.query(
-                "SELECT * FROM decisions WHERE title LIKE ? OR body LIKE ?"
-                " OR author LIKE ? ORDER BY decision_date DESC LIMIT 25",
+                "SELECT * FROM decisions WHERE deleted_at IS NULL AND (title LIKE ? OR body LIKE ?"
+                " OR author LIKE ?) ORDER BY decision_date DESC LIMIT 25",
                 (like, like, like)),
             "documents": self.db.query(
-                "SELECT * FROM documents WHERE (title LIKE ? OR content LIKE ?)"
+                "SELECT * FROM documents WHERE deleted_at IS NULL AND (title LIKE ? OR content LIKE ?)"
                 + clause + " ORDER BY updated_at DESC LIMIT 25",
                 (like, like, *params)),
             "personnel": self.db.query(
@@ -368,13 +368,13 @@ class EmpireService:
             "departements": count("SELECT COUNT(*) AS n FROM departments"),
             "departements_a_retrouver": count(
                 "SELECT COUNT(*) AS n FROM departments WHERE status = 'À retrouver'"),
-            "decisions": count("SELECT COUNT(*) AS n FROM decisions"),
+            "decisions": count("SELECT COUNT(*) AS n FROM decisions WHERE deleted_at IS NULL"),
             "decisions_validees": count(
-                "SELECT COUNT(*) AS n FROM decisions WHERE status = 'VALIDÉ'"),
+                "SELECT COUNT(*) AS n FROM decisions WHERE deleted_at IS NULL AND status = 'VALIDÉ'"),
             "decisions_a_verifier": count(
-                "SELECT COUNT(*) AS n FROM decisions WHERE status = 'À VÉRIFIER'"),
+                "SELECT COUNT(*) AS n FROM decisions WHERE deleted_at IS NULL AND status = 'À VÉRIFIER'"),
             "documents": count(
-                "SELECT COUNT(*) AS n FROM documents WHERE 1 = 1" + clause, params),
+                "SELECT COUNT(*) AS n FROM documents WHERE deleted_at IS NULL" + clause, params),
             "personnel_actif": count(
                 "SELECT COUNT(*) AS n FROM personnel WHERE status = 'Actif'"),
             "grand_chancelier": chancellor["name"] if chancellor else None,

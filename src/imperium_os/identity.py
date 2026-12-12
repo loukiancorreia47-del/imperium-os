@@ -15,7 +15,12 @@ ROLES = ("EMPEREUR", "ADMINISTRATEUR", "AGENT")
 _READ_MODULES = {"departments.view", "decisions.view", "archives.view",
                  "personnel.view", "search.view", "account.view", "chat.view",
                  "control.view", "chronology.view", "polls.view",
-                 "polls.vote", "notifications.view", "official.view"}
+                 "polls.vote", "notifications.view", "official.view",
+                 "memory.view", "journal.view", "guardians.view",
+                 "council.view", "tasks.view", "notes.view", "inbox.view",
+                 "territories.view", "economy.view", "units.view",
+                 "constitution.view", "simulation.view", "weather.view",
+                 "remote.view", "throne.view", "atelier.view", "nova.view"}
 PERMISSIONS: dict[str, frozenset[str]] = {
     "EMPEREUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "users.create", "users.revoke",
@@ -24,12 +29,19 @@ PERMISSIONS: dict[str, frozenset[str]] = {
         "archives.confidential", "personnel.manage", "settings.manage",
         "chronology.manage", "nominations.manage", "official.manage",
         "polls.manage", "vault.manage", "api.manage", "overdrive.view",
-        "overdrive.manage",
+        "overdrive.manage", "bridge.manage", "guardians.manage",
+        "council.manage", "actions.manage", "tasks.manage", "notes.manage",
+        "inbox.manage", "import.manage", "trash.manage",
+        "territories.manage", "economy.manage", "units.manage",
+        "intel.view", "intel.manage", "constitution.manage",
+        "simulation.manage", "weather.manage", "system30.manage",
+        "security30.manage", "remote.manage",
     }),
     "ADMINISTRATEUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "audit.view", "system.view",
         "decisions.manage", "archives.manage", "archives.confidential",
-        "personnel.manage",
+        "personnel.manage", "tasks.manage", "notes.manage", "inbox.manage",
+        "guardians.manage", "council.manage", "intel.view",
     }),
     "AGENT": frozenset(_READ_MODULES | {"dashboard.view"}),
 }

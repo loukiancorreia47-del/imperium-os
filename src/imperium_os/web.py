@@ -11,7 +11,8 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, views, views25
+from . import __version__, views, views25, web30
+from .empire30 import V3Service
 from .assistant import AssistantError, AssistantService
 from .control import ControlError, ControlService
 from .db import Database
@@ -25,7 +26,7 @@ VAULT_COOKIE = "imperium_vault"
 CSRF_COOKIE = "imperium_csrf"
 CHALLENGE_COOKIE = "imperium_challenge"
 INTRO_COOKIE = "imperium_intro"  # "off" = intro désactivée (préférence compte)
-MAX_BODY = 512 * 1024
+MAX_BODY = 10 * 1024 * 1024
 
 
 def _png_icon(size: int) -> bytes:
@@ -59,11 +60,24 @@ def _png_icon(size: int) -> bytes:
 
 class Application:
     def __init__(self, db_path: str):
+        # Restauration préparée (v3.0) : appliquée au démarrage, copie de
+        # sécurité de l'ancienne base conservée à côté.
+        if db_path != ":memory:":
+            from pathlib import Path as _Path
+            pending = _Path(db_path).parent / "imperium.db.restore-pending"
+            if pending.is_file():
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                current = _Path(db_path)
+                if current.is_file():
+                    current.replace(
+                        current.with_name(f"imperium-avant-restauration-{stamp}.db"))
+                pending.replace(current)
         self.db = Database(db_path)
         self.identity = IdentityService(self.db)
         self.empire = EmpireService(self.db)
         self.assistant = AssistantService(self.db)
         self.control = ControlService(self.db, self.empire)
+        self.v3 = V3Service(self.db, self.empire, self.control, self.assistant)
         self.db_path = db_path
 
 
@@ -185,6 +199,32 @@ def make_handler(app: Application):
 
         def chat_stats(self, user) -> dict:
             return {**app.identity.stats(), **app.empire.stats(user)}
+
+        def _ask7874(self, user, message: str) -> dict:
+            """Chat v3.0 : mémoire unifiée sourcée + action préparée éventuelle.
+
+            Même base de connaissance que le Pont Impérial : mêmes
+            informations ici et côté Ordinateur Impérial externe, sources
+            citées. Une demande d'action est préparée, jamais exécutée
+            sans validation impériale (/actions).
+            """
+            context, sources = app.v3.knowledge_context(user, message)
+            result = app.assistant.ask(
+                user, message, stats=self.chat_stats(user), ip=self.ip,
+                knowledge=context, sources=sources)
+            if sources:
+                result["reply"] += "\n\nSources (mémoire unifiée) : " + "; ".join(
+                    f"{s['kind']} « {s['title']} » [{s['status']}, {s['date']}]"
+                    for s in sources)
+            proposed = app.v3.propose_from_chat(user, message, ip=self.ip)
+            if proposed:
+                result["reply"] += (
+                    f"\n\nAction préparée n° {proposed['id']} "
+                    f"({proposed['kind']} : {proposed['title']}) : elle attend "
+                    "votre validation dans Actions préparées — rien n'est "
+                    "exécuté sans votre feu vert, Votre Majesté.")
+                result["action_prepared"] = proposed
+            return result
 
         def forbidden(self, user=None):
             csrf, _ = self.csrf_token()
@@ -438,9 +478,20 @@ def make_handler(app: Application):
                 return self.redirect("/login", cookies)
             if user.must_change_password and path != "/account":
                 return self.redirect("/account", cookies)
+            if app.v3.siege_active() and user.role != "EMPEREUR":
+                return self.page(user, csrf, "Mode siège",
+                                 views.error_page(
+                                     "Mode <span class='gold'>siège</span>",
+                                     "L'Empire est verrouillé par Sa Majesté : "
+                                     "accès EMPEREUR seul jusqu'à la levée du siège."),
+                                 HTTPStatus.FORBIDDEN, cookies)
 
             emp = app.empire
             if path in ("/dashboard", "/control"):
+                try:
+                    app.v3.maybe_daily_backup(user)
+                except Exception:
+                    pass
                 if not user.can("control.view"):
                     return self.forbidden(user)
                 state = app.control.control_state(user)
@@ -744,6 +795,8 @@ def make_handler(app: Application):
                 return self.page(user, csrf, "Paramètres", views.settings_page(
                     user, csrf, app.assistant.settings(),
                     app.assistant.probe()), cookies=cookies)
+            if web30.handle_get(app, self, user, csrf, path, query, cookies):
+                return
             return self.not_found(user, csrf, cookies)
 
         # -- POST --------------------------------------------------------------
@@ -752,6 +805,44 @@ def make_handler(app: Application):
             self._active = path
             if self._api("POST", path):
                 return
+            content_type = self.headers.get("Content-Type", "")
+            if path.startswith("/webauthn/"):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if 0 < length <= MAX_BODY else b"{}"
+                try:
+                    payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+                except json.JSONDecodeError:
+                    payload = {}
+                user = self.current_user()
+                # CSRF exigé dès qu'une session existe ; la connexion par clé
+                # sans session repose sur le défi éphémère + signature.
+                if user is not None and not tokens_match(
+                        str(payload.get("csrf", "")),
+                        self.cookies().get(CSRF_COOKIE, "")):
+                    return self.send_json(
+                        {"error": "Jeton de sécurité invalide."},
+                        HTTPStatus.FORBIDDEN)
+                if web30.handle_webauthn(app, self, user, path, payload):
+                    return
+                return self.send_json({"error": "Route inconnue."},
+                                      HTTPStatus.NOT_FOUND)
+            if content_type.startswith("multipart/form-data"):
+                form, files = web30.parse_multipart(self)
+                if not self.check_csrf(form):
+                    return self.send_html(
+                        views.layout("Requête refusée",
+                                     "<h1>Requête <span class='gold'>refusée</span></h1>"
+                                     "<p class='sub'>Jeton de sécurité invalide.</p>"),
+                        HTTPStatus.FORBIDDEN)
+                csrf = self.cookies().get(CSRF_COOKIE, "")
+                user = self.current_user()
+                if user is None:
+                    return self.redirect("/login")
+                if app.v3.siege_active() and user.role != "EMPEREUR":
+                    return self.forbidden(user)
+                if web30.handle_post(app, self, user, csrf, path, form, files):
+                    return
+                return self.not_found(user, csrf)
             form = self.form()
             if not self.check_csrf(form):
                 return self.send_html(
@@ -801,6 +892,9 @@ def make_handler(app: Application):
                     self.cookie(CSRF_COOKIE, new_token(), 12 * 3600)))
             if user.must_change_password and path != "/account/password":
                 return self.redirect("/account")
+            if app.v3.siege_active() and user.role != "EMPEREUR" \
+                    and path != "/logout":
+                return self.forbidden(user)
 
             emp = app.empire
             try:
@@ -1044,15 +1138,18 @@ def make_handler(app: Application):
                                          365 * 24 * 3600),))
 
             # -- Ordinateur Impérial 7874 (chat)
+            if path == "/chat/prewarm":
+                if not user.can("chat.view"):
+                    return self.send_json(
+                        {"error": "Accès refusé."}, HTTPStatus.FORBIDDEN)
+                return self.send_json(app.assistant.prewarm(user, ip=self.ip))
             if path == "/chat/message":
                 if not user.can("chat.view"):
                     return self.send_json(
                         {"error": "Votre rôle ne vous autorise pas cette "
                                   "conversation."}, HTTPStatus.FORBIDDEN)
                 try:
-                    result = app.assistant.ask(
-                        user, form.get("message", ""),
-                        stats=self.chat_stats(user), ip=self.ip)
+                    result = self._ask7874(user, form.get("message", ""))
                 except AssistantError as exc:
                     return self.send_json({"error": str(exc)},
                                           HTTPStatus.BAD_REQUEST)
@@ -1061,8 +1158,7 @@ def make_handler(app: Application):
                 if not user.can("chat.view"):
                     return self.forbidden(user)
                 try:
-                    app.assistant.ask(user, form.get("message", ""),
-                                      stats=self.chat_stats(user), ip=self.ip)
+                    self._ask7874(user, form.get("message", ""))
                 except AssistantError as exc:
                     return self.page(user, csrf, "Parler à 7874",
                                      views.chat_page(
@@ -1371,6 +1467,8 @@ def make_handler(app: Application):
                 self._write(data)
                 return
 
+            if web30.handle_post(app, self, user, csrf, path, form):
+                return
             return self.not_found(user, csrf)
 
         def _account(self, user, csrf, error="", notice="", totp_setup=None,

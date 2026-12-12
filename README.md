@@ -4,6 +4,43 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## v3.0 — MAXIMALE, livrée localement (2026-12-13)
+
+Sur ordre de Sa Majesté (« je veux tout vraiment dans la V3, et même des
+choses que je n'ai pas demandé, je les veux dedans, je veux un truc
+maximal »). Détail et limites honnêtes : `docs/ARCHITECTURE_V3_0.md`.
+
+- **Mémoire unifiée + Pont Impérial** : base de connaissance unique
+  sourcée (décisions, archives, personnel, départements, chronologie,
+  tâches, notes, chronique, Constitution), chat 7874 fondé sur cette base
+  avec citations, contradictions signalées, export/import JSON haché
+  bidirectionnel avec conflits arbitrés par Sa Majesté
+  (`docs/PONT_IMPERIAL.md`), chronique quotidienne automatique.
+- **Six Gardiens dans le site** (missions via Ollama ou attente étiquetée),
+  **salle du Conseil**, **actions préparées depuis le chat** validées en
+  un clic, jamais exécutées sans validation.
+- **Utile au quotidien** : mise à jour GitHub en un clic prudente,
+  sauvegarde quotidienne (rétention 30) + restauration guidée, diagnostic
+  avec remèdes et vraie erreur Ollama, installation de modèle depuis le
+  site, import en masse classé/dédoublonné, corbeille/versions/annulation,
+  Bureau de l'Empereur, notes dictées, boîte de réception
+  photo/PDF/texte/lien, presse-papier et fichiers PC ↔ téléphone + QR,
+  résumés, modèle par tâche, lanceur `DEMARRER_IMPERIUM_OS.bat`.
+- **Empire gouverné** : carte territoriale, économie, unités, renseignement
+  (Salazar/MRI À VÉRIFIER), Constitution vivante 22 articles (article 2
+  révisé), simulateur de crise et citoyens **SIMULATION étiquetée**, météo
+  manuelle honnête.
+- **Machine et présence** : NOVA OS intégré, surveillance PC, télécommande
+  téléphone, WebAuthn best-effort réel, sauvegarde chiffrée exportable,
+  vision/traduction par modèle local si installé, affiches SVG
+  procédurales, mode trône, réveil vocal « 7874 », signature canvas,
+  sécurité d'État (intrusions, mode siège, double validation).
+- **Correctif chat (retour terrain v2.5)** : timeout de génération 300 s
+  configurable, `keep_alive` 30 min, pré-chauffage à l'ouverture du chat,
+  attente avec temps écoulé, contexte allégé, vraie cause d'erreur
+  affichée à l'EMPEREUR et dans le Diagnostic.
+- Migration automatique v2.5 → v3.0 sans perte.
+
 ## v2.5 — Salle de Contrôle Impériale, livrée localement (2026-12-12)
 
 Sur ordre de Sa Majesté (« Oui, lancez cette v2.5 poussée au maximum ») :
