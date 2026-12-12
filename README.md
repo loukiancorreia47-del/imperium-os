@@ -2,31 +2,86 @@
 
 Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian, 150e Empereur.
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
-Devise : « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
+Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
-## Objectifs
-Connexion, identité, utilisateurs, rôles, permissions, tableau de bord, modules, gestion documentaire, supervision — en local prioritaire, modulaire, testé, documenté, sauvegardé.
+## v0.1 — livrée localement (2026-12-12)
+
+Site web **Python, bibliothèque standard uniquement** (aucune installation requise),
+stockage local **SQLite**. Fonctionnalités :
+
+- **Initialisation guidée** : au premier lancement, création du compte **EMPEREUR**
+  (aucun mot de passe par défaut).
+- **Interface de connexion impériale** : connexion / déconnexion, sessions par jetons
+  aléatoires hachés en base, cookies `HttpOnly` + `SameSite=Lax`.
+- **IMPERIAL IDENTITY** : comptes, mots de passe hachés PBKDF2-HMAC-SHA256 (sel aléatoire,
+  600 000 itérations), rôles **EMPEREUR / ADMINISTRATEUR / AGENT**, permissions minimales
+  vérifiées côté serveur, création et révocation/réactivation de comptes par l'EMPEREUR
+  (la révocation tue immédiatement les sessions).
+- **Tableau de bord impérial** après connexion (statistiques, activité récente).
+- **Journal d'audit** : initialisation, connexions réussies/échouées/bloquées,
+  créations, révocations, déconnexions.
+- **NOVA CORE embryonnaire** : page d'état du système (modules, sessions, événements).
+- **Sécurité** : requêtes paramétrées, échappement HTML systématique, CSRF sur tous les
+  POST, limitation des tentatives (5 échecs / 15 min), messages d'erreur génériques,
+  en-têtes de sécurité (CSP, `X-Frame-Options`, `nosniff`, `Referrer-Policy`).
+
+## Lancer
+
+Depuis ce dossier, avec Python 3.10+ :
+
+```bash
+PYTHONPATH=src python3 -m imperium_os
+```
+
+Puis ouvrir <http://127.0.0.1:8787/> — le premier lancement affiche l'écran
+« Fonder l'Empire » pour créer le compte EMPEREUR.
+
+Options : `--host`, `--port`, `--db` (ou variables `IMPERIUM_HOST`, `IMPERIUM_PORT`,
+`IMPERIUM_DB`). Par défaut : écoute locale uniquement (`127.0.0.1:8787`),
+base dans `data/imperium.db`.
+
+Sous Windows (PowerShell) :
+
+```powershell
+$env:PYTHONPATH = "src"; python -m imperium_os
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+20 tests : hachage, création de comptes, authentification, limitation des tentatives,
+révocation, permissions par rôle, journal d'audit, parcours web complet (setup,
+connexion, CSRF, accès refusés).
 
 ## Composants
-- **IMPERIAL IDENTITY** : identités/accès, comptes, mots de passe hachés, rôles, permissions minimales, révocation, journaux ; compte principal rôle EMPEREUR ; inspiré d'Active Directory sans prétendre le reproduire.
-- **NOVA CORE** : noyau de supervision/coordination (modules, permissions, événements, traçabilité, état du système, configurations).
-- NOVA OS reste un projet distinct et complémentaire.
+
+- **IMPERIAL IDENTITY** : identités/accès, comptes, mots de passe hachés, rôles,
+  permissions minimales, révocation, journaux ; compte principal rôle EMPEREUR ;
+  inspiré d'Active Directory sans prétendre le reproduire.
+- **NOVA CORE** : noyau de supervision/coordination (modules, permissions, événements,
+  traçabilité, état du système, configurations) — embryonnaire en v0.1.
+- NOVA OS reste un projet distinct et complémentaire (IA locale Ollama/Qwen).
 
 ## État
-- Ordre de construction VALIDÉ : interface de connexion impériale, puis moteur d'identité ; chaque composant fonctionnel et testé avant le suivant.
-- Choix technique du premier module : PROPOSÉ, en attente de validation impériale.
-- Trois mécanismes du protocole OVERDRIVE : À VÉRIFIER.
-- Aucun code de production n'est commencé à ce stade.
 
-## Structure locale
-- `CADRAGE.md` — document de cadrage initial
-- `ROADMAP.md` — étapes et statuts
-- `docs/` `notes/` `architecture/` `src/` `tests/`
+- Ordre de construction VALIDÉ : interface de connexion, puis moteur d'identité ;
+  chaque composant fonctionnel et testé avant le suivant.
+- **v0.1 livrée localement** : étapes 2 et 3 fonctionnelles et testées (voir `ROADMAP.md`).
+- Choix technique réel : Python stdlib + SQLite (voir `docs/ARCHITECTURE_V0_1.md`).
+- Trois mécanismes du protocole OVERDRIVE : À VÉRIFIER.
+
+## Structure
+
+- `src/imperium_os/` — package (`security`, `db`, `identity`, `views`, `web`)
+- `tests/` — tests unitaires et d'intégration (`unittest`)
+- `data/` — base SQLite locale (non versionnée)
+- `CADRAGE.md`, `ROADMAP.md`, `docs/`, `notes/`, `architecture/`
 
 ## Liens
+
+- GitHub : https://github.com/loukiancorreia47-del/imperium-os
 - Notion (page projet) : https://app.notion.com/p/434fcd9531078125b17de5f0de52ee4b
-- Notion (tableau « Suivi — IMPERIUM OS ») : data source 434fcd95-3107-81eb-aa37-000b91e81c7d
 - Google Drive (dossier « IMPERIUM OS ») : https://drive.google.com/drive/folders/1f7mQY-UOgdeAICJQfnOmHT7LuiDjdlq4
-- Google Drive (cadrage) : https://docs.google.com/document/d/1NhtAfAKTIx1HfLVM-j0cc-s4ythFG0OT/edit?usp=drivesdk&ouid=112725068488551417358&rtpof=true&sd=true
-- Google Slides (« IMPERIUM OS — Démarrage », 7 diapositives) : https://docs.google.com/presentation/d/1FKLjXS43dlEVE9L57lZwzFqmG48V5JBiu_UoIX2hTak/edit?usp=drivesdk
-- Notion (tâche « Environnement de travail préparé », Terminé) : https://app.notion.com/p/434fcd953107810e9d1ae4b8eaf89969?pvs=204
