@@ -1,8 +1,8 @@
 """IMPERIUM OS — environnement informatique impérial modulaire.
 
-v0.1 : interface de connexion impériale + IMPERIAL IDENTITY + tableau de bord
-+ journal d'audit + NOVA CORE embryonnaire. Python, bibliothèque standard
-uniquement, stockage local SQLite.
+v1.0 : connexion impériale + IMPERIAL IDENTITY (TOTP, réinitialisation)
++ départements, décisions, archives, personnel, recherche, sauvegarde,
+NOVA CORE. Python, bibliothèque standard uniquement, stockage local SQLite.
 """
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"

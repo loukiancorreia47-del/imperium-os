@@ -1,12 +1,23 @@
-"""Accès SQLite d'IMPERIUM OS : schéma, connexions, journal d'audit."""
+"""Accès SQLite d'IMPERIUM OS : schéma, migrations, audit, sauvegarde.
+
+Schéma versionné via PRAGMA user_version :
+- v1 (IMPERIUM OS 0.1) : users, sessions, audit_log, login_attempts.
+- v2 (IMPERIUM OS 1.0) : comptes renforcés (mot de passe temporaire, TOTP,
+  codes de secours), départements, décisions, archives, personnel.
+Une base v0.1 existante est migrée en place, sans perte.
+"""
 from __future__ import annotations
 
+import os
 import sqlite3
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA = """
+SCHEMA_VERSION = 2
+
+SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -48,6 +59,84 @@ CREATE INDEX IF NOT EXISTS idx_attempts_lookup
     ON login_attempts(username, ip, created_at DESC);
 """
 
+_USER_COLUMNS_V2 = {
+    "must_change_password": "INTEGER NOT NULL DEFAULT 0",
+    "totp_secret": "TEXT NOT NULL DEFAULT ''",
+    "totp_enabled": "INTEGER NOT NULL DEFAULT 0",
+}
+
+SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS recovery_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS login_challenges (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    ip TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS departments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    position INTEGER NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    director TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'À retrouver',
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    decision_date TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'PROPOSÉ'
+        CHECK (status IN ('VALIDÉ','EN COURS','PROPOSÉ','À VÉRIFIER','ARCHIVÉ')),
+    author TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PROPOSÉ'
+        CHECK (status IN ('VALIDÉ','EN COURS','PROPOSÉ','À VÉRIFIER','ARCHIVÉ')),
+    content TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS personnel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    function TEXT NOT NULL DEFAULT '',
+    department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+    rank TEXT NOT NULL DEFAULT 'Agent impérial',
+    status TEXT NOT NULL DEFAULT 'Actif'
+        CHECK (status IN ('Actif','Suspendu','Archivé')),
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_user ON recovery_codes(user_id);
+CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status, decision_date DESC);
+CREATE INDEX IF NOT EXISTS idx_documents_category ON documents(category, status);
+CREATE INDEX IF NOT EXISTS idx_personnel_rank ON personnel(rank, status);
+"""
+
+_ROMAN = ("I", "II", "III", "IV", "V", "VI")
+
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -81,11 +170,36 @@ class Database:
         with self._lock:
             conn = self._memory or self._connect()
             try:
-                conn.executescript(SCHEMA)
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                conn.executescript(SCHEMA_V1)
+                if version < 2:
+                    self._migrate_v2(conn)
+                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             finally:
                 if self._memory is None:
                     conn.close()
+
+    def _migrate_v2(self, conn: sqlite3.Connection) -> None:
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        for column, definition in _USER_COLUMNS_V2.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+        conn.executescript(SCHEMA_V2)
+        now = iso(utcnow())
+        for position in range(1, 7):
+            conn.execute(
+                "INSERT OR IGNORE INTO departments"
+                "(position, name, director, description, status, updated_at)"
+                " VALUES (?, ?, '', ?, 'À retrouver', ?)",
+                (position,
+                 f"Département {_ROMAN[position - 1]} — nom à retrouver",
+                 "Nom et attributions à retrouver dans les archives impériales.",
+                 now))
+
+    def schema_version(self) -> int:
+        row = self.query_one("PRAGMA user_version")
+        return int(row[0]) if row else 0
 
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         with self._lock:
@@ -118,3 +232,33 @@ class Database:
             " VALUES (?, ?, ?, ?, ?, ?)",
             (iso(utcnow()), actor_id, actor_username, event, details, ip),
         )
+
+    def size_bytes(self) -> int:
+        if str(self.path) == ":memory:":
+            row = self.query_one(
+                "SELECT page_count * page_size AS n FROM pragma_page_count(),"
+                " pragma_page_size()")
+            return int(row["n"]) if row else 0
+        try:
+            return os.path.getsize(self.path)
+        except OSError:
+            return 0
+
+    def export_bytes(self) -> bytes:
+        """Copie cohérente de la base (API backup SQLite), pour sauvegarde."""
+        with self._lock:
+            source = self._memory or self._connect()
+            fd, tmp_name = tempfile.mkstemp(suffix=".db")
+            os.close(fd)
+            try:
+                dest = sqlite3.connect(tmp_name)
+                try:
+                    source.backup(dest)
+                finally:
+                    dest.close()
+                with open(tmp_name, "rb") as handle:
+                    return handle.read()
+            finally:
+                os.unlink(tmp_name)
+                if self._memory is None:
+                    source.close()

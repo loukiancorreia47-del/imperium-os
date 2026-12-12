@@ -60,3 +60,62 @@ def hash_token(token: str) -> str:
 
 def tokens_match(a: str, b: str) -> bool:
     return bool(a) and bool(b) and hmac.compare_digest(a, b)
+
+
+# -- Double authentification TOTP (RFC 6238, bibliothèque standard) ----------
+
+import struct
+import time as _time
+from urllib.parse import quote as _quote
+
+
+def new_totp_secret() -> str:
+    """Secret TOTP base32 (160 bits), compatible applications d'authentification."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _totp_at(secret: str, counter: int) -> str:
+    key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{code:06d}"
+
+
+def totp_code(secret: str, timestamp: float | None = None) -> str:
+    ts = _time.time() if timestamp is None else timestamp
+    return _totp_at(secret, int(ts) // 30)
+
+
+def verify_totp(secret: str, code: str, timestamp: float | None = None,
+                window: int = 1) -> bool:
+    """Vérifie un code TOTP à 6 chiffres, tolérance d'une période (30 s)."""
+    code = (code or "").strip().replace(" ", "")
+    if not secret or not code.isdigit() or len(code) != 6:
+        return False
+    ts = _time.time() if timestamp is None else timestamp
+    counter = int(ts) // 30
+    try:
+        return any(hmac.compare_digest(_totp_at(secret, counter + d), code)
+                   for d in range(-window, window + 1))
+    except Exception:
+        return False
+
+
+def totp_uri(secret: str, username: str, issuer: str = "IMPERIUM OS") -> str:
+    """URI otpauth:// à saisir ou scanner dans une application d'authentification."""
+    label = _quote(f"{issuer}:{username}")
+    return (f"otpauth://totp/{label}?secret={secret}"
+            f"&issuer={_quote(issuer)}&algorithm=SHA1&digits=6&period=30")
+
+
+def new_recovery_codes(count: int = 8) -> list[str]:
+    """Codes de secours à usage unique, affichés une seule fois en clair."""
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return ["-".join("".join(secrets.choice(alphabet) for _ in range(4))
+                      for _ in range(2)) for _ in range(count)]
+
+
+def hash_recovery_code(code: str) -> str:
+    normalized = (code or "").strip().upper().replace("-", "").replace(" ", "")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()

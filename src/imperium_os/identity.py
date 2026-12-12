@@ -5,20 +5,28 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from .db import Database, iso, utcnow
-from .security import hash_password, hash_token, new_token, validate_username, verify_password
+from .security import (hash_password, hash_recovery_code, hash_token, new_recovery_codes,
+                       new_token, new_totp_secret, totp_uri, validate_username,
+                       verify_password, verify_totp)
 
 ROLES = ("EMPEREUR", "ADMINISTRATEUR", "AGENT")
 
 # Permissions minimales par rôle, toujours vérifiées côté serveur.
+_READ_MODULES = {"departments.view", "decisions.view", "archives.view",
+                 "personnel.view", "search.view", "account.view"}
 PERMISSIONS: dict[str, frozenset[str]] = {
-    "EMPEREUR": frozenset({
+    "EMPEREUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "users.create", "users.revoke",
-        "audit.view", "system.view",
+        "users.reset", "audit.view", "system.view", "backup.export",
+        "departments.manage", "decisions.manage", "archives.manage",
+        "archives.confidential", "personnel.manage",
     }),
-    "ADMINISTRATEUR": frozenset({
+    "ADMINISTRATEUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "audit.view", "system.view",
+        "decisions.manage", "archives.manage", "archives.confidential",
+        "personnel.manage",
     }),
-    "AGENT": frozenset({"dashboard.view"}),
+    "AGENT": frozenset(_READ_MODULES | {"dashboard.view"}),
 }
 
 SESSION_LIFETIME = timedelta(hours=12)
@@ -39,6 +47,8 @@ class User:
     is_active: bool
     created_at: str
     last_login_at: str | None
+    must_change_password: bool = False
+    totp_enabled: bool = False
 
     def can(self, permission: str) -> bool:
         return self.is_active and permission in PERMISSIONS.get(self.role, frozenset())
@@ -49,6 +59,8 @@ def _to_user(row) -> User:
         id=row["id"], username=row["username"], display_name=row["display_name"],
         role=row["role"], is_active=bool(row["is_active"]),
         created_at=row["created_at"], last_login_at=row["last_login_at"],
+        must_change_password=bool(row["must_change_password"]),
+        totp_enabled=bool(row["totp_enabled"]),
     )
 
 
@@ -140,13 +152,8 @@ class IdentityService:
             (username, ip, since))
         return int(row["n"]) if row else 0
 
-    def authenticate(self, username: str, password: str, ip: str = "",
-                     user_agent: str = "") -> tuple[User, str]:
-        """Retourne (utilisateur, jeton de session en clair) ou lève IdentityError.
-
-        Le message est volontairement générique : il ne révèle ni si le compte
-        existe, ni s'il est désactivé.
-        """
+    def _verify_credentials(self, username: str, password: str, ip: str = ""):
+        """Vérifie identifiant + mot de passe ; retourne la ligne utilisateur."""
         username = (username or "").strip()
         generic = "Identifiant ou mot de passe incorrect."
         if self._recent_failures(username, ip) >= MAX_FAILURES:
@@ -165,7 +172,85 @@ class IdentityService:
             self.db.audit("connexion.echec", row["id"] if row else None, username,
                           "Échec de connexion.", ip)
             raise IdentityError(generic)
+        return row
+
+    def authenticate(self, username: str, password: str, ip: str = "",
+                     user_agent: str = "") -> tuple[User, str]:
+        """Connexion directe (comptes sans double authentification).
+
+        Message d'erreur volontairement générique : il ne révèle ni si le
+        compte existe, ni s'il est désactivé.
+        """
+        row = self._verify_credentials(username, password, ip)
         user = _to_user(row)
+        if user.totp_enabled:
+            raise IdentityError("Double authentification requise.")
+        token = self._open_session(user, ip, user_agent)
+        return self.get_user(user.id), token
+
+    def begin_login(self, username: str, password: str, ip: str = "",
+                    user_agent: str = "") -> dict:
+        """Première étape de connexion.
+
+        Retourne {"status": "ok", "user", "token"} ou, si la double
+        authentification est active, {"status": "totp", "user", "challenge"}
+        où challenge est un jeton éphémère (5 minutes, haché en base).
+        """
+        row = self._verify_credentials(username, password, ip)
+        user = _to_user(row)
+        if not user.totp_enabled:
+            token = self._open_session(user, ip, user_agent)
+            return {"status": "ok", "user": self.get_user(user.id), "token": token}
+        challenge = new_token()
+        now = utcnow()
+        self.db.execute(
+            "INSERT INTO login_challenges(token_hash, user_id, created_at,"
+            " expires_at, ip) VALUES (?, ?, ?, ?, ?)",
+            (hash_token(challenge), user.id, iso(now),
+             iso(now + timedelta(minutes=5)), ip))
+        self.db.audit("connexion.totp_requis", user.id, user.username,
+                      "Mot de passe accepté, code de double authentification requis.", ip)
+        return {"status": "totp", "user": user, "challenge": challenge}
+
+    def complete_totp_login(self, challenge: str, code: str, ip: str = "",
+                            user_agent: str = "") -> tuple[User, str]:
+        """Seconde étape : code TOTP ou code de secours à usage unique."""
+        row = self.db.query_one(
+            "SELECT c.*, u.username, u.totp_secret, u.totp_enabled, u.is_active"
+            " FROM login_challenges c JOIN users u ON u.id = c.user_id"
+            " WHERE c.token_hash = ? AND c.expires_at > ?",
+            (hash_token(challenge or ""), iso(utcnow())))
+        if row is None or not row["is_active"] or not row["totp_enabled"]:
+            raise IdentityError("Session de connexion expirée, veuillez recommencer.")
+        user = self.get_user(row["user_id"])
+        if verify_totp(row["totp_secret"], code or ""):
+            method = "code TOTP"
+        elif self._consume_recovery_code(user.id, code or ""):
+            method = "code de secours"
+            self.db.audit("compte.code_secours_utilise", user.id, user.username,
+                          "Un code de secours a été utilisé (usage unique).", ip)
+        else:
+            self.db.audit("connexion.totp_echec", user.id, user.username,
+                          "Code de double authentification incorrect.", ip)
+            raise IdentityError("Code incorrect.")
+        self.db.execute("DELETE FROM login_challenges WHERE token_hash = ?",
+                        (hash_token(challenge),))
+        token = self._open_session(user, ip, user_agent)
+        self.db.audit("connexion.totp_reussie", user.id, user.username,
+                      f"Double authentification réussie ({method}).", ip)
+        return self.get_user(user.id), token
+
+    def _consume_recovery_code(self, user_id: int, code: str) -> bool:
+        row = self.db.query_one(
+            "SELECT id FROM recovery_codes WHERE user_id = ? AND code_hash = ?"
+            " AND used_at IS NULL", (user_id, hash_recovery_code(code)))
+        if row is None:
+            return False
+        self.db.execute("UPDATE recovery_codes SET used_at = ? WHERE id = ?",
+                        (iso(utcnow()), row["id"]))
+        return True
+
+    def _open_session(self, user: User, ip: str = "", user_agent: str = "") -> str:
         token = new_token()
         now = utcnow()
         self.db.execute(
@@ -177,7 +262,7 @@ class IdentityService:
                         (iso(now), user.id))
         self.db.audit("connexion.reussie", user.id, user.username,
                       "Connexion réussie.", ip)
-        return self.get_user(user.id), token
+        return token
 
     def user_for_token(self, token: str) -> User | None:
         if not token:
@@ -195,6 +280,122 @@ class IdentityService:
                             (hash_token(token),))
         if user:
             self.db.audit("deconnexion", user.id, user.username, "Déconnexion.", ip)
+
+    # -- compte personnel : mot de passe, TOTP --------------------------------
+    def change_password(self, user: User, current_password: str,
+                        new_password: str, keep_token: str = "",
+                        ip: str = "") -> User:
+        row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
+        if row is None or not verify_password(current_password or "",
+                                              row["password_hash"]):
+            raise IdentityError("Mot de passe actuel incorrect.")
+        try:
+            password_hash = hash_password(new_password)
+        except ValueError as exc:
+            raise IdentityError(str(exc)) from exc
+        if verify_password(new_password, row["password_hash"]):
+            raise IdentityError("Le nouveau mot de passe doit différer de l'ancien.")
+        self.db.execute(
+            "UPDATE users SET password_hash = ?, must_change_password = 0"
+            " WHERE id = ?", (password_hash, user.id))
+        if keep_token:
+            self.db.execute(
+                "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                (user.id, hash_token(keep_token)))
+        else:
+            self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user.id,))
+        self.db.audit("compte.mot_de_passe_change", user.id, user.username,
+                      "Mot de passe modifié par le titulaire ; autres sessions fermées.", ip)
+        return self.get_user(user.id)
+
+    def reset_password(self, actor: User, user_id: int, temporary_password: str,
+                       ip: str = "") -> User:
+        """Réinitialisation par l'EMPEREUR : mot de passe temporaire à changer."""
+        if not actor.can("users.reset"):
+            raise IdentityError("Vous n'avez pas la permission de réinitialiser un mot de passe.")
+        target = self.get_user(user_id)
+        if target is None:
+            raise IdentityError("Compte introuvable.")
+        if target.id == actor.id:
+            raise IdentityError("Utilisez « Mon compte » pour changer votre propre mot de passe.")
+        try:
+            password_hash = hash_password(temporary_password)
+        except ValueError as exc:
+            raise IdentityError(str(exc)) from exc
+        self.db.execute(
+            "UPDATE users SET password_hash = ?, must_change_password = 1"
+            " WHERE id = ?", (password_hash, user_id))
+        self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        self.db.audit("compte.mot_de_passe_reinitialise", actor.id, actor.username,
+                      f"Mot de passe de {target.username} réinitialisé "
+                      "(temporaire, changement obligatoire à la connexion).", ip)
+        return self.get_user(user_id)
+
+    def begin_totp_enrollment(self, user: User) -> dict:
+        """Prépare un secret TOTP (non actif tant qu'il n'est pas confirmé)."""
+        if user.totp_enabled:
+            raise IdentityError("La double authentification est déjà active.")
+        secret = new_totp_secret()
+        self.db.execute("UPDATE users SET totp_secret = ? WHERE id = ?",
+                        (secret, user.id))
+        return {"secret": secret, "uri": totp_uri(secret, user.username)}
+
+    def confirm_totp_enrollment(self, user: User, code: str,
+                                ip: str = "") -> list[str]:
+        """Active la double authentification ; retourne les codes de secours."""
+        row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
+        if row is None or row["totp_enabled"] or not row["totp_secret"]:
+            raise IdentityError("Aucune activation de double authentification en cours.")
+        if not verify_totp(row["totp_secret"], code or ""):
+            raise IdentityError("Code incorrect : vérifiez l'heure de votre appareil.")
+        codes = new_recovery_codes(8)
+        self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user.id,))
+        now = iso(utcnow())
+        for code_value in codes:
+            self.db.execute(
+                "INSERT INTO recovery_codes(user_id, code_hash, created_at)"
+                " VALUES (?, ?, ?)",
+                (user.id, hash_recovery_code(code_value), now))
+        self.db.execute("UPDATE users SET totp_enabled = 1 WHERE id = ?", (user.id,))
+        self.db.audit("compte.totp_active", user.id, user.username,
+                      "Double authentification TOTP activée ; 8 codes de secours émis.", ip)
+        return codes
+
+    def disable_totp(self, user: User, password: str, ip: str = "") -> User:
+        row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
+        if row is None or not verify_password(password or "", row["password_hash"]):
+            raise IdentityError("Mot de passe incorrect.")
+        self.db.execute(
+            "UPDATE users SET totp_enabled = 0, totp_secret = '' WHERE id = ?",
+            (user.id,))
+        self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user.id,))
+        self.db.audit("compte.totp_desactive", user.id, user.username,
+                      "Double authentification désactivée par le titulaire.", ip)
+        return self.get_user(user.id)
+
+    def reset_totp(self, actor: User, user_id: int, ip: str = "") -> User:
+        """L'EMPEREUR réinitialise la double authentification d'un compte."""
+        if not actor.can("users.reset"):
+            raise IdentityError("Vous n'avez pas la permission de réinitialiser la double authentification.")
+        target = self.get_user(user_id)
+        if target is None:
+            raise IdentityError("Compte introuvable.")
+        if target.id == actor.id:
+            raise IdentityError("Utilisez « Mon compte » pour gérer votre double authentification.")
+        self.db.execute(
+            "UPDATE users SET totp_enabled = 0, totp_secret = '' WHERE id = ?",
+            (user_id,))
+        self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
+        self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        self.db.audit("compte.totp_reinitialise", actor.id, actor.username,
+                      f"Double authentification de {target.username} réinitialisée.", ip)
+        return self.get_user(user_id)
+
+    def recovery_codes_remaining(self, user_id: int) -> int:
+        row = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM recovery_codes"
+            " WHERE user_id = ? AND used_at IS NULL", (user_id,))
+        return int(row["n"]) if row else 0
 
     # -- audit / état ----------------------------------------------------------
     def audit_events(self, limit: int = 100) -> list:

@@ -4,6 +4,23 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## v1.0 — livrée localement (2026-12-12)
+
+Sur ordre de Sa Majesté (« Et fait la v1.0 »), le système complet :
+comptes renforcés (changement de mot de passe, réinitialisation par
+l'EMPEREUR avec changement forcé, **double authentification TOTP** +
+codes de secours à usage unique, page « Mon compte ») ; **modules métier**
+avec CRUD complet, permissions par rôle et audit de chaque écriture —
+les **six départements** (noms « à retrouver », renommables par
+l'EMPEREUR), le **registre des décisions impériales**
+(VALIDÉ / EN COURS / PROPOSÉ / À VÉRIFIER / ARCHIVÉ), les **archives
+documentaires** (12 catégories, recherche plein texte, catégorie 11
+confidentielle réservée), le **personnel impérial** (hiérarchie complète,
+poste de Grand Chancelier affiché vacant tant qu'il n'est pas pourvu) ;
+tableau de bord enrichi, **NOVA CORE** étendu, **recherche globale**,
+**sauvegarde** de la base par l'EMPEREUR, migration automatique d'une
+base v0.1. Détail : `docs/ARCHITECTURE_V1_0.md`.
+
 ## v0.1 — livrée localement (2026-12-12)
 
 Site web **Python, bibliothèque standard uniquement** (aucune installation requise),
@@ -52,9 +69,12 @@ $env:PYTHONPATH = "src"; python -m imperium_os
 python3 -m unittest discover -s tests -v
 ```
 
-20 tests : hachage, création de comptes, authentification, limitation des tentatives,
-révocation, permissions par rôle, journal d'audit, parcours web complet (setup,
-connexion, CSRF, accès refusés).
+36 tests : hachage, comptes, authentification, limitation des tentatives,
+révocation, permissions, audit, parcours web (v0.1), plus v1.0 — TOTP
+(vecteur RFC 6238, cycle complet, codes de secours), changement et
+réinitialisation de mot de passe, CRUD + permissions des quatre modules,
+confidentialité des archives, vacance du Grand Chancelier, recherche
+globale, migration v0.1 → v1.0, sauvegarde/restauration, parcours web v1.0.
 
 ## Composants
 
@@ -69,13 +89,13 @@ connexion, CSRF, accès refusés).
 
 - Ordre de construction VALIDÉ : interface de connexion, puis moteur d'identité ;
   chaque composant fonctionnel et testé avant le suivant.
-- **v0.1 livrée localement** : étapes 2 et 3 fonctionnelles et testées (voir `ROADMAP.md`).
+- **v1.0 livrée localement** le 2026-12-12 (voir `ROADMAP.md` et `docs/ARCHITECTURE_V1_0.md`).
 - Choix technique réel : Python stdlib + SQLite (voir `docs/ARCHITECTURE_V0_1.md`).
 - Trois mécanismes du protocole OVERDRIVE : À VÉRIFIER.
 
 ## Structure
 
-- `src/imperium_os/` — package (`security`, `db`, `identity`, `views`, `web`)
+- `src/imperium_os/` — package (`security`, `db`, `identity`, `modules`, `views`, `web`)
 - `tests/` — tests unitaires et d'intégration (`unittest`)
 - `data/` — base SQLite locale (non versionnée)
 - `CADRAGE.md`, `ROADMAP.md`, `docs/`, `notes/`, `architecture/`

@@ -3,26 +3,30 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__
+from . import __version__, views
 from .db import Database
 from .identity import IdentityError, IdentityService
+from .modules import (ARCHIVE_CATEGORIES, DEPARTMENT_STATUSES,
+                      PERSONNEL_STATUSES, RANKS, STATUSES, EmpireService)
 from .security import new_token, tokens_match
-from . import views
 
 SESSION_COOKIE = "imperium_session"
 CSRF_COOKIE = "imperium_csrf"
-MAX_BODY = 64 * 1024
+CHALLENGE_COOKIE = "imperium_challenge"
+MAX_BODY = 512 * 1024
 
 
 class Application:
     def __init__(self, db_path: str):
         self.db = Database(db_path)
         self.identity = IdentityService(self.db)
+        self.empire = EmpireService(self.db)
         self.db_path = db_path
 
 
@@ -31,7 +35,6 @@ def make_handler(app: Application):
         server_version = f"IMPERIUM-OS/{__version__}"
         protocol_version = "HTTP/1.1"
 
-        # -- utilitaires ------------------------------------------------------
         def log_message(self, fmt, *args):  # silence : l'audit fait foi
             pass
 
@@ -54,6 +57,15 @@ def make_handler(app: Application):
             token = self.cookies().get(CSRF_COOKIE, "")
             return (token, False) if token else (new_token(), True)
 
+        def _security_headers(self):
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+
         def send_html(self, body: str, status=HTTPStatus.OK, extra_cookies=()):
             data = body.encode("utf-8")
             self.send_response(status)
@@ -64,15 +76,6 @@ def make_handler(app: Application):
                 self.send_header("Set-Cookie", cookie)
             self.end_headers()
             self.wfile.write(data)
-
-        def _security_headers(self):
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; "
-                "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 
         def redirect(self, location: str, extra_cookies=()):
             self.send_response(HTTPStatus.SEE_OTHER)
@@ -99,17 +102,30 @@ def make_handler(app: Application):
             return tokens_match(form.get("csrf", ""),
                                 self.cookies().get(CSRF_COOKIE, ""))
 
+        def page(self, user, csrf, title, body, status=HTTPStatus.OK, cookies=()):
+            return self.send_html(views.layout(title, body, user, csrf),
+                                  status, cookies)
+
         def forbidden(self, user=None):
             csrf, _ = self.csrf_token()
-            self.send_html(views.layout(
-                "Accès refusé",
+            return self.page(
+                user, csrf, "Accès refusé",
                 "<h1>Accès <span class='gold'>refusé</span></h1>"
                 "<p class='sub'>Votre rôle ne vous autorise pas cette action, "
-                "Votre Majesté veille.</p>", user, csrf), HTTPStatus.FORBIDDEN)
+                "Votre Majesté veille.</p>", HTTPStatus.FORBIDDEN)
+
+        def not_found(self, user, csrf, cookies=()):
+            return self.page(
+                user, csrf, "Introuvable",
+                "<h1>404 — <span class='gold'>territoire inconnu</span></h1>"
+                "<p class='sub'>Cette page n'existe pas dans l'Empire.</p>",
+                HTTPStatus.NOT_FOUND, cookies)
 
         # -- GET ---------------------------------------------------------------
         def do_GET(self):
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             csrf, is_new = self.csrf_token()
             cookies = (self.cookie(CSRF_COOKIE, csrf, 12 * 3600),) if is_new else ()
             user = self.current_user()
@@ -145,45 +161,149 @@ def make_handler(app: Application):
                     "Connexion", "Connexion impériale",
                     "Identifiez-vous pour entrer dans l'Empire.",
                     "/login", csrf), extra_cookies=cookies)
+            if path == "/login/totp":
+                if not self.cookies().get(CHALLENGE_COOKIE):
+                    return self.redirect("/login", cookies)
+                return self.send_html(views.totp_login_page(csrf),
+                                      extra_cookies=cookies)
 
             if user is None:
                 return self.redirect("/login", cookies)
+            if user.must_change_password and path != "/account":
+                return self.redirect("/account", cookies)
+
+            emp = app.empire
             if path == "/dashboard":
                 if not user.can("dashboard.view"):
                     return self.forbidden(user)
-                return self.send_html(views.layout(
-                    "Tableau de bord",
-                    views.dashboard(user, app.identity.stats(),
-                                    app.identity.audit_events(8)), user, csrf),
-                    extra_cookies=cookies)
+                return self.page(user, csrf, "Tableau de bord", views.dashboard(
+                    user, app.identity.stats(), emp.stats(user),
+                    emp.list_departments(user), app.identity.audit_events(8)),
+                    cookies=cookies)
+            if path == "/account":
+                return self.page(user, csrf, "Mon compte", views.account_page(
+                    user, csrf,
+                    recovery_remaining=app.identity.recovery_codes_remaining(user.id)),
+                    cookies=cookies)
+            if path == "/departments":
+                if not user.can("departments.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Départements", views.departments_page(
+                    user, emp.list_departments(user), csrf,
+                    statuses=DEPARTMENT_STATUSES), cookies=cookies)
+            if path == "/decisions":
+                if not user.can("decisions.view"):
+                    return self.forbidden(user)
+                status_filter = query.get("status", "")
+                return self.page(user, csrf, "Décisions", views.decisions_page(
+                    user, emp.list_decisions(user, status_filter), csrf,
+                    status_filter=status_filter, statuses=STATUSES), cookies=cookies)
+            if path == "/decisions/new":
+                if not user.can("decisions.manage"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Nouvelle décision",
+                                 views.decision_form(user, csrf, statuses=STATUSES),
+                                 cookies=cookies)
+            match = re.fullmatch(r"/decisions/(\d+)(/edit)?", path)
+            if match:
+                if not user.can("decisions.view"):
+                    return self.forbidden(user)
+                decision = emp.get_decision(user, int(match.group(1)))
+                if decision is None:
+                    return self.not_found(user, csrf, cookies)
+                if match.group(2):
+                    if not user.can("decisions.manage"):
+                        return self.forbidden(user)
+                    return self.page(user, csrf, "Modifier la décision",
+                                     views.decision_form(user, csrf, decision,
+                                                         statuses=STATUSES),
+                                     cookies=cookies)
+                return self.page(user, csrf, decision["title"],
+                                 views.decision_detail(user, decision, csrf),
+                                 cookies=cookies)
+            if path == "/archives":
+                if not user.can("archives.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Archives", views.archives_page(
+                    user, emp.list_documents(user, query.get("category", ""),
+                                             query.get("q", "")), csrf,
+                    category=query.get("category", ""), query=query.get("q", ""),
+                    categories=ARCHIVE_CATEGORIES), cookies=cookies)
+            if path == "/archives/new":
+                if not user.can("archives.manage"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Nouveau document",
+                                 views.document_form(user, csrf,
+                                                     categories=ARCHIVE_CATEGORIES,
+                                                     statuses=STATUSES),
+                                 cookies=cookies)
+            match = re.fullmatch(r"/archives/(\d+)(/edit)?", path)
+            if match:
+                if not user.can("archives.view"):
+                    return self.forbidden(user)
+                document = emp.get_document(user, int(match.group(1)))
+                if document is None:
+                    return self.not_found(user, csrf, cookies)
+                if match.group(2):
+                    if not user.can("archives.manage"):
+                        return self.forbidden(user)
+                    return self.page(user, csrf, "Modifier le document",
+                                     views.document_form(user, csrf, document,
+                                                         categories=ARCHIVE_CATEGORIES,
+                                                         statuses=STATUSES),
+                                     cookies=cookies)
+                return self.page(user, csrf, document["title"],
+                                 views.document_detail(user, document, csrf),
+                                 cookies=cookies)
+            if path == "/personnel":
+                if not user.can("personnel.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Personnel", views.personnel_page(
+                    user, emp.list_personnel(user), emp.grand_chancellor(user),
+                    csrf), cookies=cookies)
+            if path == "/personnel/new":
+                if not user.can("personnel.manage"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Nouvelle fiche", views.person_form(
+                    user, csrf, emp.list_departments(user), ranks=RANKS,
+                    statuses=PERSONNEL_STATUSES), cookies=cookies)
+            match = re.fullmatch(r"/personnel/(\d+)/edit", path)
+            if match:
+                if not user.can("personnel.manage"):
+                    return self.forbidden(user)
+                person = emp.get_person(user, int(match.group(1)))
+                if person is None:
+                    return self.not_found(user, csrf, cookies)
+                return self.page(user, csrf, "Modifier la fiche", views.person_form(
+                    user, csrf, emp.list_departments(user), person, ranks=RANKS,
+                    statuses=PERSONNEL_STATUSES), cookies=cookies)
+            if path == "/search":
+                if not user.can("search.view"):
+                    return self.forbidden(user)
+                q = query.get("q", "")
+                return self.page(user, csrf, "Recherche",
+                                 views.search_page(q, emp.search(user, q)),
+                                 cookies=cookies)
             if path == "/users":
                 if not user.can("users.view"):
                     return self.forbidden(user)
-                return self.send_html(views.layout(
-                    "Comptes",
-                    views.users_page(user, app.identity.list_users(), csrf),
-                    user, csrf), extra_cookies=cookies)
+                return self.page(user, csrf, "Comptes", views.users_page(
+                    user, app.identity.list_users(), csrf), cookies=cookies)
             if path == "/audit":
                 if not user.can("audit.view"):
                     return self.forbidden(user)
-                return self.send_html(views.layout(
-                    "Journal d'audit",
-                    views.audit_page(app.identity.audit_events(100)), user, csrf),
-                    extra_cookies=cookies)
+                return self.page(user, csrf, "Journal d'audit",
+                                 views.audit_page(app.identity.audit_events(200)),
+                                 cookies=cookies)
             if path == "/system":
                 if not user.can("system.view"):
                     return self.forbidden(user)
-                return self.send_html(views.layout(
-                    "NOVA CORE",
-                    views.system_page(app.identity.stats(),
-                                      app.identity.audit_events(8),
-                                      __version__, app.db_path), user, csrf),
-                    extra_cookies=cookies)
-            return self.send_html(views.layout(
-                "Introuvable",
-                "<h1>404 — <span class='gold'>territoire inconnu</span></h1>"
-                "<p class='sub'>Cette page n'existe pas dans l'Empire.</p>",
-                user, csrf), HTTPStatus.NOT_FOUND, cookies)
+                return self.page(user, csrf, "NOVA CORE", views.system_page(
+                    app.identity.stats(), emp.stats(user),
+                    app.identity.audit_events(8), __version__, app.db_path,
+                    app.db.size_bytes(), app.db.schema_version(), csrf,
+                    user.can("backup.export")), cookies=cookies)
+            return self.not_found(user, csrf, cookies)
 
         # -- POST --------------------------------------------------------------
         def do_POST(self):
@@ -219,22 +339,75 @@ def make_handler(app: Application):
                         "/setup", csrf, error=str(exc), setup=True),
                         HTTPStatus.BAD_REQUEST)
                 return self._login(form.get("username", ""),
-                                   form.get("password", ""))
-
+                                   form.get("password", ""), csrf)
             if path == "/login":
                 return self._login(form.get("username", ""),
                                    form.get("password", ""), csrf)
+            if path == "/login/totp":
+                return self._login_totp(form.get("code", ""), csrf)
 
             user = self.current_user()
             if user is None:
                 return self.redirect("/login")
-
             if path == "/logout":
                 app.identity.logout(self.cookies().get(SESSION_COOKIE, ""), ip=self.ip)
                 return self.redirect("/login", (
                     self.cookie(SESSION_COOKIE, "", 0),
                     self.cookie(CSRF_COOKIE, new_token(), 12 * 3600)))
+            if user.must_change_password and path != "/account/password":
+                return self.redirect("/account")
 
+            emp = app.empire
+            try:
+                return self._dispatch_post(user, csrf, path, form, emp)
+            except IdentityError as exc:
+                return self.page(user, csrf, "Erreur",
+                                 f"<h1>Action <span class='gold'>refusée</span></h1>"
+                                 f"<p class='sub'>{views.esc(str(exc))}</p>"
+                                 f"<p><a href='/dashboard'>Retour au tableau de bord</a></p>",
+                                 HTTPStatus.BAD_REQUEST)
+
+        def _dispatch_post(self, user, csrf, path, form, emp):
+            # -- compte personnel
+            if path == "/account/password":
+                if form.get("new_password") != form.get("new_password2"):
+                    return self._account(user, csrf,
+                                         error="Les deux nouveaux mots de passe ne correspondent pas.")
+                try:
+                    updated = app.identity.change_password(
+                        user, form.get("current_password", ""),
+                        form.get("new_password", ""),
+                        keep_token=self.cookies().get(SESSION_COOKIE, ""),
+                        ip=self.ip)
+                except IdentityError as exc:
+                    return self._account(user, csrf, error=str(exc))
+                return self._account(updated, csrf,
+                                     notice="Mot de passe modifié. Vos autres sessions ont été fermées.")
+            if path == "/account/totp/begin":
+                try:
+                    setup = app.identity.begin_totp_enrollment(user)
+                except IdentityError as exc:
+                    return self._account(user, csrf, error=str(exc))
+                return self._account(user, csrf, totp_setup=setup)
+            if path == "/account/totp/confirm":
+                try:
+                    codes = app.identity.confirm_totp_enrollment(
+                        user, form.get("code", ""), ip=self.ip)
+                except IdentityError as exc:
+                    return self._account(user, csrf, error=str(exc))
+                return self._account(app.identity.get_user(user.id), csrf,
+                                     notice="Double authentification activée.",
+                                     recovery_codes=codes)
+            if path == "/account/totp/disable":
+                try:
+                    updated = app.identity.disable_totp(
+                        user, form.get("password", ""), ip=self.ip)
+                except IdentityError as exc:
+                    return self._account(user, csrf, error=str(exc))
+                return self._account(updated, csrf,
+                                     notice="Double authentification désactivée.")
+
+            # -- comptes (EMPEREUR)
             if path == "/users":
                 if not user.can("users.create"):
                     return self.forbidden(user)
@@ -243,40 +416,211 @@ def make_handler(app: Application):
                         user, form.get("username", ""), form.get("display_name", ""),
                         form.get("password", ""), form.get("role", "AGENT"),
                         ip=self.ip)
-                    notice = f"Compte {created.username} créé ({created.role})."
-                    error = ""
+                    notice, error = f"Compte {created.username} créé ({created.role}).", ""
                 except IdentityError as exc:
                     notice, error = "", str(exc)
-                return self.send_html(views.layout(
-                    "Comptes",
-                    views.users_page(user, app.identity.list_users(), csrf,
-                                     error=error, notice=notice), user, csrf),
+                return self.page(user, csrf, "Comptes", views.users_page(
+                    user, app.identity.list_users(), csrf, error=error,
+                    notice=notice),
                     HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK)
-
-            match = re.fullmatch(r"/users/(\d+)/(revoke|reactivate)", path)
+            match = re.fullmatch(r"/users/(\d+)/(revoke|reactivate|reset-password|reset-totp)", path)
             if match:
-                if not user.can("users.revoke"):
+                target_id, action = int(match.group(1)), match.group(2)
+                try:
+                    if action in ("revoke", "reactivate"):
+                        if not user.can("users.revoke"):
+                            return self.forbidden(user)
+                        app.identity.set_active(user, target_id,
+                                                active=(action == "reactivate"),
+                                                ip=self.ip)
+                        notice = "Compte mis à jour."
+                    elif action == "reset-password":
+                        target = app.identity.reset_password(
+                            user, target_id, form.get("temporary_password", ""),
+                            ip=self.ip)
+                        notice = (f"Mot de passe de {target.username} réinitialisé : "
+                                  "changement obligatoire à sa prochaine connexion.")
+                    else:
+                        target = app.identity.reset_totp(user, target_id, ip=self.ip)
+                        notice = f"Double authentification de {target.username} réinitialisée."
+                except IdentityError as exc:
+                    return self.page(user, csrf, "Comptes", views.users_page(
+                        user, app.identity.list_users(), csrf, error=str(exc)),
+                        HTTPStatus.BAD_REQUEST)
+                return self.page(user, csrf, "Comptes", views.users_page(
+                    user, app.identity.list_users(), csrf, notice=notice))
+
+            # -- départements
+            match = re.fullmatch(r"/departments/(\d+)/edit", path)
+            if match:
+                if not user.can("departments.manage"):
                     return self.forbidden(user)
                 try:
-                    app.identity.set_active(
-                        user, int(match.group(1)),
-                        active=(match.group(2) == "reactivate"), ip=self.ip)
+                    emp.update_department(
+                        user, int(match.group(1)), form.get("name", ""),
+                        form.get("director", ""), form.get("description", ""),
+                        form.get("status", ""), ip=self.ip)
+                    notice, error = "Département mis à jour.", ""
                 except IdentityError as exc:
-                    return self.send_html(views.layout(
-                        "Comptes",
-                        views.users_page(user, app.identity.list_users(), csrf,
-                                         error=str(exc)), user, csrf),
-                        HTTPStatus.BAD_REQUEST)
-                return self.redirect("/users")
+                    notice, error = "", str(exc)
+                return self.page(user, csrf, "Départements", views.departments_page(
+                    user, emp.list_departments(user), csrf, error=error,
+                    notice=notice, statuses=DEPARTMENT_STATUSES),
+                    HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK)
 
-            return self.send_html(views.layout(
-                "Introuvable", "<h1>404</h1>", user, csrf),
-                HTTPStatus.NOT_FOUND)
+            # -- décisions
+            if path == "/decisions/new":
+                if not user.can("decisions.manage"):
+                    return self.forbidden(user)
+                try:
+                    decision = emp.create_decision(
+                        user, form.get("title", ""), form.get("decision_date", ""),
+                        form.get("body", ""), form.get("status", "PROPOSÉ"),
+                        form.get("author", ""), ip=self.ip)
+                except IdentityError as exc:
+                    return self.page(user, csrf, "Nouvelle décision",
+                                     views.decision_form(user, csrf, error=str(exc),
+                                                         statuses=STATUSES),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect(f"/decisions/{decision['id']}")
+            match = re.fullmatch(r"/decisions/(\d+)/(edit|delete)", path)
+            if match:
+                if not user.can("decisions.manage"):
+                    return self.forbidden(user)
+                decision_id = int(match.group(1))
+                if match.group(2) == "delete":
+                    emp.delete_decision(user, decision_id, ip=self.ip)
+                    return self.redirect("/decisions")
+                try:
+                    emp.update_decision(
+                        user, decision_id, form.get("title", ""),
+                        form.get("decision_date", ""), form.get("body", ""),
+                        form.get("status", "PROPOSÉ"), form.get("author", ""),
+                        ip=self.ip)
+                except IdentityError as exc:
+                    decision = emp.get_decision(user, decision_id)
+                    return self.page(user, csrf, "Modifier la décision",
+                                     views.decision_form(user, csrf, decision,
+                                                         error=str(exc),
+                                                         statuses=STATUSES),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect(f"/decisions/{decision_id}")
+
+            # -- archives
+            if path == "/archives/new":
+                if not user.can("archives.manage"):
+                    return self.forbidden(user)
+                try:
+                    document = emp.create_document(
+                        user, form.get("title", ""), form.get("category", ""),
+                        form.get("status", "PROPOSÉ"), form.get("content", ""),
+                        ip=self.ip)
+                except IdentityError as exc:
+                    return self.page(user, csrf, "Nouveau document",
+                                     views.document_form(user, csrf, error=str(exc),
+                                                         categories=ARCHIVE_CATEGORIES,
+                                                         statuses=STATUSES),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect(f"/archives/{document['id']}")
+            match = re.fullmatch(r"/archives/(\d+)/(edit|delete)", path)
+            if match:
+                if not user.can("archives.manage"):
+                    return self.forbidden(user)
+                document_id = int(match.group(1))
+                if match.group(2) == "delete":
+                    emp.delete_document(user, document_id, ip=self.ip)
+                    return self.redirect("/archives")
+                try:
+                    emp.update_document(
+                        user, document_id, form.get("title", ""),
+                        form.get("category", ""), form.get("status", "PROPOSÉ"),
+                        form.get("content", ""), ip=self.ip)
+                except IdentityError as exc:
+                    document = emp.get_document(user, document_id)
+                    return self.page(user, csrf, "Modifier le document",
+                                     views.document_form(user, csrf, document,
+                                                         error=str(exc),
+                                                         categories=ARCHIVE_CATEGORIES,
+                                                         statuses=STATUSES),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect(f"/archives/{document_id}")
+
+            # -- personnel
+            if path == "/personnel/new":
+                if not user.can("personnel.manage"):
+                    return self.forbidden(user)
+                try:
+                    emp.create_person(
+                        user, form.get("name", ""), form.get("function", ""),
+                        form.get("department_id", ""), form.get("rank", "Agent impérial"),
+                        form.get("status", "Actif"), form.get("notes", ""), ip=self.ip)
+                except IdentityError as exc:
+                    return self.page(user, csrf, "Nouvelle fiche", views.person_form(
+                        user, csrf, emp.list_departments(user), error=str(exc),
+                        ranks=RANKS, statuses=PERSONNEL_STATUSES),
+                        HTTPStatus.BAD_REQUEST)
+                return self.redirect("/personnel")
+            match = re.fullmatch(r"/personnel/(\d+)/(edit|delete)", path)
+            if match:
+                if not user.can("personnel.manage"):
+                    return self.forbidden(user)
+                person_id = int(match.group(1))
+                if match.group(2) == "delete":
+                    emp.delete_person(user, person_id, ip=self.ip)
+                    return self.redirect("/personnel")
+                try:
+                    emp.update_person(
+                        user, person_id, form.get("name", ""),
+                        form.get("function", ""), form.get("department_id", ""),
+                        form.get("rank", "Agent impérial"),
+                        form.get("status", "Actif"), form.get("notes", ""), ip=self.ip)
+                except IdentityError as exc:
+                    person = emp.get_person(user, person_id)
+                    return self.page(user, csrf, "Modifier la fiche", views.person_form(
+                        user, csrf, emp.list_departments(user), person,
+                        error=str(exc), ranks=RANKS, statuses=PERSONNEL_STATUSES),
+                        HTTPStatus.BAD_REQUEST)
+                return self.redirect("/personnel")
+
+            # -- sauvegarde (EMPEREUR)
+            if path == "/system/backup":
+                if not user.can("backup.export"):
+                    return self.forbidden(user)
+                data = app.db.export_bytes()
+                app.db.audit("systeme.sauvegarde_exportee", user.id, user.username,
+                             f"Sauvegarde de la base exportée ({len(data)} octets).",
+                             self.ip)
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="imperium-os-sauvegarde-{stamp}.db"')
+                self.send_header("Content-Length", str(len(data)))
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            return self.not_found(user, csrf)
+
+        def _account(self, user, csrf, error="", notice="", totp_setup=None,
+                     recovery_codes=None):
+            status = HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK
+            return self.page(user, csrf, "Mon compte", views.account_page(
+                user, csrf, error=error, notice=notice,
+                recovery_remaining=app.identity.recovery_codes_remaining(user.id),
+                totp_setup=totp_setup, recovery_codes=recovery_codes), status)
+
+        def _session_cookies(self, token: str):
+            return (self.cookie(SESSION_COOKIE, token, 12 * 3600),
+                    self.cookie(CSRF_COOKIE, new_token(), 12 * 3600),
+                    self.cookie(CHALLENGE_COOKIE, "", 0))
 
         def _login(self, username: str, password: str, csrf: str = ""):
             csrf = csrf or self.cookies().get(CSRF_COOKIE, "")
             try:
-                _user, token = app.identity.authenticate(
+                result = app.identity.begin_login(
                     username, password, ip=self.ip,
                     user_agent=self.headers.get("User-Agent", ""))
             except IdentityError as exc:
@@ -285,9 +629,24 @@ def make_handler(app: Application):
                     "Identifiez-vous pour entrer dans l'Empire.",
                     "/login", csrf, error=str(exc)),
                     HTTPStatus.UNAUTHORIZED)
-            return self.redirect("/dashboard", (
-                self.cookie(SESSION_COOKIE, token, 12 * 3600),
-                self.cookie(CSRF_COOKIE, new_token(), 12 * 3600)))
+            if result["status"] == "totp":
+                return self.redirect("/login/totp", (
+                    self.cookie(CHALLENGE_COOKIE, result["challenge"], 300),
+                    self.cookie(CSRF_COOKIE, new_token(), 12 * 3600)))
+            destination = "/account" if result["user"].must_change_password else "/dashboard"
+            return self.redirect(destination, self._session_cookies(result["token"]))
+
+        def _login_totp(self, code: str, csrf: str):
+            challenge = self.cookies().get(CHALLENGE_COOKIE, "")
+            try:
+                user, token = app.identity.complete_totp_login(
+                    challenge, code, ip=self.ip,
+                    user_agent=self.headers.get("User-Agent", ""))
+            except IdentityError as exc:
+                return self.send_html(views.totp_login_page(csrf, error=str(exc)),
+                                      HTTPStatus.UNAUTHORIZED)
+            destination = "/account" if user.must_change_password else "/dashboard"
+            return self.redirect(destination, self._session_cookies(token))
 
     return Handler
 
