@@ -13,13 +13,13 @@ ROLES = ("EMPEREUR", "ADMINISTRATEUR", "AGENT")
 
 # Permissions minimales par rôle, toujours vérifiées côté serveur.
 _READ_MODULES = {"departments.view", "decisions.view", "archives.view",
-                 "personnel.view", "search.view", "account.view"}
+                 "personnel.view", "search.view", "account.view", "chat.view"}
 PERMISSIONS: dict[str, frozenset[str]] = {
     "EMPEREUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "users.create", "users.revoke",
         "users.reset", "audit.view", "system.view", "backup.export",
         "departments.manage", "decisions.manage", "archives.manage",
-        "archives.confidential", "personnel.manage",
+        "archives.confidential", "personnel.manage", "settings.manage",
     }),
     "ADMINISTRATEUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "audit.view", "system.view",
@@ -49,6 +49,7 @@ class User:
     last_login_at: str | None
     must_change_password: bool = False
     totp_enabled: bool = False
+    intro_enabled: bool = True
 
     def can(self, permission: str) -> bool:
         return self.is_active and permission in PERMISSIONS.get(self.role, frozenset())
@@ -61,6 +62,8 @@ def _to_user(row) -> User:
         created_at=row["created_at"], last_login_at=row["last_login_at"],
         must_change_password=bool(row["must_change_password"]),
         totp_enabled=bool(row["totp_enabled"]),
+        intro_enabled=bool(row["intro_enabled"])
+        if "intro_enabled" in row.keys() else True,
     )
 
 
@@ -390,6 +393,16 @@ class IdentityService:
         self.db.audit("compte.totp_reinitialise", actor.id, actor.username,
                       f"Double authentification de {target.username} réinitialisée.", ip)
         return self.get_user(user_id)
+
+    def set_intro_preference(self, user: User, enabled: bool,
+                             ip: str = "") -> User:
+        """Préférence d'intro cinématique (v2.0), propre à chaque compte."""
+        self.db.execute("UPDATE users SET intro_enabled = ? WHERE id = ?",
+                        (1 if enabled else 0, user.id))
+        self.db.audit("compte.preference_intro", user.id, user.username,
+                      "Intro cinématique " + ("activée" if enabled else "désactivée")
+                      + " par le titulaire.", ip)
+        return self.get_user(user.id)
 
     def recovery_codes_remaining(self, user_id: int) -> int:
         row = self.db.query_one(

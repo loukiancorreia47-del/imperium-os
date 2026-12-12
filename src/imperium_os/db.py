@@ -4,7 +4,9 @@ Schéma versionné via PRAGMA user_version :
 - v1 (IMPERIUM OS 0.1) : users, sessions, audit_log, login_attempts.
 - v2 (IMPERIUM OS 1.0) : comptes renforcés (mot de passe temporaire, TOTP,
   codes de secours), départements, décisions, archives, personnel.
-Une base v0.1 existante est migrée en place, sans perte.
+- v3 (IMPERIUM OS 2.0) : préférence d'intro par compte, réglages système
+  (liaison Ollama locale), historique du chat avec l'Ordinateur Impérial.
+Une base existante est migrée en place, sans perte.
 """
 from __future__ import annotations
 
@@ -15,7 +17,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS users (
@@ -135,6 +137,29 @@ CREATE INDEX IF NOT EXISTS idx_documents_category ON documents(category, status)
 CREATE INDEX IF NOT EXISTS idx_personnel_rank ON personnel(rank, status);
 """
 
+_USER_COLUMNS_V3 = {
+    "intro_enabled": "INTEGER NOT NULL DEFAULT 1",
+}
+
+SCHEMA_V3 = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+    source TEXT NOT NULL DEFAULT 'utilisateur'
+        CHECK (source IN ('utilisateur','ollama','systeme')),
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_user ON chat_messages(user_id, id);
+"""
+
 _ROMAN = ("I", "II", "III", "IV", "V", "VI")
 
 
@@ -174,6 +199,9 @@ class Database:
                 conn.executescript(SCHEMA_V1)
                 if version < 2:
                     self._migrate_v2(conn)
+                if version < 3:
+                    self._migrate_v3(conn)
+                if version < SCHEMA_VERSION:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             finally:
@@ -196,6 +224,13 @@ class Database:
                  f"Département {_ROMAN[position - 1]} — nom à retrouver",
                  "Nom et attributions à retrouver dans les archives impériales.",
                  now))
+
+    def _migrate_v3(self, conn: sqlite3.Connection) -> None:
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        for column, definition in _USER_COLUMNS_V3.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+        conn.executescript(SCHEMA_V3)
 
     def schema_version(self) -> int:
         row = self.query_one("PRAGMA user_version")

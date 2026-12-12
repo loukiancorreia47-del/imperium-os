@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, views
+from .assistant import AssistantError, AssistantService
 from .db import Database
 from .identity import IdentityError, IdentityService
 from .modules import (ARCHIVE_CATEGORIES, DEPARTMENT_STATUSES,
@@ -19,6 +20,7 @@ from .security import new_token, tokens_match
 SESSION_COOKIE = "imperium_session"
 CSRF_COOKIE = "imperium_csrf"
 CHALLENGE_COOKIE = "imperium_challenge"
+INTRO_COOKIE = "imperium_intro"  # "off" = intro désactivée (préférence compte)
 MAX_BODY = 512 * 1024
 
 
@@ -27,6 +29,7 @@ class Application:
         self.db = Database(db_path)
         self.identity = IdentityService(self.db)
         self.empire = EmpireService(self.db)
+        self.assistant = AssistantService(self.db)
         self.db_path = db_path
 
 
@@ -61,10 +64,15 @@ def make_handler(app: Application):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
+            # v2.0 : JS/CSS inline pour l'intro et le chat, favicon data URI,
+            # fetch même origine. Aucune source externe, aucun eval.
+            # Voir docs/ARCHITECTURE_V2_0.md (compromis documenté).
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; "
-                "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+                "default-src 'none'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; img-src data:; "
+                "connect-src 'self'; form-action 'self'; "
+                "base-uri 'none'; frame-ancestors 'none'")
 
         def send_html(self, body: str, status=HTTPStatus.OK, extra_cookies=()):
             data = body.encode("utf-8")
@@ -103,22 +111,49 @@ def make_handler(app: Application):
                                 self.cookies().get(CSRF_COOKIE, ""))
 
         def page(self, user, csrf, title, body, status=HTTPStatus.OK, cookies=()):
-            return self.send_html(views.layout(title, body, user, csrf),
-                                  status, cookies)
+            active = getattr(self, "_active", "")
+            for prefix in ("/dashboard", "/chat", "/departments", "/decisions",
+                           "/archives", "/personnel", "/search", "/users",
+                           "/audit", "/system", "/settings", "/account"):
+                if active == prefix or active.startswith(prefix + "/"):
+                    active = prefix
+                    break
+            return self.send_html(
+                views.layout(title, body, user, csrf, active=active),
+                status, cookies)
+
+        def send_json(self, payload: dict, status=HTTPStatus.OK):
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(data)
+
+        def intro_enabled(self) -> bool:
+            return self.cookies().get(INTRO_COOKIE, "") != "off"
+
+        def chat_stats(self, user) -> dict:
+            return {**app.identity.stats(), **app.empire.stats(user)}
 
         def forbidden(self, user=None):
             csrf, _ = self.csrf_token()
             return self.page(
                 user, csrf, "Accès refusé",
-                "<h1>Accès <span class='gold'>refusé</span></h1>"
-                "<p class='sub'>Votre rôle ne vous autorise pas cette action, "
-                "Votre Majesté veille.</p>", HTTPStatus.FORBIDDEN)
+                views.error_page(
+                    "Accès <span class='gold'>refusé</span>",
+                    "Votre rôle ne vous autorise pas cette action. "
+                    "Sa Majesté veille, et l'audit aussi."),
+                HTTPStatus.FORBIDDEN)
 
         def not_found(self, user, csrf, cookies=()):
             return self.page(
                 user, csrf, "Introuvable",
-                "<h1>404 — <span class='gold'>territoire inconnu</span></h1>"
-                "<p class='sub'>Cette page n'existe pas dans l'Empire.</p>",
+                views.error_page(
+                    "404 — <span class='gold'>territoire inconnu</span>",
+                    "Cette page n'existe pas dans l'Empire. Les archives "
+                    "n'en gardent aucune trace."),
                 HTTPStatus.NOT_FOUND, cookies)
 
         # -- GET ---------------------------------------------------------------
@@ -129,6 +164,7 @@ def make_handler(app: Application):
             csrf, is_new = self.csrf_token()
             cookies = (self.cookie(CSRF_COOKIE, csrf, 12 * 3600),) if is_new else ()
             user = self.current_user()
+            self._active = path
 
             if path == "/health":
                 payload = json.dumps({"status": "ok", "service": "IMPERIUM OS",
@@ -151,7 +187,9 @@ def make_handler(app: Application):
                     "Initialisation", "Fonder l'Empire",
                     "Premier lancement : créez le compte EMPEREUR. "
                     "Aucun mot de passe par défaut n'existe.",
-                    "/setup", csrf, setup=True), extra_cookies=cookies)
+                    "/setup", csrf, setup=True,
+                    intro_enabled=self.intro_enabled()),
+                    extra_cookies=cookies)
             if path == "/login":
                 if not app.identity.is_initialized():
                     return self.redirect("/setup", cookies)
@@ -160,7 +198,8 @@ def make_handler(app: Application):
                 return self.send_html(views.auth_page(
                     "Connexion", "Connexion impériale",
                     "Identifiez-vous pour entrer dans l'Empire.",
-                    "/login", csrf), extra_cookies=cookies)
+                    "/login", csrf, intro_enabled=self.intro_enabled()),
+                    extra_cookies=cookies)
             if path == "/login/totp":
                 if not self.cookies().get(CHALLENGE_COOKIE):
                     return self.redirect("/login", cookies)
@@ -302,12 +341,26 @@ def make_handler(app: Application):
                     app.identity.stats(), emp.stats(user),
                     app.identity.audit_events(8), __version__, app.db_path,
                     app.db.size_bytes(), app.db.schema_version(), csrf,
-                    user.can("backup.export")), cookies=cookies)
+                    user.can("backup.export"),
+                    liaison=app.assistant.probe()), cookies=cookies)
+            if path == "/chat":
+                if not user.can("chat.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Parler à 7874", views.chat_page(
+                    user, csrf, app.assistant.history(user),
+                    app.assistant.probe()), cookies=cookies)
+            if path == "/settings":
+                if not user.can("settings.manage"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Paramètres", views.settings_page(
+                    user, csrf, app.assistant.settings(),
+                    app.assistant.probe()), cookies=cookies)
             return self.not_found(user, csrf, cookies)
 
         # -- POST --------------------------------------------------------------
         def do_POST(self):
             path = urlparse(self.path).path
+            self._active = path
             form = self.form()
             if not self.check_csrf(form):
                 return self.send_html(
@@ -327,7 +380,7 @@ def make_handler(app: Application):
                         "Premier lancement : créez le compte EMPEREUR.",
                         "/setup", csrf,
                         error="Les deux mots de passe ne correspondent pas.",
-                        setup=True), HTTPStatus.BAD_REQUEST)
+                        setup=True, intro_enabled=False), HTTPStatus.BAD_REQUEST)
                 try:
                     app.identity.create_emperor(
                         form.get("username", ""), form.get("display_name", ""),
@@ -336,7 +389,8 @@ def make_handler(app: Application):
                     return self.send_html(views.auth_page(
                         "Initialisation", "Fonder l'Empire",
                         "Premier lancement : créez le compte EMPEREUR.",
-                        "/setup", csrf, error=str(exc), setup=True),
+                        "/setup", csrf, error=str(exc), setup=True,
+                        intro_enabled=False),
                         HTTPStatus.BAD_REQUEST)
                 return self._login(form.get("username", ""),
                                    form.get("password", ""), csrf)
@@ -582,6 +636,74 @@ def make_handler(app: Application):
                         HTTPStatus.BAD_REQUEST)
                 return self.redirect("/personnel")
 
+            # -- préférence d'intro
+            if path == "/account/intro":
+                enabled = form.get("intro_enabled") == "1"
+                updated = app.identity.set_intro_preference(user, enabled,
+                                                            ip=self.ip)
+                return self.page(
+                    updated, csrf, "Mon compte",
+                    views.account_page(
+                        updated, csrf,
+                        notice="Intro cinématique "
+                               + ("activée." if enabled else "désactivée."),
+                        recovery_remaining=app.identity.recovery_codes_remaining(user.id)),
+                    cookies=(self.cookie(INTRO_COOKIE,
+                                         "on" if enabled else "off",
+                                         365 * 24 * 3600),))
+
+            # -- Ordinateur Impérial 7874 (chat)
+            if path == "/chat/message":
+                if not user.can("chat.view"):
+                    return self.send_json(
+                        {"error": "Votre rôle ne vous autorise pas cette "
+                                  "conversation."}, HTTPStatus.FORBIDDEN)
+                try:
+                    result = app.assistant.ask(
+                        user, form.get("message", ""),
+                        stats=self.chat_stats(user), ip=self.ip)
+                except AssistantError as exc:
+                    return self.send_json({"error": str(exc)},
+                                          HTTPStatus.BAD_REQUEST)
+                return self.send_json(result)
+            if path == "/chat":
+                if not user.can("chat.view"):
+                    return self.forbidden(user)
+                try:
+                    app.assistant.ask(user, form.get("message", ""),
+                                      stats=self.chat_stats(user), ip=self.ip)
+                except AssistantError as exc:
+                    return self.page(user, csrf, "Parler à 7874",
+                                     views.chat_page(
+                                         user, csrf,
+                                         app.assistant.history(user),
+                                         app.assistant.probe(),
+                                         error=str(exc)),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect("/chat")
+            if path == "/chat/clear":
+                if not user.can("chat.view"):
+                    return self.forbidden(user)
+                app.assistant.clear_history(user, ip=self.ip)
+                return self.redirect("/chat")
+
+            # -- paramètres de la liaison (EMPEREUR)
+            if path == "/settings":
+                if not user.can("settings.manage"):
+                    return self.forbidden(user)
+                try:
+                    settings = app.assistant.update_settings(
+                        user, form.get("ollama_url", ""),
+                        form.get("ollama_model", ""), ip=self.ip)
+                    notice, error = "Paramètres enregistrés.", ""
+                except AssistantError as exc:
+                    settings = app.assistant.settings()
+                    notice, error = "", str(exc)
+                return self.page(user, csrf, "Paramètres", views.settings_page(
+                    user, csrf, settings, app.assistant.probe(),
+                    error=error, notice=notice),
+                    HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK)
+
             # -- sauvegarde (EMPEREUR)
             if path == "/system/backup":
                 if not user.can("backup.export"):
@@ -612,10 +734,12 @@ def make_handler(app: Application):
                 recovery_remaining=app.identity.recovery_codes_remaining(user.id),
                 totp_setup=totp_setup, recovery_codes=recovery_codes), status)
 
-        def _session_cookies(self, token: str):
+        def _session_cookies(self, token: str, user=None):
+            intro = "on" if (user is None or user.intro_enabled) else "off"
             return (self.cookie(SESSION_COOKIE, token, 12 * 3600),
                     self.cookie(CSRF_COOKIE, new_token(), 12 * 3600),
-                    self.cookie(CHALLENGE_COOKIE, "", 0))
+                    self.cookie(CHALLENGE_COOKIE, "", 0),
+                    self.cookie(INTRO_COOKIE, intro, 365 * 24 * 3600))
 
         def _login(self, username: str, password: str, csrf: str = ""):
             csrf = csrf or self.cookies().get(CSRF_COOKIE, "")
@@ -627,14 +751,16 @@ def make_handler(app: Application):
                 return self.send_html(views.auth_page(
                     "Connexion", "Connexion impériale",
                     "Identifiez-vous pour entrer dans l'Empire.",
-                    "/login", csrf, error=str(exc)),
+                    "/login", csrf, error=str(exc), intro_enabled=False),
                     HTTPStatus.UNAUTHORIZED)
             if result["status"] == "totp":
                 return self.redirect("/login/totp", (
                     self.cookie(CHALLENGE_COOKIE, result["challenge"], 300),
                     self.cookie(CSRF_COOKIE, new_token(), 12 * 3600)))
             destination = "/account" if result["user"].must_change_password else "/dashboard"
-            return self.redirect(destination, self._session_cookies(result["token"]))
+            return self.redirect(destination,
+                                 self._session_cookies(result["token"],
+                                                       result["user"]))
 
         def _login_totp(self, code: str, csrf: str):
             challenge = self.cookies().get(CHALLENGE_COOKIE, "")
@@ -646,7 +772,7 @@ def make_handler(app: Application):
                 return self.send_html(views.totp_login_page(csrf, error=str(exc)),
                                       HTTPStatus.UNAUTHORIZED)
             destination = "/account" if user.must_change_password else "/dashboard"
-            return self.redirect(destination, self._session_cookies(token))
+            return self.redirect(destination, self._session_cookies(token, user))
 
     return Handler
 

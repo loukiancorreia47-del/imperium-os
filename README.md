@@ -4,6 +4,29 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## v2.0 — livrée localement (2026-12-12)
+
+Sur ordre de Sa Majesté (« une V2 plus propre, graphiquement surtout »,
+« une intro comme si c'était un vrai truc de ouf », « Pousse-le au max »,
+« j'aimerais pouvoir te parler mais depuis le site ») :
+
+- **Refonte graphique complète** : thème impérial noir/or, navigation
+  latérale avec icônes SVG, blason impérial, badges de statut colorés,
+  jauges, états vides, 404 impériale, responsive — zéro ressource externe.
+- **Intro cinématique** à la connexion : blason animé, lignes de statut
+  (« Ordinateur Impérial 7874 — démarrage des systèmes… », « Autorité
+  impériale reconnue. »), barre de progression, bouton « Passer »,
+  `prefers-reduced-motion` respecté, désactivable dans Mon compte.
+- **Parler à 7874 depuis le site** (page « Parler à 7874 ») : historique
+  par compte, **liaison Ollama locale** configurable par l'EMPEREUR dans
+  Paramètres (défauts http://127.0.0.1:11434, modèle qwen2.5 — à ajuster
+  au modèle réellement installé), prompt système 7874 avec compteurs
+  réels, et **repli système honnête** si Ollama ne répond pas (état,
+  compteurs, aide — jamais présenté comme une IA). Lecture seule : le
+  modèle ne peut rien modifier.
+- Migration automatique v1.0 → v2.0, CSP ajusté au minimum pour le
+  JS/CSS inline (compromis documenté). Détail : `docs/ARCHITECTURE_V2_0.md`.
+
 ## v1.0 — livrée localement (2026-12-12)
 
 Sur ordre de Sa Majesté (« Et fait la v1.0 »), le système complet :
@@ -69,12 +92,11 @@ $env:PYTHONPATH = "src"; python -m imperium_os
 python3 -m unittest discover -s tests -v
 ```
 
-36 tests : hachage, comptes, authentification, limitation des tentatives,
-révocation, permissions, audit, parcours web (v0.1), plus v1.0 — TOTP
-(vecteur RFC 6238, cycle complet, codes de secours), changement et
-réinitialisation de mot de passe, CRUD + permissions des quatre modules,
-confidentialité des archives, vacance du Grand Chancelier, recherche
-globale, migration v0.1 → v1.0, sauvegarde/restauration, parcours web v1.0.
+50 tests : les 36 jusqu'à la v1.0 (hachage, comptes, TOTP, modules,
+migration, sauvegarde, parcours web), plus v2.0 — préférence intro,
+chat 7874 (repli sans Ollama simulé, réponse Ollama simulée, sonde de
+liaison), paramètres et permissions, migration v1.0 → v2.0, parcours
+web v2.0 (intro + CSP, chat, anti-XSS, 404).
 
 ## Composants
 
@@ -83,19 +105,22 @@ globale, migration v0.1 → v1.0, sauvegarde/restauration, parcours web v1.0.
   inspiré d'Active Directory sans prétendre le reproduire.
 - **NOVA CORE** : noyau de supervision/coordination (modules, permissions, événements,
   traçabilité, état du système, configurations) — embryonnaire en v0.1.
-- NOVA OS reste un projet distinct et complémentaire (IA locale Ollama/Qwen).
+- **Ordinateur Impérial 7874 (chat)** : conversation intégrée, modèle
+  local via Ollama quand la liaison est établie, repli système sinon.
+- NOVA OS reste un projet distinct et complémentaire (IA locale Ollama/Qwen),
+  relié à IMPERIUM OS par la liaison locale configurable (v2.0).
 
 ## État
 
 - Ordre de construction VALIDÉ : interface de connexion, puis moteur d'identité ;
   chaque composant fonctionnel et testé avant le suivant.
-- **v1.0 livrée localement** le 2026-12-12 (voir `ROADMAP.md` et `docs/ARCHITECTURE_V1_0.md`).
+- **v2.0 livrée localement** le 2026-12-12 (voir `ROADMAP.md` et `docs/ARCHITECTURE_V2_0.md`) ; v1.0 et v0.1 le même jour.
 - Choix technique réel : Python stdlib + SQLite (voir `docs/ARCHITECTURE_V0_1.md`).
 - Trois mécanismes du protocole OVERDRIVE : À VÉRIFIER.
 
 ## Structure
 
-- `src/imperium_os/` — package (`security`, `db`, `identity`, `modules`, `views`, `web`)
+- `src/imperium_os/` — package (`security`, `db`, `identity`, `modules`, `assistant`, `views`, `web`)
 - `tests/` — tests unitaires et d'intégration (`unittest`)
 - `data/` — base SQLite locale (non versionnée)
 - `CADRAGE.md`, `ROADMAP.md`, `docs/`, `notes/`, `architecture/`

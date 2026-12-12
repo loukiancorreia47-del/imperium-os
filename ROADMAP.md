@@ -7,9 +7,10 @@
 | 2 | Interface de connexion impériale (fonctionnelle et testée) | VALIDÉ — v0.1 le 2026-12-12 ; v1.0 : double authentification TOTP |
 | 3 | IMPERIAL IDENTITY : comptes, mots de passe hachés, rôles, permissions minimales, révocation, journaux ; compte principal EMPEREUR | VALIDÉ — v1.0 le 2026-12-12 : changement/réinitialisation de mot de passe, TOTP, codes de secours |
 | 4 | Tableau de bord et modules | VALIDÉ — v1.0 : départements, décisions, archives, personnel, recherche globale, tableau de bord enrichi |
-| 5 | NOVA CORE : supervision, événements, traçabilité, état du système, configurations | EN COURS — v1.0 : état étendu (modules, sessions, base, version) + sauvegarde ; configurations à venir |
+| 5 | NOVA CORE : supervision, événements, traçabilité, état du système, configurations | EN COURS — v1.0 : état étendu + sauvegarde ; v2.0 : paramètres de liaison Ollama (EMPEREUR) |
 | 6 | Détail des trois mécanismes du protocole OVERDRIVE | À VÉRIFIER |
 
 Règle VALIDÉE : chaque composant fonctionnel et testé avant l'étape suivante ; pas de dizaines de modules incomplets.
 
 | 7 | v1.0 complète sur ordre impérial du 2026-12-12 | VALIDÉ — livrée localement, 36 tests verts, migration v0.1 → v1.0 |
+| 8 | v2.0 sur ordre impérial du 2026-12-12 : refonte graphique, intro cinématique, parler à 7874 depuis le site (Ollama local + repli système) | VALIDÉ — livrée localement, 50 tests verts, migration v1.0 → v2.0 |
