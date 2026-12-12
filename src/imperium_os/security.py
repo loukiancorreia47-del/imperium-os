@@ -119,3 +119,101 @@ def new_recovery_codes(count: int = 8) -> list[str]:
 def hash_recovery_code(code: str) -> str:
     normalized = (code or "").strip().upper().replace("-", "").replace(" ", "")
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+# -- Coffre-fort impérial : chiffrement authentifié en bibliothèque standard --
+#
+# Construction documentée honnêtement (voir docs/ARCHITECTURE_V2_5.md) :
+# clé dérivée du mot de passe du coffre par PBKDF2-HMAC-SHA256 (sel aléatoire,
+# 600 000 itérations), séparée en clé de chiffrement et clé MAC par HMAC.
+# Chiffrement : flux pseudo-aléatoire HMAC-SHA256(clé, nonce || compteur)
+# XORé au clair (nonce aléatoire 128 bits, jamais réutilisé avec la même clé).
+# Intégrité : Encrypt-then-MAC, HMAC-SHA256(clé_mac, nonce || chiffré),
+# vérifié en temps constant avant tout déchiffrement. Ce n'est pas un
+# algorithme standardisé type AES-GCM/ChaCha20-Poly1305 (absents de la
+# bibliothèque standard) : c'est une construction classique et prudente,
+# dont les limites sont assumées et documentées. Mot de passe perdu =
+# contenu perdu : aucune clé de secours n'existe.
+
+VAULT_ITERATIONS = 600_000
+
+
+def _vault_keys(password: str, salt: bytes, iterations: int) -> tuple[bytes, bytes]:
+    material = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations, dklen=64)
+    enc_key = hmac.new(material, b"imperium-vault-enc", hashlib.sha256).digest()
+    mac_key = hmac.new(material, b"imperium-vault-mac", hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def vault_setup(password: str) -> dict:
+    """Prépare sel + vérificateur du coffre (aucune clé stockée)."""
+    if not isinstance(password, str) or len(password) < 12:
+        raise ValueError(
+            "Le mot de passe du coffre doit contenir au moins 12 caractères.")
+    salt = secrets.token_bytes(16)
+    _enc, mac_key = _vault_keys(password, salt, VAULT_ITERATIONS)
+    verifier = hmac.new(mac_key, b"imperium-vault-verifier",
+                        hashlib.sha256).hexdigest()
+    return {"salt": base64.b64encode(salt).decode("ascii"),
+            "verifier": verifier, "iterations": VAULT_ITERATIONS}
+
+
+def vault_unlock_keys(password: str, salt_b64: str, verifier: str,
+                      iterations: int) -> tuple[bytes, bytes] | None:
+    """Retourne (clé_chiffrement, clé_mac) si le mot de passe est correct."""
+    try:
+        salt = base64.b64decode(salt_b64.encode("ascii"), validate=True)
+    except (ValueError, TypeError):
+        return None
+    enc_key, mac_key = _vault_keys(password or "", salt, int(iterations))
+    candidate = hmac.new(mac_key, b"imperium-vault-verifier",
+                         hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(candidate, verifier or ""):
+        return None
+    return enc_key, mac_key
+
+
+def _vault_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    blocks = []
+    counter = 0
+    produced = 0
+    while produced < length:
+        block = hmac.new(enc_key, nonce + struct.pack(">Q", counter),
+                         hashlib.sha256).digest()
+        blocks.append(block)
+        produced += len(block)
+        counter += 1
+    return b"".join(blocks)[:length]
+
+
+def vault_encrypt(keys: tuple[bytes, bytes], plaintext: str) -> dict:
+    enc_key, mac_key = keys
+    nonce = secrets.token_bytes(16)
+    data = plaintext.encode("utf-8")
+    stream = _vault_keystream(enc_key, nonce, len(data))
+    ciphertext = bytes(a ^ b for a, b in zip(data, stream))
+    mac = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).hexdigest()
+    return {"nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+            "mac": mac}
+
+
+def vault_decrypt(keys: tuple[bytes, bytes], nonce_b64: str,
+                  ciphertext_b64: str, mac: str) -> str | None:
+    """Déchiffre après vérification du MAC ; None si intégrité rompue."""
+    enc_key, mac_key = keys
+    try:
+        nonce = base64.b64decode(nonce_b64.encode("ascii"), validate=True)
+        ciphertext = base64.b64decode(ciphertext_b64.encode("ascii"),
+                                       validate=True)
+    except (ValueError, TypeError):
+        return None
+    expected = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, mac or ""):
+        return None
+    stream = _vault_keystream(enc_key, nonce, len(ciphertext))
+    try:
+        return bytes(a ^ b for a, b in zip(ciphertext, stream)).decode("utf-8")
+    except UnicodeDecodeError:
+        return None

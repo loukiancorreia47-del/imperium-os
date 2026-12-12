@@ -86,7 +86,7 @@ class TestWebFlow(unittest.TestCase):
         # Tableau de bord accessible, en-têtes de sécurité présents
         status, headers, body = c.request("GET", "/dashboard")
         self.assertEqual(status, 200)
-        self.assertIn("Tableau de bord", body)
+        self.assertIn("Salle de contrôle", body)  # v2.5 : salle de contrôle
         self.assertEqual(headers.get("X-Frame-Options"), "DENY")
         # Création d'un agent par l'EMPEREUR
         status, _h, body = c.request("GET", "/users")

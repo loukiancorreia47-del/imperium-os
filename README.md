@@ -4,6 +4,34 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## v2.5 — Salle de Contrôle Impériale, livrée localement (2026-12-12)
+
+Sur ordre de Sa Majesté (« Oui, lancez cette v2.5 poussée au maximum ») :
+
+- **Salle de contrôle** temps réel (état JSON authentifié, compteurs animés,
+  flux d'événements, alertes, horloge), **briefing de 7874** à la connexion,
+  **globe impérial** interactif en canvas (capitale à définir, marqueurs
+  symboliques), **chronologie des 150 règnes** (faits validés seulement,
+  18e/19e à valider, inconnus À VÉRIFIER, édition EMPEREUR).
+- **Voix de 7874** dans le chat (micro et lecture via le navigateur, repli
+  propre), **palette de commande Ctrl+K**, **mode OVERDRIVE** (sessions,
+  révocation d'urgence, journal en direct — administration informatique,
+  aucune légitimité politique).
+- **Cérémonie de nomination** (contrat du Grand Chancelier issu du modèle
+  archivé, acte numéroté et scellé, personnel + registre + archives),
+  **documents officiels** (décrets/ordres numérotés, imprimable scellé,
+  téléchargement), **vote mondial** (un vote par compte, dépouillement en
+  direct, résultat archivé, choix jamais journalisé).
+- **Coffre-fort impérial** chiffré au repos (PBKDF2 + flux HMAC-SHA256 +
+  MAC, construction documentée ; mot de passe perdu = contenu perdu),
+  **PWA installable** (manifest, icônes générées, hors-ligne sans données
+  authentifiées en cache), **notifications internes** avec badge,
+  **API impériale** à clés et scopes (`docs/API.md`), **thèmes** (noir/or,
+  pourpre, OVERDRIVE rouge, clair) et **blason personnalisable**.
+- Correctif retour terrain v2.0 : abandon de connexion du navigateur
+  (WinError 10053) silencieux, sonde Ollama rapide (2 s, cache 5 s).
+- Migration automatique v2.0 → v2.5. Détail : `docs/ARCHITECTURE_V2_5.md`.
+
 ## v2.0 — livrée localement (2026-12-12)
 
 Sur ordre de Sa Majesté (« une V2 plus propre, graphiquement surtout »,
@@ -92,11 +120,13 @@ $env:PYTHONPATH = "src"; python -m imperium_os
 python3 -m unittest discover -s tests -v
 ```
 
-50 tests : les 36 jusqu'à la v1.0 (hachage, comptes, TOTP, modules,
-migration, sauvegarde, parcours web), plus v2.0 — préférence intro,
-chat 7874 (repli sans Ollama simulé, réponse Ollama simulée, sonde de
-liaison), paramètres et permissions, migration v1.0 → v2.0, parcours
-web v2.0 (intro + CSP, chat, anti-XSS, 404).
+65 tests : les 50 jusqu'à la v2.0 (hachage, comptes, TOTP, modules,
+migration, sauvegarde, chat 7874, parcours web), plus v2.5 — salle de
+contrôle et briefing, chronologie, nomination complète, numérotation
+officielle, vote (unicité, changement, clôture), coffre-fort
+(chiffrement, mauvais mot de passe, altération), notifications, clés
+API et limite de débit, thèmes, migration v2.0 → v2.5, parcours web
+v2.5 (PWA, API REST, permissions agent, abandon brutal de connexion).
 
 ## Composants
 
@@ -114,13 +144,13 @@ web v2.0 (intro + CSP, chat, anti-XSS, 404).
 
 - Ordre de construction VALIDÉ : interface de connexion, puis moteur d'identité ;
   chaque composant fonctionnel et testé avant le suivant.
-- **v2.0 livrée localement** le 2026-12-12 (voir `ROADMAP.md` et `docs/ARCHITECTURE_V2_0.md`) ; v1.0 et v0.1 le même jour.
+- **v2.5 livrée localement** le 2026-12-12 (voir `ROADMAP.md` et `docs/ARCHITECTURE_V2_5.md`) ; v2.0, v1.0 et v0.1 le même jour.
 - Choix technique réel : Python stdlib + SQLite (voir `docs/ARCHITECTURE_V0_1.md`).
 - Trois mécanismes du protocole OVERDRIVE : À VÉRIFIER.
 
 ## Structure
 
-- `src/imperium_os/` — package (`security`, `db`, `identity`, `modules`, `assistant`, `views`, `web`)
+- `src/imperium_os/` — package (`security`, `db`, `identity`, `modules`, `assistant`, `control`, `views`, `views25`, `web`)
 - `tests/` — tests unitaires et d'intégration (`unittest`)
 - `data/` — base SQLite locale (non versionnée)
 - `CADRAGE.md`, `ROADMAP.md`, `docs/`, `notes/`, `architecture/`

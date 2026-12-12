@@ -13,13 +13,18 @@ ROLES = ("EMPEREUR", "ADMINISTRATEUR", "AGENT")
 
 # Permissions minimales par rôle, toujours vérifiées côté serveur.
 _READ_MODULES = {"departments.view", "decisions.view", "archives.view",
-                 "personnel.view", "search.view", "account.view", "chat.view"}
+                 "personnel.view", "search.view", "account.view", "chat.view",
+                 "control.view", "chronology.view", "polls.view",
+                 "polls.vote", "notifications.view", "official.view"}
 PERMISSIONS: dict[str, frozenset[str]] = {
     "EMPEREUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "users.create", "users.revoke",
         "users.reset", "audit.view", "system.view", "backup.export",
         "departments.manage", "decisions.manage", "archives.manage",
         "archives.confidential", "personnel.manage", "settings.manage",
+        "chronology.manage", "nominations.manage", "official.manage",
+        "polls.manage", "vault.manage", "api.manage", "overdrive.view",
+        "overdrive.manage",
     }),
     "ADMINISTRATEUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "audit.view", "system.view",
@@ -50,6 +55,12 @@ class User:
     must_change_password: bool = False
     totp_enabled: bool = False
     intro_enabled: bool = True
+    theme: str = "noir-or"
+    briefing_enabled: bool = True
+    crest_initials: str = ""
+    crest_emblem: str = "couronne"
+    crest_color: str = "#d4af37"
+    previous_login_at: str | None = None
 
     def can(self, permission: str) -> bool:
         return self.is_active and permission in PERMISSIONS.get(self.role, frozenset())
@@ -64,6 +75,17 @@ def _to_user(row) -> User:
         totp_enabled=bool(row["totp_enabled"]),
         intro_enabled=bool(row["intro_enabled"])
         if "intro_enabled" in row.keys() else True,
+        theme=row["theme"] if "theme" in row.keys() else "noir-or",
+        briefing_enabled=bool(row["briefing_enabled"])
+        if "briefing_enabled" in row.keys() else True,
+        crest_initials=row["crest_initials"]
+        if "crest_initials" in row.keys() else "",
+        crest_emblem=row["crest_emblem"]
+        if "crest_emblem" in row.keys() else "couronne",
+        crest_color=row["crest_color"]
+        if "crest_color" in row.keys() else "#d4af37",
+        previous_login_at=row["previous_login_at"]
+        if "previous_login_at" in row.keys() else None,
     )
 
 
@@ -261,8 +283,9 @@ class IdentityService:
             " VALUES (?, ?, ?, ?, ?, ?)",
             (hash_token(token), user.id, iso(now), iso(now + SESSION_LIFETIME),
              ip, user_agent[:200]))
-        self.db.execute("UPDATE users SET last_login_at = ? WHERE id = ?",
-                        (iso(now), user.id))
+        self.db.execute(
+            "UPDATE users SET previous_login_at = last_login_at,"
+            " last_login_at = ? WHERE id = ?", (iso(now), user.id))
         self.db.audit("connexion.reussie", user.id, user.username,
                       "Connexion réussie.", ip)
         return token
@@ -403,6 +426,57 @@ class IdentityService:
                       "Intro cinématique " + ("activée" if enabled else "désactivée")
                       + " par le titulaire.", ip)
         return self.get_user(user.id)
+
+    THEMES = ("noir-or", "pourpre", "overdrive", "clair")
+    EMBLEMS = ("couronne", "losange", "etoile", "aigle", "tour")
+
+    def set_preferences(self, user: User, theme: str, briefing_enabled: bool,
+                        crest_initials: str, crest_emblem: str,
+                        crest_color: str, ip: str = "") -> User:
+        """Thème, briefing et blason personnalisé (v2.5), par compte."""
+        if theme not in self.THEMES:
+            raise IdentityError("Thème inconnu.")
+        if crest_emblem not in self.EMBLEMS:
+            raise IdentityError("Emblème inconnu.")
+        initials = "".join(ch for ch in (crest_initials or "").upper()
+                           if ch.isalnum())[:3]
+        color = (crest_color or "").strip().lower()
+        if len(color) != 7 or not color.startswith("#") or any(
+                ch not in "0123456789abcdef" for ch in color[1:]):
+            raise IdentityError("Couleur du blason invalide (format #rrggbb).")
+        self.db.execute(
+            "UPDATE users SET theme = ?, briefing_enabled = ?,"
+            " crest_initials = ?, crest_emblem = ?, crest_color = ?"
+            " WHERE id = ?",
+            (theme, 1 if briefing_enabled else 0, initials, crest_emblem,
+             color, user.id))
+        self.db.audit("compte.preferences", user.id, user.username,
+                      f"Préférences mises à jour (thème {theme}).", ip)
+        return self.get_user(user.id)
+
+    def active_sessions(self) -> list:
+        """Sessions actives (mode OVERDRIVE, EMPEREUR uniquement côté web)."""
+        return self.db.query(
+            "SELECT s.token_hash, s.created_at, s.expires_at, s.ip,"
+            " s.user_agent, u.username, u.role FROM sessions s"
+            " JOIN users u ON u.id = s.user_id WHERE s.expires_at > ?"
+            " ORDER BY s.created_at DESC", (iso(utcnow()),))
+
+    def revoke_session(self, actor: User, token_hash: str,
+                       ip: str = "") -> bool:
+        """Révocation d'urgence d'une session (OVERDRIVE)."""
+        if not actor.can("overdrive.manage"):
+            raise IdentityError("Réservé au mode OVERDRIVE de l'EMPEREUR.")
+        row = self.db.query_one(
+            "SELECT u.username FROM sessions s JOIN users u"
+            " ON u.id = s.user_id WHERE s.token_hash = ?", (token_hash,))
+        if row is None:
+            return False
+        self.db.execute("DELETE FROM sessions WHERE token_hash = ?",
+                        (token_hash,))
+        self.db.audit("overdrive.session_revoquee", actor.id, actor.username,
+                      f"Session de {row['username']} révoquée d'urgence.", ip)
+        return True
 
     def recovery_codes_remaining(self, user_id: int) -> int:
         row = self.db.query_one(

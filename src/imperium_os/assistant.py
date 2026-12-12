@@ -33,7 +33,7 @@ DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5"
 MAX_MESSAGE_CHARS = 2000
 HISTORY_CONTEXT = 12          # messages récents transmis au modèle
-PROBE_TIMEOUT = 3.0           # secondes, test de liaison
+PROBE_TIMEOUT = 2.0  # sonde rapide : ne jamais bloquer une page (retour terrain v2.0)           # secondes, test de liaison
 CHAT_TIMEOUT = 120.0          # secondes, génération locale parfois lente
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-:/]{0,79}$")
 
@@ -99,6 +99,7 @@ class AssistantService:
         self.db = db
         self._transport = transport or self._http_post_json
         self._probe_transport = probe_transport or self._http_get_json
+        self._probe_cache: tuple[float, dict] | None = None
 
     # -- réglages (EMPEREUR) ---------------------------------------------------
     def settings(self) -> dict:
@@ -134,6 +135,7 @@ class AssistantService:
                 " updated_at = excluded.updated_at,"
                 " updated_by = excluded.updated_by",
                 (key, value, now, actor.username))
+        self._probe_cache = None
         self.db.audit("parametres.liaison_ollama", actor.id, actor.username,
                       f"Liaison NOVA OS configurée : {url}, modèle {model}.", ip)
         return self.settings()
@@ -155,7 +157,15 @@ class AssistantService:
             return json.loads(response.read().decode("utf-8"))
 
     def probe(self) -> dict:
-        """État de la liaison, sans jamais lever d'exception."""
+        """État de la liaison, sans jamais lever d'exception.
+
+        Timeout court (2 s) et cache de 5 s : la sonde ne doit jamais
+        faire attendre une page (retour terrain v2.0 : navigateur qui
+        abandonne pendant une sonde lente, ConnectionAbortedError).
+        """
+        import time as _time
+        if self._probe_cache and _time.time() - self._probe_cache[0] < 5:
+            return dict(self._probe_cache[1])
         config = self.settings()
         result = {"url": config["ollama_url"], "model": config["ollama_model"],
                   "reachable": False, "models": [], "model_present": None,
@@ -169,6 +179,7 @@ class AssistantService:
                           model_present=config["ollama_model"] in models)
         except Exception as exc:  # liaison absente : état normal, pas une faute
             result["error"] = type(exc).__name__
+        self._probe_cache = (_time.time(), dict(result))
         return result
 
     # -- historique -------------------------------------------------------------

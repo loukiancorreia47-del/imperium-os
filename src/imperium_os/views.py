@@ -10,6 +10,7 @@ serveur ; côté client, le chat n'insère que du textContent.
 from __future__ import annotations
 
 import html
+import re
 from urllib.parse import quote
 
 from . import __version__
@@ -55,6 +56,16 @@ _ICONS = {
     "system": '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
     "settings": '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/>',
     "account": '<circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4.2-6 8-6s7 2 8 6"/>',
+    "control": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/>',
+    "globe": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.7 2.6 4 5.7 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.7-4-9s1.3-6.4 4-9z"/>',
+    "chronology": '<path d="M3 12h18"/><circle cx="6" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 12V6M12 12v6M18 12V6"/>',
+    "nomination": '<path d="M4 18h16M5 18l-1-9 5 4 3-7 3 7 5-4-1 9z"/>',
+    "official": '<path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6"/><circle cx="12" cy="15" r="3"/><path d="M10.5 17.5L9 21l3-1.5L15 21l-1.5-3.5"/>',
+    "polls": '<path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/>',
+    "vault": '<rect x="3" y="5" width="18" height="15" rx="2"/><circle cx="12" cy="12.5" r="3.5"/><path d="M12 9v-1M12 17.5v-1M8.5 12.5h-1M16.5 12.5h-1"/>',
+    "notifications": '<path d="M18 9a6 6 0 1 0-12 0c0 6-2 7-2 7h16s-2-1-2-7"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/>',
+    "api": '<path d="M8 12h-4a4 4 0 1 1 4-4M16 12h4a4 4 0 1 0-4 4"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="12" r="2"/>',
+    "overdrive": '<path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/>',
     "logout": '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/>',
 }
 
@@ -389,7 +400,8 @@ CHAT_JS = """
       var meta=res.data.source==='ollama'
         ? '7874 · modèle local '+res.data.model
         : '7874 · réponse système (sans IA)';
-      bubble('assistant',meta,'src-'+res.data.source,res.data.reply);})
+      bubble('assistant',meta,'src-'+res.data.source,res.data.reply);
+      if(window.__imperiumSpeak)window.__imperiumSpeak(res.data.reply);})
     .catch(function(){typing.remove();
       bubble('assistant','7874','src-systeme',
         'Liaison interrompue avec IMPERIUM OS. Rechargez la page.');})
@@ -413,11 +425,14 @@ def _head(title: str) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="IMPERIUM OS — environnement informatique impérial, Ordinateur Impérial 7874.">
 <title>{esc(title)} — IMPERIUM OS</title>
-<link rel="icon" href="{FAVICON}"><style>{CSS}</style></head>"""
+<link rel="icon" href="{FAVICON}">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0b0c14">
+<style>{CSS}{CSS25}</style></head>"""
 
 
 def layout(title: str, body: str, user=None, csrf: str = "",
-           active: str = "") -> str:
+           active: str = "", unread: int = 0) -> str:
     sidebar = ""
     if user is not None:
         def link(path, icon, label, permission=None):
@@ -432,20 +447,30 @@ def layout(title: str, body: str, user=None, csrf: str = "",
             <div><div class="brand-name">IMPERIUM <span class="gold">OS</span></div>
             <div class="brand-sub">ORDINATEUR 7874</div></div>
           </div>
-          {link('/dashboard', 'dashboard', 'Tableau de bord', 'dashboard.view')}
+          {link('/dashboard', 'control', 'Salle de contrôle', 'control.view')}
           {link('/chat', 'chat', 'Parler à 7874', 'chat.view')}
+          {link('/globe', 'globe', 'Globe impérial', 'control.view')}
+          {link('/chronology', 'chronology', 'Chronologie', 'chronology.view')}
           <div class="nav-section">Empire</div>
           {link('/departments', 'departments', 'Départements', 'departments.view')}
           {link('/decisions', 'decisions', 'Décisions', 'decisions.view')}
           {link('/archives', 'archives', 'Archives', 'archives.view')}
           {link('/personnel', 'personnel', 'Personnel', 'personnel.view')}
+          {link('/nominations', 'nomination', 'Nominations', 'nominations.manage')}
+          {link('/official', 'official', 'Documents officiels', 'official.view')}
+          {link('/polls', 'polls', 'Vote mondial', 'polls.view')}
           {link('/search', 'search', 'Recherche', 'search.view')}
           <div class="nav-section">Système</div>
+          {link('/notifications', 'notifications', 'Notifications' + (f' <span class="notif-badge">{unread}</span>' if unread else ''), 'notifications.view')}
+          {link('/vault', 'vault', 'Coffre-fort', 'vault.manage')}
           {link('/users', 'users', 'Comptes', 'users.view')}
           {link('/audit', 'audit', "Journal d'audit", 'audit.view')}
           {link('/system', 'system', 'NOVA CORE', 'system.view')}
+          {link('/api-keys', 'api', 'Clés API', 'api.manage')}
+          {link('/overdrive', 'overdrive', 'OVERDRIVE', 'overdrive.view')}
           {link('/settings', 'settings', 'Paramètres', 'settings.manage')}
           {link('/account', 'account', 'Mon compte', 'account.view')}
+          <button class="navlink palette-open" type="button" id="palette-open">{_icon('search')}Palette <kbd>Ctrl+K</kbd></button>
           <div class="sidebar-foot">
             <div class="who"><b>{esc(user.display_name)}</b>
               <span class="muted">{esc(user.username)}</span><br>
@@ -456,12 +481,15 @@ def layout(title: str, body: str, user=None, csrf: str = "",
             </form>
           </div>
         </aside>"""
-    body_class = ' class="has-sidebar"' if user is not None else ""
+    theme = getattr(user, "theme", "noir-or") if user is not None else "noir-or"
+    body_class = (f' class="has-sidebar theme-{esc(theme)}"'
+                  if user is not None else f' class="theme-{esc(theme)}"')
+    palette = PALETTE_HTML if user is not None else ""
     return f"""{_head(title)}
-<body{body_class}>{sidebar}<div class="main-wrap"><main>{body}</main>
+<body{body_class}>{sidebar}{palette}<div class="main-wrap"><main>{body}</main>
 <footer>IMPERIUM OS v{esc(__version__)} · <span class="gold">« Vie, peuple ensemble »</span> ·
 Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver.</footer>
-</div></body></html>"""
+</div><script>{PALETTE_JS}</script><script>{SW_JS}</script></body></html>"""
 
 
 def intro_overlay(setup: bool = False) -> str:
@@ -580,7 +608,8 @@ def _gauge(part: int, total: int) -> str:
     return f'<div class="gauge"><i style="width:{pct}%"></i></div>'
 
 
-def dashboard(user, stats: dict, module_stats: dict, departments, events) -> str:
+def dashboard(user, stats: dict, module_stats: dict, departments, events,
+              briefing: dict | None = None, alerts=None) -> str:
     chancellor = module_stats.get("grand_chancelier")
     chancellor_text = (esc(chancellor) if chancellor
                        else "Poste vacant — aucune nomination à ce jour")
@@ -590,30 +619,79 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events) -> str
         f"<td>{esc(d['effectif'])}</td></tr>" for d in departments)
     found = module_stats['departements'] - module_stats['departements_a_retrouver']
     address = "Votre Majesté" if user.role == "EMPEREUR" else esc(user.display_name)
+    briefing_html = ""
+    if briefing is not None and getattr(user, "briefing_enabled", True):
+        b_events = "".join(
+            f"<li>{esc(e['created_at'])} — {esc(e['details'] or e['event'])}</li>"
+            for e in briefing["evenements"][:6])
+        b_pending = "".join(
+            f"<li><a href=\"/decisions/{d['id']}\">{esc(d['title'])}</a> "
+            f"{_status_badge(d['status'])}</li>"
+            for d in briefing["decisions_en_attente"][:5])
+        briefing_html = f"""
+    <section class="briefing" id="briefing">
+      <div class="kicker">Briefing de 7874 · depuis votre dernière connexion</div>
+      <h2>Ordinateur Impérial 7874 en ligne. À votre service, {address}.</h2>
+      <p class="sub" style="margin:.6rem 0">Depuis le {esc(briefing['depuis'])} :
+      {len(briefing['evenements'])} événement(s) au journal,
+      {len(briefing['decisions_en_attente'])} décision(s) en attente,
+      {len(briefing['alertes'])} alerte(s).</p>
+      {'<ul style="margin-left:1.3rem;line-height:1.8">' + b_events + '</ul>' if b_events else '<p class="sub">Aucun événement depuis votre dernière connexion. Le silence des archives.</p>'}
+      {'<p style="margin-top:.8rem"><b>Décisions en attente :</b></p><ul style="margin-left:1.3rem;line-height:1.9">' + b_pending + '</ul>' if b_pending else ''}
+      <p class="actions" style="margin-top:1rem">
+        <button class="btn ghost small" type="button" id="briefing-speak">🔊 Écouter le briefing</button>
+        <a class="btn ghost small" href="/account">Désactiver le briefing</a>
+      </p>
+      <script>
+      document.getElementById('briefing-speak').addEventListener('click',function(){{
+        if(!('speechSynthesis' in window))return;
+        var u=new SpeechSynthesisUtterance(
+          'Ordinateur Impérial 7874 en ligne. À votre service. '+
+          '{len(briefing["evenements"])} événements depuis votre dernière connexion, '+
+          '{len(briefing["alertes"])} alertes. Tout est en ordre.');
+        u.lang='fr-FR';window.speechSynthesis.speak(u);}});
+      </script>
+    </section>"""
+    alerts_html = ""
+    if alerts:
+        rows = "".join(
+            f'<div class="alert-row"><span class="badge '
+            f'{"warn" if a["niveau"] == "warn" else "info"}">'
+            f'{"ALERTE" if a["niveau"] == "warn" else "INFO"}</span>'
+            f'<span>{esc(a["texte"])}</span>'
+            f'<a href="{esc(a["lien"])}" style="margin-left:auto">Ouvrir</a></div>'
+            for a in alerts)
+        alerts_html = f'<div class="alert-list" id="control-alerts">{rows}</div>'
     return f"""
-    <div class="kicker">Ordinateur Impérial 7874 · Rapport d'état</div>
-    <h1>Tableau de bord <span class="gold">impérial</span></h1>
-    <p class="sub">Bienvenue, {address}. L'Empire est en ordre,
-    les archives veillent. Tout est en ordre.</p>
+    <div class="control-head">
+      <div>
+        <div class="kicker"><span class="live-dot"></span>Salle de contrôle · Ordinateur Impérial 7874</div>
+        <h1>Salle de <span class="gold">contrôle</span> impériale</h1>
+        <p class="sub">Bienvenue, {address}. État de l'Empire en temps réel,
+        flux d'événements, alertes. Tout est en ordre.</p>
+      </div>
+      <div class="clock"><small>Heure impériale</small><span id="imperial-clock">--:--:--</span></div>
+    </div>
+    {briefing_html}{alerts_html}
     <div class="grid">
       <div class="card hoverable"><h3>Départements</h3>
-        <div class="big">{module_stats['departements']}</div>
+        <div class="big" data-count="{module_stats['departements']}">{module_stats['departements']}</div>
         {_gauge(found, module_stats['departements'])}
         <p class="sub">{found} nom(s) retrouvé(s) ·
         {module_stats['departements_a_retrouver']} à retrouver</p></div>
       <div class="card hoverable"><h3>Décisions impériales</h3>
-        <div class="big">{module_stats['decisions']}</div>
+        <div class="big" data-count="{module_stats['decisions']}">{module_stats['decisions']}</div>
         {_gauge(module_stats['decisions_validees'], module_stats['decisions'])}
         <p class="sub">{module_stats['decisions_validees']} validée(s) ·
         {module_stats['decisions_a_verifier']} à vérifier</p></div>
       <div class="card hoverable"><h3>Archives documentaires</h3>
-        <div class="big">{module_stats['documents']}</div>
+        <div class="big" data-count="{module_stats['documents']}">{module_stats['documents']}</div>
         <p class="sub">Documents au registre, 12 catégories</p></div>
       <div class="card hoverable"><h3>Personnel actif</h3>
-        <div class="big">{module_stats['personnel_actif']}</div>
+        <div class="big" data-count="{module_stats['personnel_actif']}">{module_stats['personnel_actif']}</div>
         <p class="sub">Grand Chancelier : {chancellor_text}</p></div>
       <div class="card hoverable"><h3>Comptes impériaux</h3>
-        <div class="big">{stats['utilisateurs']}</div>
+        <div class="big" data-count="{stats['utilisateurs']}">{stats['utilisateurs']}</div>
         <p class="sub">{stats['utilisateurs_actifs']} actif(s) ·
         {stats['sessions_actives']} session(s) ouverte(s)</p></div>
       <div class="card hoverable"><h3>Parler à 7874</h3>
@@ -626,8 +704,12 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events) -> str
     <div class="table-wrap"><table><thead><tr><th>#</th><th>Département</th>
     <th>Directeur</th><th>Statut</th><th>Effectif actif</th></tr></thead>
     <tbody>{dept_rows}</tbody></table></div>
-    <h2 class="section">Activité récente</h2>
-    {_events_table(events)}
+    <h2 class="section">Flux d'événements <span class="live-dot"></span></h2>
+    <div id="control-events">{_events_table(events)}</div>
+    <p class="sub" style="margin-top:.8rem">Rafraîchissement automatique toutes
+    les 15 secondes. <a href="/globe">Ouvrir le globe impérial</a> ·
+    <a href="/chronology">Chronologie des 150 règnes</a></p>
+    <script>{CONTROL_JS}</script>
     """
 
 
@@ -874,7 +956,8 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
       </form>
     </div>
     {totp_html}
-    {intro_html}"""
+    {intro_html}
+    {preferences_html(user, csrf)}"""
 
 
 def totp_login_page(csrf: str, error: str = "") -> str:
@@ -1286,7 +1369,10 @@ def chat_page(user, csrf: str, history, liaison: dict,
     <h1>Parler à <span class="gold">7874</span></h1>
     <p class="sub">Conversation en lecture seule : 7874 ne peut rien modifier
     depuis ici. Historique conservé sur votre compte, audit sans le contenu
-    des messages.</p>
+    des messages. Voix : parlez au micro et écoutez 7874 — la reconnaissance
+    vocale dépend de votre navigateur et peut, selon lui, transiter par ses
+    propres services ; la lecture à voix haute reste locale.</p>
+    <p class="sub" id="voice-status"></p>
     {_alert(error)}{_alert(notice, 'ok')}
     <div class="chat-shell">
       <div class="chat-head">{CREST_SVG}
@@ -1294,6 +1380,10 @@ def chat_page(user, csrf: str, history, liaison: dict,
         <span class="muted">Comprendre. Analyser. Organiser. Exécuter.
         Vérifier. Archiver.</span></div>
         <div class="liaison">{liaison_html}</div>
+        <div class="actions">
+          <button class="btn ghost small" type="button" id="voice-mic">🎙 Parler à 7874</button>
+          <button class="btn ghost small" type="button" id="voice-speak">🔇 Voix de 7874 : coupée</button>
+        </div>
         {clear}
       </div>
       <div class="chat-log" id="chat-log">{log_html}</div>
@@ -1305,7 +1395,7 @@ def chat_page(user, csrf: str, history, liaison: dict,
         <button class="btn" type="submit">Envoyer</button>
       </form>
     </div>
-    <script>{CHAT_JS}</script>"""
+    <script>{CHAT_JS}</script><script>{VOICE_JS}</script>"""
 
 
 def settings_page(user, csrf: str, settings: dict, liaison: dict,
@@ -1353,5 +1443,336 @@ def settings_page(user, csrf: str, settings: dict, liaison: dict,
         (par exemple qwen2.5 ou qwen2.5:7b).</p>
         <p style="margin-top:1.3rem"><button class="btn" type="submit">
         Enregistrer et tester la liaison</button></p>
+      </form>
+    </div>"""
+
+
+# -- v2.5 : thèmes, palette, salle de contrôle, globe, chronologie, voix -------
+
+CSS25 = """
+/* thèmes v2.5 */
+body.theme-pourpre{--bg:#0d0614;--bg2:#150a20;--panel:#1d1030;--panel2:#26163e;
+--panel3:#301c4e;--line:#4a2f73;--gold:#c9a2ff;--gold2:#e6d4ff;--gold3:#7b4fc4;
+--line-soft:rgba(201,162,255,.22)}
+body.theme-overdrive{--bg:#0c0305;--bg2:#160509;--panel:#20080d;--panel2:#2b0b12;
+--panel3:#380e18;--line:#6e1b29;--gold:#ff4655;--gold2:#ffb3ba;--gold3:#a41325;
+--line-soft:rgba(255,70,85,.28)}
+body.theme-clair{--bg:#e9e4d4;--bg2:#f6f1e2;--panel:#fffdf4;--panel2:#fbf7ea;
+--panel3:#f3ecd9;--line:#cfc3a3;--gold:#8a6d1f;--gold2:#6d5513;--gold3:#b08d2e;
+--text:#241d0e;--muted:#5c543e;--faint:#857b5e;--line-soft:rgba(138,109,31,.3);
+--shadow:0 18px 44px rgba(80,64,20,.18)}
+body.theme-clair .sidebar{background:linear-gradient(180deg,#fbf7ea,#efe7d2)}
+body.theme-clair table{background:rgba(255,253,244,.92)}
+body.theme-clair th{background:rgba(243,236,217,.9)}
+body.theme-clair input,body.theme-clair select,body.theme-clair textarea{
+background:#fffef8;color:var(--text)}
+body.theme-clair .chat-head,body.theme-clair .chat-form{background:rgba(243,236,217,.7)}
+body.theme-clair .msg.assistant{background:#f3ecd9}
+body.theme-clair pre.doc{background:rgba(255,253,244,.92)}
+.notif-badge{background:var(--danger);color:#fff;border-radius:999px;
+padding:.05rem .5rem;font-size:.72rem;font-weight:800;margin-left:.3rem}
+.palette-open{width:100%;background:transparent;cursor:pointer;
+font-family:var(--sans);text-align:left}
+.palette-open kbd{margin-left:auto;color:var(--faint);border:1px solid var(--line);
+border-radius:6px;padding:.05rem .4rem;font-size:.72rem}
+#palette{position:fixed;inset:0;z-index:90;background:rgba(3,4,8,.72);
+display:none;align-items:flex-start;justify-content:center;padding:12vh 1rem 1rem}
+#palette.open{display:flex}
+.palette-box{width:min(640px,100%);background:linear-gradient(165deg,var(--panel2),var(--panel));
+border:1px solid rgba(212,175,55,.4);border-radius:20px;box-shadow:var(--shadow);
+overflow:hidden;animation:rise .25s ease both}
+.palette-box input{border:none;border-radius:0;font-size:1.08rem;padding:1.1rem 1.3rem;
+background:transparent}
+.palette-results{max-height:52vh;overflow-y:auto;border-top:1px solid var(--line-soft)}
+.palette-item{display:flex;gap:.8rem;align-items:center;width:100%;text-align:left;
+background:transparent;border:none;color:var(--text);padding:.85rem 1.3rem;
+cursor:pointer;font-family:var(--sans);font-size:.97rem}
+.palette-item .ptype{color:var(--gold);font-size:.68rem;letter-spacing:.18em;
+text-transform:uppercase;min-width:92px}
+.palette-item.sel,.palette-item:hover{background:rgba(212,175,55,.13)}
+/* salle de contrôle */
+.control-head{display:flex;flex-wrap:wrap;gap:1rem;align-items:flex-end;
+justify-content:space-between}
+.clock{font-family:var(--serif);font-size:1.7rem;color:var(--gold2)}
+.clock small{display:block;font-family:var(--sans);color:var(--faint);
+font-size:.68rem;letter-spacing:.28em;text-transform:uppercase}
+.alert-list{display:flex;flex-direction:column;gap:.6rem;margin:1.2rem 0}
+.alert-row{display:flex;gap:.8rem;align-items:center;padding:.8rem 1.1rem;
+border-radius:14px;border:1px solid var(--line);background:rgba(16,19,34,.55)}
+body.theme-clair .alert-row{background:rgba(255,253,244,.8)}
+.live-dot{display:inline-block;width:9px;height:9px;border-radius:50%;
+background:var(--ok);box-shadow:0 0 10px rgba(61,220,151,.9);
+animation:pulse 1.8s ease infinite;vertical-align:middle;margin-right:.45rem}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.briefing{border:1px solid rgba(212,175,55,.45);border-radius:var(--radius);
+padding:1.4rem;background:linear-gradient(160deg,rgba(212,175,55,.1),transparent);
+margin-bottom:1.6rem;box-shadow:var(--shadow)}
+/* globe */
+.globe-wrap{display:grid;grid-template-columns:minmax(300px,560px) 1fr;gap:1.6rem;
+align-items:start}
+#globe{width:100%;aspect-ratio:1;border-radius:50%;cursor:grab;
+background:radial-gradient(circle at 38% 34%,rgba(58,64,140,.35),rgba(5,6,12,.2) 70%)}
+.globe-fallback{display:none}
+@media(max-width:920px){.globe-wrap{grid-template-columns:1fr}}
+/* chronologie */
+.timeline{display:flex;gap:.35rem;overflow-x:auto;padding:1.2rem .4rem 1.6rem;
+scrollbar-width:thin}
+.reign{flex:none;width:74px;text-align:center;cursor:pointer;background:transparent;
+border:none;color:var(--muted);font-family:var(--sans);position:relative;
+padding-top:1.5rem}
+.reign::before{content:"";position:absolute;top:.55rem;left:0;right:0;height:2px;
+background:linear-gradient(90deg,var(--line),rgba(212,175,55,.5),var(--line))}
+.reign .dot2{position:absolute;top:.28rem;left:50%;transform:translateX(-50%);
+width:14px;height:14px;border-radius:50%;background:var(--panel3);
+border:2px solid var(--faint);transition:all .15s}
+.reign.known .dot2{border-color:var(--gold);background:rgba(212,175,55,.35)}
+.reign.current{color:var(--gold2);font-weight:800}
+.reign.current .dot2{width:20px;height:20px;top:.02rem;background:var(--gold);
+border-color:var(--gold2);box-shadow:0 0 18px rgba(212,175,55,.8)}
+.reign.sel{color:var(--text)}
+.reign.sel .dot2{border-color:var(--gold2);box-shadow:0 0 12px rgba(212,175,55,.7)}
+.reign b{display:block;font-family:var(--serif);font-size:1.05rem}
+.reign span{font-size:.66rem;letter-spacing:.06em;display:block;line-height:1.35}
+/* vote */
+.poll-bar{height:14px;border-radius:99px;background:rgba(255,255,255,.07);
+overflow:hidden;margin:.45rem 0 .2rem}
+body.theme-clair .poll-bar{background:rgba(36,29,14,.1)}
+.poll-bar>i{display:block;height:100%;border-radius:99px;width:0;
+background:linear-gradient(90deg,var(--gold3),var(--gold),var(--gold2));
+transition:width 1s cubic-bezier(.25,.7,.3,1)}
+/* overdrive */
+.overdrive-zone{border:1px solid rgba(255,70,85,.55);border-radius:var(--radius);
+padding:1.4rem;background:linear-gradient(160deg,rgba(255,70,85,.09),transparent);
+margin-bottom:1.6rem}
+.mono{font-family:"Consolas","SF Mono",monospace;font-size:.88rem}
+/* document officiel imprimable */
+.seal{width:110px;height:110px}
+@media print{.sidebar,footer,#palette,.no-print{display:none!important}
+.has-sidebar .main-wrap{margin:0}body{background:#fff;color:#111}}
+"""
+
+PALETTE_HTML = """
+<div id="palette" role="dialog" aria-label="Palette de commande">
+  <div class="palette-box">
+    <input id="palette-input" type="text" autocomplete="off"
+      placeholder="Rechercher une page, une décision, une archive… (Échap pour fermer)">
+    <div class="palette-results" id="palette-results"></div>
+  </div>
+</div>"""
+
+PALETTE_JS = """
+(function(){
+  var box=document.getElementById('palette');
+  if(!box)return;
+  var input=document.getElementById('palette-input');
+  var results=document.getElementById('palette-results');
+  var items=[],sel=0,timer=null;
+  function render(){
+    results.innerHTML='';
+    items.forEach(function(it,i){
+      var b=document.createElement('button');
+      b.type='button';b.className='palette-item'+(i===sel?' sel':'');
+      var t=document.createElement('span');t.className='ptype';
+      t.textContent=it.type;b.appendChild(t);
+      b.appendChild(document.createTextNode(it.titre));
+      b.addEventListener('click',function(){window.location=it.lien;});
+      results.appendChild(b);});
+    if(!items.length){
+      var d=document.createElement('div');d.className='palette-item';
+      d.textContent='Aucun résultat dans l\\'Empire.';results.appendChild(d);}}
+  function query(){
+    fetch('/palette?q='+encodeURIComponent(input.value))
+    .then(function(r){return r.json();})
+    .then(function(d){items=d.resultats||[];sel=0;render();})
+    .catch(function(){items=[];render();});}
+  function open(){box.classList.add('open');input.value='';query();
+    setTimeout(function(){input.focus();},30);}
+  function close(){box.classList.remove('open');}
+  document.addEventListener('keydown',function(e){
+    if((e.ctrlKey||e.metaKey)&&(e.key==='k'||e.key==='K')){
+      e.preventDefault();
+      box.classList.contains('open')?close():open();}
+    if(!box.classList.contains('open'))return;
+    if(e.key==='Escape')close();
+    if(e.key==='ArrowDown'){e.preventDefault();
+      sel=Math.min(sel+1,items.length-1);render();}
+    if(e.key==='ArrowUp'){e.preventDefault();
+      sel=Math.max(sel-1,0);render();}
+    if(e.key==='Enter'&&items[sel]){window.location=items[sel].lien;}});
+  box.addEventListener('click',function(e){if(e.target===box)close();});
+  var opener=document.getElementById('palette-open');
+  if(opener)opener.addEventListener('click',open);
+  input.addEventListener('input',function(){
+    clearTimeout(timer);timer=setTimeout(query,140);});
+})();
+"""
+
+SW_JS = """
+if('serviceWorker' in navigator){
+  window.addEventListener('load',function(){
+    navigator.serviceWorker.register('/sw.js').catch(function(){});
+  });
+}
+"""
+
+VOICE_JS = """
+(function(){
+  var mic=document.getElementById('voice-mic');
+  var speakBtn=document.getElementById('voice-speak');
+  var input=document.getElementById('chat-input');
+  var form=document.getElementById('chat-form');
+  var status=document.getElementById('voice-status');
+  var speakOn=false;
+  function say(text){
+    if(!('speechSynthesis' in window))return;
+    window.speechSynthesis.cancel();
+    var u=new SpeechSynthesisUtterance(text);
+    u.lang='fr-FR';
+    var voices=window.speechSynthesis.getVoices();
+    for(var i=0;i<voices.length;i++){
+      if(voices[i].lang&&voices[i].lang.indexOf('fr')===0){u.voice=voices[i];break;}}
+    window.speechSynthesis.speak(u);}
+  window.__imperiumSpeak=function(text){if(speakOn)say(text);};
+  if(speakBtn){
+    if(!('speechSynthesis' in window)){
+      speakBtn.disabled=true;
+      if(status)status.textContent='Lecture vocale non disponible dans ce navigateur.';
+    }
+    speakBtn.addEventListener('click',function(){
+      speakOn=!speakOn;
+      speakBtn.textContent=speakOn?'🔊 Voix de 7874 : activée':'🔇 Voix de 7874 : coupée';
+      if(!speakOn&&'speechSynthesis' in window)window.speechSynthesis.cancel();
+      if(speakOn)say('Ordinateur Impérial 7874 en ligne. À votre service, Votre Majesté.');});}
+  var Rec=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(mic){
+    if(!Rec){mic.disabled=true;mic.textContent='🎙 Micro non disponible';
+      if(status)status.textContent='Reconnaissance vocale non disponible dans ce navigateur (essayez Chrome ou Edge).';}
+    else mic.addEventListener('click',function(){
+      var rec=new Rec();rec.lang='fr-FR';rec.interimResults=false;
+      mic.textContent='🎙 Écoute… parlez';
+      rec.onresult=function(e){
+        var text=e.results[0][0].transcript;
+        if(input){input.value=text;
+          form.dispatchEvent(new Event('submit',{cancelable:true}));}};
+      rec.onerror=function(){
+        if(status)status.textContent='Micro refusé ou inaudible. Vérifiez l\\'autorisation du navigateur.';};
+      rec.onend=function(){mic.textContent='🎙 Parler à 7874';};
+      rec.start();});}
+})();
+"""
+
+_EMBLEM_PATHS = {
+    "couronne": "M42 68 L46 50 L55 60 L60 46 L65 60 L74 50 L78 68 Z",
+    "losange": "M60 40 L80 60 L60 80 L40 60 Z",
+    "etoile": "M60 38 L66 54 L83 54 L69 64 L74 81 L60 71 L46 81 L51 64 L37 54 L54 54 Z",
+    "aigle": "M60 42 L70 58 L88 50 L76 66 L84 78 L64 70 L60 82 L56 70 L36 78 L44 66 L32 50 L50 58 Z",
+    "tour": "M46 82 V46 h7 v-6 h6 v6 h2 v-6 h6 v6 h7 v36 Z",
+}
+
+
+def crest_custom(initials: str = "", emblem: str = "couronne",
+                 color: str = "#d4af37", css_class: str = "crest-svg") -> str:
+    """Blason personnalisable : emblème SVG + initiales + couleur choisis."""
+    path = _EMBLEM_PATHS.get(emblem, _EMBLEM_PATHS["couronne"])
+    safe_color = color if re.fullmatch(r"#[0-9a-fA-F]{6}", color or "") \
+        else "#d4af37"
+    initials = "".join(ch for ch in (initials or "").upper()
+                       if ch.isalnum())[:3]
+    text = (f'<text x="60" y="102" text-anchor="middle" font-size="15" '
+            f'font-family="Georgia,serif" font-weight="bold" '
+            f'fill="{safe_color}">{esc(initials)}</text>') if initials else ""
+    return f"""
+<svg class="{esc(css_class)}" viewBox="0 0 120 120" role="img"
+     aria-label="Blason impérial personnalisé">
+  <circle cx="60" cy="60" r="54" fill="none" stroke="{safe_color}"
+          stroke-width="1.5" stroke-dasharray="4 6"/>
+  <rect x="30" y="30" width="60" height="60" fill="none"
+        stroke="{safe_color}" stroke-width="3" transform="rotate(45 60 60)"/>
+  <path d="{path}" fill="{safe_color}"/>
+  {text}
+</svg>"""
+
+
+CONTROL_JS = """
+(function(){
+  var clock=document.getElementById('imperial-clock');
+  function tick(){if(clock)clock.textContent=
+    new Date().toLocaleTimeString('fr-FR');}
+  tick();setInterval(tick,1000);
+  var reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  document.querySelectorAll('[data-count]').forEach(function(el){
+    var target=parseInt(el.getAttribute('data-count'),10)||0;
+    if(reduced||target===0){el.textContent=target;return;}
+    var start=null;
+    function step(ts){if(!start)start=ts;
+      var p=Math.min((ts-start)/900,1);
+      el.textContent=Math.round(target*(1-Math.pow(1-p,3)));
+      if(p<1)requestAnimationFrame(step);}
+    requestAnimationFrame(step);});
+  function refresh(){
+    fetch('/control/state').then(function(r){return r.json();})
+    .then(function(d){
+      var box=document.getElementById('control-events');
+      if(!box||!d.evenements)return;
+      var html='<div class="table-wrap"><table><thead><tr><th>Date (UTC)</th>'
+        +'<th>Événement</th><th>Acteur</th><th>Détail</th></tr></thead><tbody>';
+      d.evenements.slice(0,8).forEach(function(e){
+        var tr=document.createElement('tr');
+        [e.created_at,e.event,e.actor_username||'—',e.details].forEach(
+          function(v){var td=document.createElement('td');
+            td.textContent=v;tr.appendChild(td);});
+        html+=tr.outerHTML;});
+      box.innerHTML=html+'</tbody></table></div>';})
+    .catch(function(){});}
+  setInterval(refresh,15000);
+})();
+"""
+
+
+def preferences_html(user, csrf: str) -> str:
+    """Thème, briefing et blason personnalisé (v2.5)."""
+    themes = (("noir-or", "Noir et or (défaut)"),
+              ("pourpre", "Cérémoniel pourpre"),
+              ("overdrive", "OVERDRIVE rouge"),
+              ("clair", "Clair impérial"))
+    emblems = (("couronne", "Couronne"), ("losange", "Losange"),
+               ("etoile", "Étoile"), ("aigle", "Aigle"), ("tour", "Tour"))
+    theme_options = "".join(
+        f'<option value="{esc(v)}"{" selected" if user.theme == v else ""}>'
+        f'{esc(label)}</option>' for v, label in themes)
+    emblem_options = "".join(
+        f'<option value="{esc(v)}"'
+        f'{" selected" if user.crest_emblem == v else ""}>{esc(label)}</option>'
+        for v, label in emblems)
+    briefing_checked = " checked" if user.briefing_enabled else ""
+    return f"""
+    <div class="card" style="margin-top:1.6rem">
+      <h2>Thème, briefing et blason</h2>
+      <div style="display:flex;gap:1.4rem;align-items:center;flex-wrap:wrap">
+        <div style="width:96px;height:96px">
+          {crest_custom(user.crest_initials, user.crest_emblem, user.crest_color)}
+        </div>
+        <p class="sub" style="flex:1;min-width:240px">Votre blason personnalisé
+        et le thème de votre salle de contrôle. Le briefing de 7874 vous
+        accueille à la connexion avec les événements depuis votre dernière
+        visite.</p>
+      </div>
+      <form method="post" action="/account/preferences">
+        <input type="hidden" name="csrf" value="{esc(csrf)}">
+        <label>Thème</label><select name="theme">{theme_options}</select>
+        <label>Emblème du blason</label>
+        <select name="crest_emblem">{emblem_options}</select>
+        <label>Initiales du blason (3 caractères max)</label>
+        <input name="crest_initials" maxlength="3"
+               value="{esc(user.crest_initials)}" placeholder="LC">
+        <label>Couleur du blason</label>
+        <input name="crest_color" type="color" value="{esc(user.crest_color)}"
+               style="height:52px;padding:.3rem">
+        <label class="switch" style="margin-top:1.1rem">
+          <input type="checkbox" name="briefing_enabled" value="1"{briefing_checked}>
+          Briefing de 7874 à la connexion
+        </label>
+        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        Enregistrer mes préférences</button></p>
       </form>
     </div>"""

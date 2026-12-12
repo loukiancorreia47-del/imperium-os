@@ -14,3 +14,4 @@ Règle VALIDÉE : chaque composant fonctionnel et testé avant l'étape suivante
 
 | 7 | v1.0 complète sur ordre impérial du 2026-12-12 | VALIDÉ — livrée localement, 36 tests verts, migration v0.1 → v1.0 |
 | 8 | v2.0 sur ordre impérial du 2026-12-12 : refonte graphique, intro cinématique, parler à 7874 depuis le site (Ollama local + repli système) | VALIDÉ — livrée localement, 50 tests verts, migration v1.0 → v2.0 |
+| 9 | v2.5 « Salle de Contrôle Impériale » sur ordre impérial du 2026-12-12 : salle de contrôle temps réel, globe, chronologie des 150 règnes, voix, palette Ctrl+K, briefing, OVERDRIVE, nomination, documents officiels, vote mondial, coffre-fort chiffré, PWA, notifications, API, thèmes/blason | VALIDÉ — livrée localement, 65 tests verts, migration v2.0 → v2.5 (voir docs/ARCHITECTURE_V2_5.md) |

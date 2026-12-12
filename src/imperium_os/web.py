@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import json
 import re
+import struct
+import zlib
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, views
+from . import __version__, views, views25
 from .assistant import AssistantError, AssistantService
+from .control import ControlError, ControlService
 from .db import Database
 from .identity import IdentityError, IdentityService
 from .modules import (ARCHIVE_CATEGORIES, DEPARTMENT_STATUSES,
@@ -18,10 +21,40 @@ from .modules import (ARCHIVE_CATEGORIES, DEPARTMENT_STATUSES,
 from .security import new_token, tokens_match
 
 SESSION_COOKIE = "imperium_session"
+VAULT_COOKIE = "imperium_vault"
 CSRF_COOKIE = "imperium_csrf"
 CHALLENGE_COOKIE = "imperium_challenge"
 INTRO_COOKIE = "imperium_intro"  # "off" = intro désactivée (préférence compte)
 MAX_BODY = 512 * 1024
+
+
+def _png_icon(size: int) -> bytes:
+    """Icône PWA PNG générée en bibliothèque standard (losange doré)."""
+    bg = (11, 12, 20)
+    gold = (212, 175, 55)
+    rows = []
+    center = size / 2
+    radius = size * 0.34
+    thickness = max(3, size // 42)
+    for y in range(size):
+        row = bytearray(b"\x00")
+        for x in range(size):
+            dist = abs(x - center) + abs(y - center)
+            crown = (center - radius * 0.45 < x < center + radius * 0.45
+                     and center - radius * 0.1 < y < center + radius * 0.35
+                     and abs(x - center) < radius * 0.45 - abs(y - center) * 0.4)
+            pixel = gold if abs(dist - radius) <= thickness or crown else bg
+            row.extend(pixel)
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
 class Application:
@@ -30,6 +63,7 @@ class Application:
         self.identity = IdentityService(self.db)
         self.empire = EmpireService(self.db)
         self.assistant = AssistantService(self.db)
+        self.control = ControlService(self.db, self.empire)
         self.db_path = db_path
 
 
@@ -70,9 +104,19 @@ def make_handler(app: Application):
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'none'; script-src 'unsafe-inline'; "
-                "style-src 'unsafe-inline'; img-src data:; "
+                "style-src 'unsafe-inline'; img-src data: 'self'; "
                 "connect-src 'self'; form-action 'self'; "
+                "manifest-src 'self'; worker-src 'self'; "
                 "base-uri 'none'; frame-ancestors 'none'")
+
+        def _write(self, data: bytes) -> None:
+            """Écrit la réponse ; un navigateur qui abandonne (rafraîchissement,
+            fermeture, WinError 10053) ne doit jamais produire de traceback."""
+            try:
+                self.wfile.write(data)
+            except (ConnectionAbortedError, BrokenPipeError,
+                    ConnectionResetError, TimeoutError):
+                self.close_connection = True
 
         def send_html(self, body: str, status=HTTPStatus.OK, extra_cookies=()):
             data = body.encode("utf-8")
@@ -83,7 +127,7 @@ def make_handler(app: Application):
             for cookie in extra_cookies:
                 self.send_header("Set-Cookie", cookie)
             self.end_headers()
-            self.wfile.write(data)
+            self._write(data)
 
         def redirect(self, location: str, extra_cookies=()):
             self.send_response(HTTPStatus.SEE_OTHER)
@@ -112,14 +156,19 @@ def make_handler(app: Application):
 
         def page(self, user, csrf, title, body, status=HTTPStatus.OK, cookies=()):
             active = getattr(self, "_active", "")
-            for prefix in ("/dashboard", "/chat", "/departments", "/decisions",
-                           "/archives", "/personnel", "/search", "/users",
-                           "/audit", "/system", "/settings", "/account"):
+            for prefix in ("/dashboard", "/chat", "/globe", "/chronology",
+                           "/departments", "/decisions", "/archives",
+                           "/personnel", "/nominations", "/official",
+                           "/polls", "/search", "/notifications", "/vault",
+                           "/users", "/audit", "/system", "/api-keys",
+                           "/overdrive", "/settings", "/account"):
                 if active == prefix or active.startswith(prefix + "/"):
                     active = prefix
                     break
+            unread = app.control.unread_count(user) if user else 0
             return self.send_html(
-                views.layout(title, body, user, csrf, active=active),
+                views.layout(title, body, user, csrf, active=active,
+                             unread=unread),
                 status, cookies)
 
         def send_json(self, payload: dict, status=HTTPStatus.OK):
@@ -129,7 +178,7 @@ def make_handler(app: Application):
             self.send_header("Content-Length", str(len(data)))
             self._security_headers()
             self.end_headers()
-            self.wfile.write(data)
+            self._write(data)
 
         def intro_enabled(self) -> bool:
             return self.cookies().get(INTRO_COOKIE, "") != "off"
@@ -156,6 +205,178 @@ def make_handler(app: Application):
                     "n'en gardent aucune trace."),
                 HTTPStatus.NOT_FOUND, cookies)
 
+
+        # -- PWA / fichiers publics v2.5 ---------------------------------------
+        def send_bytes(self, data: bytes, content_type: str,
+                       status=HTTPStatus.OK, disposition: str = ""):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            if disposition:
+                self.send_header("Content-Disposition", disposition)
+            self.send_header("Content-Length", str(len(data)))
+            self._security_headers()
+            self.end_headers()
+            self._write(data)
+
+        def _public_file(self, path: str) -> bool:
+            if path == "/manifest.webmanifest":
+                manifest = {
+                    "name": "IMPERIUM OS — Salle de Contrôle Impériale",
+                    "short_name": "IMPERIUM OS",
+                    "description": "Environnement informatique impérial, "
+                                   "Ordinateur Impérial 7874.",
+                    "lang": "fr", "start_url": "/dashboard",
+                    "scope": "/", "display": "standalone",
+                    "background_color": "#06070c",
+                    "theme_color": "#0b0c14",
+                    "icons": [
+                        {"src": "/icon-192.png", "sizes": "192x192",
+                         "type": "image/png", "purpose": "any"},
+                        {"src": "/icon-512.png", "sizes": "512x512",
+                         "type": "image/png", "purpose": "any"},
+                        {"src": "/icon.svg", "sizes": "any",
+                         "type": "image/svg+xml", "purpose": "any"},
+                    ],
+                }
+                self.send_bytes(
+                    json.dumps(manifest, ensure_ascii=False).encode(),
+                    "application/manifest+json; charset=utf-8")
+                return True
+            if path == "/sw.js":
+                # Hors-ligne impérial uniquement : aucune donnée authentifiée
+                # n'est mise en cache (réseau d'abord, repli /offline).
+                sw = (
+                    "const CACHE='imperium-os-v2.5';"
+                    "const SHELL=['/offline','/icon.svg','/icon-192.png',"
+                    "'/manifest.webmanifest'];"
+                    "self.addEventListener('install',e=>{"
+                    "e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL))"
+                    ".then(()=>self.skipWaiting()));});"
+                    "self.addEventListener('activate',e=>{"
+                    "e.waitUntil(caches.keys().then(keys=>Promise.all("
+                    "keys.filter(k=>k!==CACHE).map(k=>caches.delete(k))))"
+                    ".then(()=>self.clients.claim()));});"
+                    "self.addEventListener('fetch',e=>{"
+                    "if(e.request.method!=='GET')return;"
+                    "e.respondWith(fetch(e.request).catch(()=>"
+                    "caches.match(e.request).then(r=>r||"
+                    "(e.request.mode==='navigate'"
+                    "?caches.match('/offline'):Response.error()))));});"
+                )
+                self.send_bytes(sw.encode(),
+                                "text/javascript; charset=utf-8")
+                return True
+            if path == "/icon.svg":
+                svg = ("<svg xmlns='http://www.w3.org/2000/svg' "
+                       "viewBox='0 0 120 120'>"
+                       "<rect width='120' height='120' rx='24' fill='#0b0c14'/>"
+                       "<rect x='30' y='30' width='60' height='60' fill='none' "
+                       "stroke='#d4af37' stroke-width='5' "
+                       "transform='rotate(45 60 60)'/>"
+                       "<path d='M42 68 L46 50 L55 60 L60 46 L65 60 L74 50 "
+                       "L78 68 Z' fill='#d4af37'/></svg>")
+                self.send_bytes(svg.encode(), "image/svg+xml")
+                return True
+            match = re.fullmatch(r"/icon-(192|512)\.png", path)
+            if match:
+                self.send_bytes(_png_icon(int(match.group(1))), "image/png")
+                return True
+            return False
+
+        # -- API impériale -------------------------------------------------------
+        def _api_actor(self):
+            """Pseudo-acteur API : permissions de lecture/écriture limitées.
+
+            Les écritures API passent par un compte système EMPEREUR pour
+            l'audit métier, mais seuls les scopes de la clé ouvrent les
+            endpoints ; l'audit API nomme la clé utilisée.
+            """
+            emperor = next((u for u in app.identity.list_users()
+                            if u.role == "EMPEREUR"), None)
+            return emperor
+
+        def _api(self, method: str, path: str) -> bool:
+            if not path.startswith("/api/v1/"):
+                return False
+            auth = self.headers.get("Authorization", "")
+            raw_key = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            routes = {
+                ("GET", "/api/v1/etat"): "read",
+                ("GET", "/api/v1/departements"): "read",
+                ("GET", "/api/v1/decisions"): "read",
+                ("GET", "/api/v1/personnel"): "read",
+                ("POST", "/api/v1/decisions"): "write:decisions",
+                ("POST", "/api/v1/personnel"): "write:personnel",
+            }
+            scope = routes.get((method, path))
+            if scope is None:
+                self.send_json({"error": "Endpoint API inconnu."},
+                               HTTPStatus.NOT_FOUND)
+                return True
+            try:
+                key = app.control.authenticate_api_key(raw_key, scope,
+                                                       ip=self.ip)
+            except ControlError as exc:
+                status = (HTTPStatus.TOO_MANY_REQUESTS
+                          if "Limite" in str(exc) else HTTPStatus.FORBIDDEN)
+                self.send_json({"error": str(exc)}, status)
+                return True
+            actor = self._api_actor()
+            if actor is None:
+                self.send_json({"error": "Empire non initialisé."},
+                               HTTPStatus.SERVICE_UNAVAILABLE)
+                return True
+            app.db.audit("api.appel", actor.id, f"api:{key['name']}",
+                         f"{method} {path} (scope {scope}).", self.ip)
+            try:
+                if path == "/api/v1/etat":
+                    state = app.control.control_state(actor)
+                    self.send_json({"version": __version__, **state})
+                elif path == "/api/v1/departements":
+                    self.send_json({"departements": [
+                        dict(d) for d in app.empire.list_departments(actor)]})
+                elif path == "/api/v1/decisions" and method == "GET":
+                    self.send_json({"decisions": [
+                        dict(d) for d in app.empire.list_decisions(actor)]})
+                elif path == "/api/v1/personnel" and method == "GET":
+                    self.send_json({"personnel": [
+                        dict(p) for p in app.empire.list_personnel(actor)]})
+                elif path == "/api/v1/decisions":
+                    payload = self._json_body()
+                    decision = app.empire.create_decision(
+                        actor, payload.get("title", ""),
+                        payload.get("decision_date", ""),
+                        payload.get("body", ""),
+                        payload.get("status", "PROPOSÉ"),
+                        payload.get("author", f"API {key['name']}"),
+                        ip=self.ip)
+                    self.send_json({"decision": dict(decision)},
+                                   HTTPStatus.CREATED)
+                elif path == "/api/v1/personnel":
+                    payload = self._json_body()
+                    person = app.empire.create_person(
+                        actor, payload.get("name", ""),
+                        payload.get("function", ""),
+                        payload.get("department_id", ""),
+                        payload.get("rank", "Agent impérial"),
+                        payload.get("status", "Actif"),
+                        payload.get("notes", ""), ip=self.ip)
+                    self.send_json({"personnel": dict(person)},
+                                   HTTPStatus.CREATED)
+            except IdentityError as exc:
+                self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return True
+
+        def _json_body(self) -> dict:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > MAX_BODY:
+                return {}
+            try:
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return {}
+            return data if isinstance(data, dict) else {}
+
         # -- GET ---------------------------------------------------------------
         def do_GET(self):
             parsed = urlparse(self.path)
@@ -166,6 +387,13 @@ def make_handler(app: Application):
             user = self.current_user()
             self._active = path
 
+            if self._public_file(path):
+                return
+            if self._api("GET", path):
+                return
+            if path == "/offline":
+                return self.page(user, csrf, "Hors ligne",
+                                 views25.offline_page(), cookies=cookies)
             if path == "/health":
                 payload = json.dumps({"status": "ok", "service": "IMPERIUM OS",
                                       "version": __version__}).encode()
@@ -174,7 +402,7 @@ def make_handler(app: Application):
                 self.send_header("Content-Length", str(len(payload)))
                 self._security_headers()
                 self.end_headers()
-                self.wfile.write(payload)
+                self._write(payload)
                 return
             if path == "/":
                 if not app.identity.is_initialized():
@@ -212,13 +440,174 @@ def make_handler(app: Application):
                 return self.redirect("/account", cookies)
 
             emp = app.empire
-            if path == "/dashboard":
-                if not user.can("dashboard.view"):
+            if path in ("/dashboard", "/control"):
+                if not user.can("control.view"):
                     return self.forbidden(user)
-                return self.page(user, csrf, "Tableau de bord", views.dashboard(
-                    user, app.identity.stats(), emp.stats(user),
-                    emp.list_departments(user), app.identity.audit_events(8)),
-                    cookies=cookies)
+                state = app.control.control_state(user)
+                return self.page(user, csrf, "Salle de contrôle",
+                                 views.dashboard(
+                                     user, app.identity.stats(),
+                                     emp.stats(user),
+                                     emp.list_departments(user),
+                                     app.identity.audit_events(8),
+                                     briefing=app.control.briefing(user),
+                                     alerts=state["alertes"]),
+                                 cookies=cookies)
+            if path == "/control/state":
+                if not user.can("control.view"):
+                    return self.send_json(
+                        {"error": "Accès refusé."}, HTTPStatus.FORBIDDEN)
+                return self.send_json(app.control.control_state(user))
+            if path == "/palette":
+                if not user.can("search.view"):
+                    return self.send_json(
+                        {"error": "Accès refusé."}, HTTPStatus.FORBIDDEN)
+                return self.send_json(
+                    {"resultats": app.control.palette_search(
+                        user, query.get("q", ""))})
+            if path == "/globe":
+                if not user.can("control.view"):
+                    return self.forbidden(user)
+                chancellor = emp.grand_chancellor(user)
+                return self.page(user, csrf, "Globe impérial",
+                                 views25.globe_page(
+                                     user, emp.list_departments(user),
+                                     chancellor["name"] if chancellor else None),
+                                 cookies=cookies)
+            if path == "/chronology":
+                if not user.can("chronology.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Chronologie",
+                                 views25.chronology_page(
+                                     user, app.control.list_reigns(user), csrf),
+                                 cookies=cookies)
+            match = re.fullmatch(r"/chronology/(\d+)/edit", path)
+            if match:
+                if not user.can("chronology.manage"):
+                    return self.forbidden(user)
+                reign = app.control.get_reign(user, int(match.group(1)))
+                if reign is None:
+                    return self.not_found(user, csrf, cookies)
+                return self.page(user, csrf, "Modifier le règne",
+                                 views25.reign_form(user, csrf, reign,
+                                                    statuses=STATUSES),
+                                 cookies=cookies)
+            if path == "/nominations":
+                if not user.can("nominations.manage"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Nominations",
+                                 views25.nominations_page(
+                                     user, csrf, emp.list_departments(user),
+                                     emp.grand_chancellor(user), ranks=RANKS),
+                                 cookies=cookies)
+            if path == "/official":
+                if not user.can("official.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Documents officiels",
+                                 views25.official_page(
+                                     user, csrf,
+                                     app.control.list_official(user)),
+                                 cookies=cookies)
+            match = re.fullmatch(r"/official/(\d+)(/print|/download)?", path)
+            if match:
+                if not user.can("official.view"):
+                    return self.forbidden(user)
+                doc = app.control.get_official(user, int(match.group(1)))
+                if doc is None:
+                    return self.not_found(user, csrf, cookies)
+                if match.group(2) == "/print":
+                    crest = views.crest_custom(
+                        user.crest_initials, user.crest_emblem,
+                        user.crest_color, css_class="crest-svg seal")
+                    return self.send_html(
+                        views25.official_print(doc, crest),
+                        extra_cookies=cookies)
+                if match.group(2) == "/download":
+                    text = (f"{doc['number']} — {doc['title']}\n"
+                            f"{doc['created_at']}\n\n{doc['body']}\n")
+                    return self.send_bytes(
+                        text.encode("utf-8"),
+                        "text/plain; charset=utf-8",
+                        disposition=f'attachment; filename="{doc["number"]}.txt"')
+                return self.page(user, csrf, doc["title"],
+                                 views25.official_detail(user, doc, csrf),
+                                 cookies=cookies)
+            if path == "/polls":
+                if not user.can("polls.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Vote mondial",
+                                 views25.polls_page(
+                                     user, csrf, app.control.list_polls(user)),
+                                 cookies=cookies)
+            match = re.fullmatch(r"/polls/(\d+)", path)
+            if match:
+                if not user.can("polls.view"):
+                    return self.forbidden(user)
+                data = app.control.get_poll(user, int(match.group(1)))
+                if data is None:
+                    return self.not_found(user, csrf, cookies)
+                return self.page(user, csrf, data["poll"]["question"],
+                                 views25.poll_detail(user, csrf, data),
+                                 cookies=cookies)
+            if path == "/notifications":
+                if not user.can("notifications.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Notifications",
+                                 views25.notifications_page(
+                                     user, csrf,
+                                     app.control.notifications(user)),
+                                 cookies=cookies)
+            if path == "/vault":
+                if not user.can("vault.manage"):
+                    return self.forbidden(user)
+                token = self.cookies().get(VAULT_COOKIE, "")
+                unlocked = app.control.vault_is_unlocked(user, token)
+                documents = (app.control.vault_list(user, token)
+                             if unlocked else ())
+                return self.page(user, csrf, "Coffre-fort",
+                                 views25.vault_page(
+                                     user, csrf,
+                                     app.control.vault_is_setup(), unlocked,
+                                     documents),
+                                 cookies=cookies)
+            match = re.fullmatch(r"/vault/(\d+)", path)
+            if match:
+                if not user.can("vault.manage"):
+                    return self.forbidden(user)
+                try:
+                    document = app.control.vault_read(
+                        user, self.cookies().get(VAULT_COOKIE, ""),
+                        int(match.group(1)), ip=self.ip)
+                except ControlError as exc:
+                    return self.page(user, csrf, "Coffre-fort",
+                                     views25.vault_page(
+                                         user, csrf,
+                                         app.control.vault_is_setup(), False,
+                                         error=str(exc)),
+                                     HTTPStatus.BAD_REQUEST, cookies)
+                return self.page(user, csrf, document["title"],
+                                 views25.vault_document_page(document),
+                                 cookies=cookies)
+            if path == "/api-keys":
+                if not user.can("api.manage"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Clés API",
+                                 views25.api_keys_page(
+                                     user, csrf,
+                                     app.control.list_api_keys(user)),
+                                 cookies=cookies)
+            if path == "/overdrive":
+                if not user.can("overdrive.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "OVERDRIVE",
+                                 views25.overdrive_page(
+                                     user, csrf,
+                                     app.identity.active_sessions(),
+                                     app.identity.audit_events(30),
+                                     app.identity.stats(),
+                                     app.db.schema_version(),
+                                     app.db.size_bytes()),
+                                 cookies=cookies)
             if path == "/account":
                 return self.page(user, csrf, "Mon compte", views.account_page(
                     user, csrf,
@@ -361,6 +750,8 @@ def make_handler(app: Application):
         def do_POST(self):
             path = urlparse(self.path).path
             self._active = path
+            if self._api("POST", path):
+                return
             form = self.form()
             if not self.check_csrf(form):
                 return self.send_html(
@@ -704,6 +1095,262 @@ def make_handler(app: Application):
                     error=error, notice=notice),
                     HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK)
 
+
+            # -- préférences v2.5 (thème, briefing, blason)
+            if path == "/account/preferences":
+                try:
+                    updated = app.identity.set_preferences(
+                        user, form.get("theme", "noir-or"),
+                        form.get("briefing_enabled") == "1",
+                        form.get("crest_initials", ""),
+                        form.get("crest_emblem", "couronne"),
+                        form.get("crest_color", "#d4af37"), ip=self.ip)
+                except IdentityError as exc:
+                    return self._account(user, csrf, error=str(exc))
+                return self._account(updated, csrf,
+                                     notice="Préférences enregistrées.")
+
+            # -- chronologie
+            match = re.fullmatch(r"/chronology/(\d+)/edit", path)
+            if match:
+                if not user.can("chronology.manage"):
+                    return self.forbidden(user)
+                try:
+                    app.control.update_reign(
+                        user, int(match.group(1)), form.get("name", ""),
+                        form.get("facts", ""), form.get("status", "À VÉRIFIER"),
+                        ip=self.ip)
+                except ControlError as exc:
+                    reign = app.control.get_reign(user, int(match.group(1)))
+                    return self.page(user, csrf, "Modifier le règne",
+                                     views25.reign_form(user, csrf, reign,
+                                                        error=str(exc),
+                                                        statuses=STATUSES),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect("/chronology")
+
+            # -- cérémonie de nomination
+            if path == "/nominations":
+                if not user.can("nominations.manage"):
+                    return self.forbidden(user)
+                if form.get("confirm") != "1":
+                    return self.page(user, csrf, "Nominations",
+                                     views25.nominations_page(
+                                         user, csrf,
+                                         emp.list_departments(user),
+                                         emp.grand_chancellor(user),
+                                         ranks=RANKS,
+                                         error="Confirmation solennelle requise."),
+                                     HTTPStatus.BAD_REQUEST)
+                try:
+                    result = app.control.nominate(
+                        user, form.get("name", ""),
+                        form.get("rank", "Agent impérial"),
+                        form.get("function", ""),
+                        form.get("department_id", ""),
+                        form.get("remuneration", ""), ip=self.ip)
+                except IdentityError as exc:
+                    return self.page(user, csrf, "Nominations",
+                                     views25.nominations_page(
+                                         user, csrf,
+                                         emp.list_departments(user),
+                                         emp.grand_chancellor(user),
+                                         ranks=RANKS, error=str(exc)),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect(
+                    f"/official/{result['official']['id']}")
+
+            # -- documents officiels
+            if path == "/official":
+                if not user.can("official.manage"):
+                    return self.forbidden(user)
+                try:
+                    doc = app.control.create_official(
+                        user, form.get("kind", "decret"),
+                        form.get("title", ""), form.get("recipient", ""),
+                        form.get("body", ""), ip=self.ip)
+                except ControlError as exc:
+                    return self.page(user, csrf, "Documents officiels",
+                                     views25.official_page(
+                                         user, csrf,
+                                         app.control.list_official(user),
+                                         error=str(exc)),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect(f"/official/{doc['id']}")
+
+            # -- vote mondial
+            if path == "/polls":
+                if not user.can("polls.manage"):
+                    return self.forbidden(user)
+                closes = form.get("closes_at", "").strip()
+                if closes and "T" in closes and len(closes) == 16:
+                    closes += ":00+00:00"
+                try:
+                    data = app.control.create_poll(
+                        user, form.get("question", ""),
+                        form.get("description", ""),
+                        form.get("options", "").splitlines(),
+                        allow_change=form.get("allow_change") == "1",
+                        closes_at=closes, ip=self.ip)
+                except ControlError as exc:
+                    return self.page(user, csrf, "Vote mondial",
+                                     views25.polls_page(
+                                         user, csrf,
+                                         app.control.list_polls(user),
+                                         error=str(exc)),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect(f"/polls/{data['poll']['id']}")
+            match = re.fullmatch(r"/polls/(\d+)/(vote|close)", path)
+            if match:
+                poll_id, action = int(match.group(1)), match.group(2)
+                try:
+                    if action == "vote":
+                        if not user.can("polls.vote"):
+                            return self.forbidden(user)
+                        app.control.vote(user, poll_id,
+                                         int(form.get("option_id") or 0),
+                                         ip=self.ip)
+                    else:
+                        if not user.can("polls.manage"):
+                            return self.forbidden(user)
+                        if form.get("confirm") != "1":
+                            raise ControlError("Confirmation requise.")
+                        app.control.close_poll(user, poll_id, ip=self.ip)
+                except (ControlError, ValueError) as exc:
+                    data = app.control.get_poll(user, poll_id)
+                    if data is None:
+                        return self.not_found(user, csrf)
+                    return self.page(user, csrf, data["poll"]["question"],
+                                     views25.poll_detail(user, csrf, data,
+                                                         error=str(exc)),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.redirect(f"/polls/{poll_id}")
+
+            # -- notifications
+            if path == "/notifications/read-all":
+                app.control.mark_all_notifications_read(user)
+                return self.redirect("/notifications")
+            match = re.fullmatch(r"/notifications/(\d+)/read", path)
+            if match:
+                app.control.mark_notification_read(user, int(match.group(1)))
+                return self.redirect("/notifications")
+
+            # -- coffre-fort
+            if path.startswith("/vault"):
+                if not user.can("vault.manage"):
+                    return self.forbidden(user)
+                token = self.cookies().get(VAULT_COOKIE, "")
+                try:
+                    if path == "/vault/setup":
+                        if form.get("vault_password") != form.get("vault_password2"):
+                            raise ControlError(
+                                "Les deux mots de passe du coffre ne "
+                                "correspondent pas.")
+                        app.control.vault_setup(
+                            user, form.get("vault_password", ""), ip=self.ip)
+                        return self.redirect("/vault")
+                    if path == "/vault/unlock":
+                        new_token_vault = app.control.vault_unlock(
+                            user, form.get("vault_password", ""), ip=self.ip)
+                        return self.redirect("/vault", (
+                            self.cookie(VAULT_COOKIE, new_token_vault, 600),))
+                    if path == "/vault/lock":
+                        app.control.vault_lock(user, token, ip=self.ip)
+                        return self.redirect("/vault", (
+                            self.cookie(VAULT_COOKIE, "", 0),))
+                    if path == "/vault/add":
+                        app.control.vault_add(
+                            user, token, form.get("title", ""),
+                            form.get("content", ""), ip=self.ip)
+                        return self.redirect("/vault")
+                    match = re.fullmatch(r"/vault/(\d+)/delete", path)
+                    if match:
+                        app.control.vault_delete(
+                            user, token, int(match.group(1)), ip=self.ip)
+                        return self.redirect("/vault")
+                except ControlError as exc:
+                    unlocked = app.control.vault_is_unlocked(user, token)
+                    documents = (app.control.vault_list(user, token)
+                                 if unlocked else ())
+                    return self.page(user, csrf, "Coffre-fort",
+                                     views25.vault_page(
+                                         user, csrf,
+                                         app.control.vault_is_setup(),
+                                         unlocked, documents,
+                                         error=str(exc)),
+                                     HTTPStatus.BAD_REQUEST)
+
+            # -- clés API
+            if path == "/api-keys":
+                if not user.can("api.manage"):
+                    return self.forbidden(user)
+                scopes = []
+                if form.get("scope_read") == "1":
+                    scopes.append("read")
+                if form.get("scope_write_decisions") == "1":
+                    scopes.append("write:decisions")
+                if form.get("scope_write_personnel") == "1":
+                    scopes.append("write:personnel")
+                try:
+                    new_key = app.control.create_api_key(
+                        user, form.get("name", ""), scopes, ip=self.ip)
+                except ControlError as exc:
+                    return self.page(user, csrf, "Clés API",
+                                     views25.api_keys_page(
+                                         user, csrf,
+                                         app.control.list_api_keys(user),
+                                         error=str(exc)),
+                                     HTTPStatus.BAD_REQUEST)
+                return self.page(user, csrf, "Clés API",
+                                 views25.api_keys_page(
+                                     user, csrf,
+                                     app.control.list_api_keys(user),
+                                     notice="Clé émise : copiez-la maintenant.",
+                                     new_key=new_key))
+            match = re.fullmatch(r"/api-keys/(\d+)/revoke", path)
+            if match:
+                if not user.can("api.manage"):
+                    return self.forbidden(user)
+                app.control.revoke_api_key(user, int(match.group(1)),
+                                           ip=self.ip)
+                return self.redirect("/api-keys")
+
+            # -- mode OVERDRIVE
+            if path == "/overdrive/revoke-session":
+                if not user.can("overdrive.manage"):
+                    return self.forbidden(user)
+                app.identity.revoke_session(
+                    user, form.get("token_hash", ""), ip=self.ip)
+                return self.redirect("/overdrive")
+            if path == "/overdrive/revoke-all-sessions":
+                if not user.can("overdrive.manage"):
+                    return self.forbidden(user)
+                if form.get("confirm") != "1":
+                    return self.page(user, csrf, "OVERDRIVE",
+                                     views25.overdrive_page(
+                                         user, csrf,
+                                         app.identity.active_sessions(),
+                                         app.identity.audit_events(30),
+                                         app.identity.stats(),
+                                         app.db.schema_version(),
+                                         app.db.size_bytes(),
+                                         error="Confirmation requise."),
+                                     HTTPStatus.BAD_REQUEST)
+                current_hash = __import__("hashlib").sha256(
+                    self.cookies().get(SESSION_COOKIE, "").encode()
+                ).hexdigest()
+                revoked = 0
+                for session in app.identity.active_sessions():
+                    if session["token_hash"] != current_hash:
+                        if app.identity.revoke_session(
+                                user, session["token_hash"], ip=self.ip):
+                            revoked += 1
+                app.db.audit("overdrive.revocation_generale", user.id,
+                             user.username,
+                             f"{revoked} session(s) révoquée(s) en mode "
+                             "OVERDRIVE.", self.ip)
+                return self.redirect("/overdrive")
+
             # -- sauvegarde (EMPEREUR)
             if path == "/system/backup":
                 if not user.can("backup.export"):
@@ -721,7 +1368,7 @@ def make_handler(app: Application):
                 self.send_header("Content-Length", str(len(data)))
                 self._security_headers()
                 self.end_headers()
-                self.wfile.write(data)
+                self._write(data)
                 return
 
             return self.not_found(user, csrf)
@@ -777,6 +1424,20 @@ def make_handler(app: Application):
     return Handler
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # Abandon de connexion côté navigateur (WinError 10053, etc.) :
+        # silencieux. Toute autre erreur garde le traceback standard.
+        import sys
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionAbortedError, BrokenPipeError,
+                            ConnectionResetError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def serve(host: str, port: int, db_path: str) -> ThreadingHTTPServer:
     app = Application(db_path)
-    return ThreadingHTTPServer((host, port), make_handler(app))
+    return _Server((host, port), make_handler(app))

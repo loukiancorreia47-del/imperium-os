@@ -266,7 +266,7 @@ class TestMigrationAndBackup(unittest.TestCase):
             conn.commit()
             conn.close()
             db = Database(path)  # migration v0.1 -> schéma courant
-            self.assertEqual(db.schema_version(), 3)  # schéma v2.0
+            self.assertEqual(db.schema_version(), 4)  # schéma v2.5
             identity = IdentityService(db)
             user, _token = identity.authenticate("empereur", PASSWORD)
             self.assertEqual(user.role, "EMPEREUR")

@@ -194,7 +194,7 @@ class TestMigrationV1ToV2(unittest.TestCase):
             conn.close()
 
             db = Database(path)  # migration schéma v2 -> v3
-            self.assertEqual(db.schema_version(), 3)
+            self.assertEqual(db.schema_version(), 4)
             identity = IdentityService(db)
             user, _token = identity.authenticate("empereur", PASSWORD)
             self.assertTrue(user.intro_enabled)  # défaut v2.0
@@ -207,7 +207,7 @@ class TestMigrationV1ToV2(unittest.TestCase):
             self.assertEqual(result["source"], "systeme")
             # Réouverture : idempotent, historique conservé.
             db2 = Database(path)
-            self.assertEqual(db2.schema_version(), 3)
+            self.assertEqual(db2.schema_version(), 4)
             self.assertEqual(
                 db2.query_one("SELECT COUNT(*) AS n FROM chat_messages")["n"], 2)
 
