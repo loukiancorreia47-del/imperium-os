@@ -34,6 +34,7 @@ import unicodedata
 from urllib.parse import quote
 
 from .web75 import HELP_TOPICS as _HELP_TOPICS_V75
+from .web80 import HELP_TOPICS as _HELP_TOPICS_V80
 
 MAX_QUERY = 120
 
@@ -700,7 +701,7 @@ TOPICS = (
          "Base suspecte : Qualité et intégrité contrôle et répare "
          "sans supprimer de données métier ; votre sauvegarde "
          "data\\ reste le filet ultime.")),
-) + _HELP_TOPICS_V75  # V7.5 : sujets web75.HELP_TOPICS (/v75/*)
+) + _HELP_TOPICS_V75 + _HELP_TOPICS_V80  # V7.5/V8 : sujets web75/web80
 
 TOPICS_BY_ID = {topic["id"]: topic for topic in TOPICS}
 CATEGORIES = tuple(dict.fromkeys(topic["category"] for topic in TOPICS))
@@ -833,7 +834,7 @@ def _first_setup_html() -> str:
         f"<ol>{''.join(items)}</ol>"
         '<p class="actions"><button class="btn ghost small" type="button" '
         'id="aide-reinitialiser">Tout décocher</button></p>'
-        "<script>(function(){var cases=document.querySelectorAll("
+        "<script nonce='__IMPERIUM_CSP_NONCE__'>(function(){var cases=document.querySelectorAll("
         "'.aide-etape'),bar=document.getElementById('aide-progression'),"
         "texte=document.getElementById('aide-progression-texte');"
         "function maj(){var n=0;cases.forEach(function(c){if(c.checked)"

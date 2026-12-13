@@ -14,6 +14,7 @@ import re
 from urllib.parse import quote, urlencode
 
 from . import __version__
+from .hardening80 import css_color80 as _css_color80
 
 # Favicon : losange doré impérial, SVG inline en data URI.
 _FAVICON_SVG = (
@@ -583,11 +584,22 @@ A11Y_JS = """
     fermer.textContent='✕';
     toast.appendChild(texte);toast.appendChild(fermer);
     zone.appendChild(toast);
+    var minuteur=null;
     function retirer(){
+      if(toast.contains(document.activeElement)){programmer();return;}
       toast.classList.add('sortie');
       setTimeout(function(){toast.remove();},220);}
-    fermer.addEventListener('click',retirer);
-    setTimeout(retirer,6000);};
+    function programmer(){clearTimeout(minuteur);
+      minuteur=setTimeout(retirer,8000);}
+    fermer.addEventListener('click',function(){
+      clearTimeout(minuteur);toast.remove();});
+    toast.addEventListener('mouseenter',function(){
+      clearTimeout(minuteur);});
+    toast.addEventListener('mouseleave',programmer);
+    toast.addEventListener('focusin',function(){
+      clearTimeout(minuteur);});
+    toast.addEventListener('focusout',programmer);
+    programmer();};
   // Branchement pages : les confirmations serveur (alertes ok/info
   // sans lien ni bouton, ex. ?notice= après Post/Redirect/Get) et
   // les éléments [data-toast] deviennent des toasts ; l'alerte
@@ -784,6 +796,44 @@ def indent_class(rem) -> str:
     return f"u-indent-{max(0, min(10, pas))}"
 
 
+# -- V8.0 graphique total « Obsidienne & or liquide » -----------------------
+# Importé ici, après esc/pct_class : views80_design importe views.esc
+# (cycle maîtrisé). Le layout sert CSS_ART + CSS80 dans le <style>
+# principal (sélecteurs .art-*/.v80-* scopés, variables par thème
+# body.theme-*), le sprite d'icônes et les motifs en tête de <body>,
+# le blason décliné views80_art.crest et son favicon. Aucune
+# ressource externe, aucun style inline (CSP à marqueur, D1).
+from . import views80_art as _art80
+from . import views80_design as _design80
+
+FAVICON = _art80.crest_favicon_data_uri()
+CREST_SVG = _art80.crest("complet", 92, title="Blason impérial",
+                         css_class="crest-svg")
+
+# Icônes réellement utilisées par la navigation et les boutons du
+# layout (sous-ensemble du sprite : pas les 75 à chaque page).
+_NAV_ICONS80 = (
+    "control", "chat", "globe", "chronology", "departments",
+    "decisions", "archives", "personnel", "nomination", "official",
+    "polls", "search", "notifications", "vault", "users", "audit",
+    "system", "api", "overdrive", "settings", "account", "logout",
+    "atelier", "trone", "statistiques", "delegations", "journal",
+    "mural", "securite", "aide", "couronne",
+)
+_SPRITE80 = _art80.icon_sprite(_NAV_ICONS80) + _art80.pattern_defs()
+
+
+def _icon(name: str) -> str:
+    """Icône V8 (sprite views80_art) ; repli historique si inconnue."""
+    try:
+        return _art80.icon_use(name, css_class="ico art-ico")
+    except (KeyError, ValueError):
+        return (f'<svg class="ico" viewBox="0 0 24 24" fill="none" '
+                f'stroke="currentColor" stroke-width="1.8" '
+                f'stroke-linecap="round" stroke-linejoin="round" '
+                f'aria-hidden="true">{_ICONS[name]}</svg>')
+
+
 _THEME_DECL = re.compile(
     r"^(--[a-z0-9-]+):(#[0-9a-fA-F]{6}"
     r"|rgba\(\d{1,3},\d{1,3},\d{1,3},(?:0?\.\d+|1(?:\.0)?)\)"
@@ -792,11 +842,11 @@ _THEME_SELECTOR = re.compile(r"^[a-z0-9 .#:_-]+$")
 
 
 def theme_style_element(theme_css: str, selector: str = ":root body") -> str:
-    """Variables d'un thème personnalisé dans un élément <style>.
+    """Variables d'un thème personnalisé dans un élément <style nonce="__IMPERIUM_CSP_NONCE__">.
 
     Remplace l'ancien attribut style du <body> (V7.5, CSP
     style-src-attr sans 'unsafe-inline') : web.py injecte le nonce CSP
-    dans chaque <style> servi (security.apply_csp_nonce). Seules les
+    dans chaque <style nonce="__IMPERIUM_CSP_NONCE__"> servi (security.apply_csp_nonce). Seules les
     déclarations de variables CSS aux valeurs strictement validées
     (#rrggbb, rgba() numérique, var(--…)) sont conservées ; toute
     déclaration suspecte est abandonnée, jamais échappée puis servie.
@@ -808,11 +858,14 @@ def theme_style_element(theme_css: str, selector: str = ":root body") -> str:
     decls = []
     for part in str(theme_css).split(";"):
         part = part.strip()
-        if part and _THEME_DECL.match(part):
+        match = _THEME_DECL.match(part)
+        # V8 : validation en valeur aussi (rgba(999,…) refusé).
+        if match and (match.group(2).startswith("var(")
+                      or _css_color80(match.group(2)) is not None):
             decls.append(part)
     if not decls:
         return ""
-    return f"<style>{selector}{{{';'.join(decls)}}}</style>"
+    return f"<style nonce='__IMPERIUM_CSP_NONCE__'>{selector}{{{';'.join(decls)}}}</style>"
 
 
 # -- V5.5 « Sans relâche » : qualité, accessibilité, composants --------------
@@ -928,7 +981,7 @@ CSS60 = """
 --shadow-sm:0 4px 14px rgba(0,0,0,.32);
 --shadow-md:0 14px 36px rgba(0,0,0,.42);
 --shadow-lg:0 28px 70px rgba(0,0,0,.58);--shadow:var(--shadow-lg);
---cible:44px;--cible-petite:40px;
+--cible:44px;--cible-petite:44px;
 --duree:.16s;--duree-lente:.32s;
 --mono:"Consolas","SF Mono","Liberation Mono",monospace}
 /* ---- jetons sémantiques par thème (défaut : noir et or) ---- */
@@ -1456,7 +1509,7 @@ main p{max-width:78ch}
    dynamiques bornées sont quantifiées : u-w-N/u-h-N (N entier
    0-100, %), u-indent-N (pas de 1,5 rem, plafond 15 rem),
    u-ad-* (délais d'animation de l'intro, valeurs fixes).
-   Le thème personnalisé passe par un élément <style> à nonce
+   Le thème personnalisé passe par un élément <style nonce="__IMPERIUM_CSP_NONCE__"> à nonce
    (views.theme_style_element), plus par un attribut style. */
 .u-ai-center.u-ai-center{align-items:center}
 .u-b-1px-solid-var-line.u-b-1px-solid-var-line{border:1px solid var(--line)}
@@ -1754,7 +1807,7 @@ def _attr(attrs: str, nom: str) -> str:
 def associer_labels(fragment: str) -> str:
     """Associe labels et champs côté serveur (for/id systématiques).
 
-    Parcourt le HTML rendu (hors <script>/<style>) : chaque <label>
+    Parcourt le HTML rendu (hors <script nonce="__IMPERIUM_CSP_NONCE__">/<style nonce="__IMPERIUM_CSP_NONCE__">) : chaque <label>
     sans for= est relié au champ qu'il enveloppe ou au premier champ
     qui le suit (id unique généré si besoin, jamais de doublon même
     pour les formulaires répétés en boucle). Tout champ visible sans
@@ -1888,7 +1941,7 @@ def _head(title: str) -> str:
 <link rel="icon" href="{FAVICON}">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#0b0c14">
-<style>{CSS}{CSS25}{CSS50}{CSS55}{CSS60}</style></head>"""
+<style nonce="__IMPERIUM_CSP_NONCE__">{CSS}{CSS25}{CSS50}{CSS55}{CSS60}{_art80.CSS_ART}{_design80.CSS80}</style></head>"""
 
 
 def layout(title: str, body: str, user=None, csrf: str = "",
@@ -2013,6 +2066,19 @@ def layout(title: str, body: str, user=None, csrf: str = "",
           {link('/v75/delegations', 'users', 'Délégations', 'delegations.view')}
           {link('/v75/journal', 'audit', 'Journal des changements', 'changelog.view')}
           {link('/v75/statistiques', 'control', "Statistiques d'usage", 'usage.view')}
+          <div class="nav-section">V8.0 Obsidienne &amp; or liquide</div>
+          {link('/v80', 'atelier', 'Atelier graphique V8', 'v80.view')}
+          {link('/v80/trone', 'trone', 'Salle du trône 3D', 'v80.view')}
+          {link('/v80/reseau', 'globe', 'Réseau des départements 3D', 'v80.view')}
+          {link('/v80/regnes', 'chronology', "Hélice des 150 règnes", 'v80.view')}
+          {link('/v80/graphiques', 'statistiques', 'Graphiques V8', 'v80.view')}
+          {link('/v80/delegations', 'delegations', 'Délégations V8', 'delegations80.create')}
+          {link('/v80/journal', 'journal', 'Journal instrumenté', 'changelog80.view')}
+          {link('/v80/mural', 'mural', 'Écran mural persisté', 'wall.config.use')}
+          {link('/v80/admin', 'system', "Centre d'administration", 'admin.center.view')}
+          {link('/v80/confidentialite', 'vault', 'Vos données personnelles', 'privacy.export.own')}
+          {link('/v80/onboarding', 'aide', 'Tour guidé', 'onboarding.use')}
+          {link('/v80/mentions', 'audit', 'Licences et mentions', 'legal.view')}
           {link('/securite', 'vault', 'Audit de sécurité', 'vault.manage')}
           {link('/aide', 'search', 'Guide impérial', 'help.view')}
           <div class="nav-section">Système</div>
@@ -2044,10 +2110,10 @@ def layout(title: str, body: str, user=None, csrf: str = "",
     palette = ((PALETTE_HTML + SHORTCUTS_HTML + CONFIRM_HTML)
                if user is not None else "")
     return associer_labels(f"""{_head(title)}
-<body{body_class}>{theme_style_element(theme_css)}<a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu" tabindex="-1">{body}</main>
-<footer>IMPERIUM OS v{esc(__version__)} · <span class="gold">« Vie, peuple ensemble »</span> ·
+<body{body_class}>{theme_style_element(theme_css)}{_SPRITE80}<a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu" class="v80" tabindex="-1">{body}</main>
+<footer>{_art80.ornamental_divider()}IMPERIUM OS v{esc(__version__)} · <span class="gold">« Vie, peuple ensemble »</span> ·
 Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver.</footer>
-</div><script>{PALETTE_JS}</script><script>{SHORTCUTS_JS}</script><script>{A11Y_JS}</script><script>{SW_JS}</script></body></html>""")
+</div><script nonce="__IMPERIUM_CSP_NONCE__">{PALETTE_JS}</script><script nonce="__IMPERIUM_CSP_NONCE__">{SHORTCUTS_JS}</script><script nonce="__IMPERIUM_CSP_NONCE__">{A11Y_JS}</script><script nonce="__IMPERIUM_CSP_NONCE__">{SW_JS}</script></body></html>""")
 
 
 def intro_overlay(setup: bool = False) -> str:
@@ -2073,7 +2139,7 @@ def intro_overlay(setup: bool = False) -> str:
       <div class="intro-bar"><i></i></div>
       <button id="intro-skip" type="button">Passer ▸</button>
     </div>
-    <script>{INTRO_JS}</script>"""
+    <script nonce="__IMPERIUM_CSP_NONCE__">{INTRO_JS}</script>"""
 
 
 def auth_page(title: str, heading: str, intro: str, action: str,
@@ -2125,7 +2191,7 @@ def auth_page(title: str, heading: str, intro: str, action: str,
         <button class="btn ghost u-mt-0-8rem u-w-100pct" type="button" id="webauthn-login-btn"
          >Connexion biométrique (WebAuthn)</button>
         <p class="sub u-mt-0-5rem" id="webauthn-login-status"></p>
-        <script>(function(){
+        <script nonce="__IMPERIUM_CSP_NONCE__">(function(){
           var btn=document.getElementById('webauthn-login-btn');
           var status=document.getElementById('webauthn-login-status');
           if(!window.PublicKeyCredential||!navigator.credentials){
@@ -2245,7 +2311,7 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events,
         <button class="btn ghost small" type="button" id="briefing-speak">🔊 Écouter le briefing</button>
         <a class="btn ghost small" href="/account">Désactiver le briefing</a>
       </p>
-      <script>
+      <script nonce="__IMPERIUM_CSP_NONCE__">
       document.getElementById('briefing-speak').addEventListener('click',function(){{
         if(!('speechSynthesis' in window))return;
         var u=new SpeechSynthesisUtterance(
@@ -2312,7 +2378,7 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events,
     <p class="sub u-mt-0-8rem">Rafraîchissement automatique toutes
     les 15 secondes. <a href="/globe">Ouvrir le globe impérial</a> ·
     <a href="/chronology">Chronologie des 150 règnes</a></p>
-    <script>{CONTROL_JS}</script>
+    <script nonce="__IMPERIUM_CSP_NONCE__">{CONTROL_JS}</script>
     """
 
 
@@ -2960,7 +3026,7 @@ def chat_page(user, csrf: str, history, liaison: dict,
                         f'« {esc(liaison["model"])} »</span>'
                         f'<span class="muted" id="prewarm-status">'
                         f'Chargement du modèle en mémoire…</span>'
-                        f'<script>(function(){{'
+                        f'<script nonce="__IMPERIUM_CSP_NONCE__">(function(){{'
                         f'var el=document.getElementById("prewarm-status");'
                         f'var body=new URLSearchParams();'
                         f'body.set("csrf","{esc(csrf)}");'
@@ -3052,7 +3118,7 @@ def chat_page(user, csrf: str, history, liaison: dict,
         <button class="btn" type="submit">Envoyer</button>
       </form>
     </div>
-    <script>{CHAT_JS}</script><script>{VOICE_JS}</script>"""
+    <script nonce="__IMPERIUM_CSP_NONCE__">{CHAT_JS}</script><script nonce="__IMPERIUM_CSP_NONCE__">{VOICE_JS}</script>"""
 
 
 def settings_page(user, csrf: str, settings: dict, liaison: dict,

@@ -92,7 +92,7 @@ def _head(kicker, title, sub, notice="", error=""):
 
 
 _CSS3D = """
-<style>
+<style nonce="__IMPERIUM_CSP_NONCE__">
 .v3d-wrap{position:relative;border:1px solid var(--border,#3a3325);
  border-radius:14px;overflow:hidden;background:#070a14}
 .v3d-wrap canvas{display:block;width:100%;aspect-ratio:16/10;max-height:70vh;
@@ -220,7 +220,7 @@ def _scene(scene, data, items, aria_label, hint, throne_controls=False,
         + '<noscript><p class="alert err" role="note">JavaScript est '
           'désactivé : la scène 3D ne peut pas s\'afficher, mais la liste '
           'texte ci-dessus contient toutes les informations.</p></noscript>'
-        + f'<script type="application/json" data-v3d-data>'
+        + f'<script nonce="__IMPERIUM_CSP_NONCE__" type="application/json" data-v3d-data>'
           f'{safe_json(data)}</script>'
         + _JS3D
         + '</section>')
@@ -503,7 +503,7 @@ def throne_page(user, csrf, data, notice="", error=""):
 # sélection clavier et infobulles. Bornes : sphère 36x24, points
 # <= 256, étiquettes <= 24, DPR <= 2.
 _JS3D = r"""
-<script>
+<script nonce="__IMPERIUM_CSP_NONCE__">
 (function () {
   "use strict";
   var section = document.querySelector("[data-v3d-scene]");

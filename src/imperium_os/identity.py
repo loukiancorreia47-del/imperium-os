@@ -6,6 +6,8 @@ from datetime import timedelta
 
 from .db import Database, iso, utcnow
 from .empire75 import PERMISSIONS_V75
+from .empire80_admin import PERMISSIONS_V80_ADMIN
+from .empire80_core import PERMISSIONS_V80
 from .hardening60 import ConcurrencyGate, Hardening60Error
 from .security_audit import maybe_detect_anomalies
 from .security import (hash_password, hash_recovery_code, hash_token,
@@ -86,6 +88,21 @@ PERMISSIONS: dict[str, frozenset[str]] = {
 # n'élargit pas cette table statique.
 PERMISSIONS = {
     role: frozenset(permissions | PERMISSIONS_V75.get(role, frozenset()))
+    for role, permissions in PERMISSIONS.items()
+}
+
+# V8.0 : fusion PERMISSIONS_V80 (cœur : v80.view, archive froide
+# chiffrée EMPEREUR seul, délégations80, journal instrumenté, mural
+# persisté, recherche profonde) + PERMISSIONS_V80_ADMIN (centre
+# d'administration, rétention/purge, maintenance, confidentialité,
+# onboarding, mentions). Répartition dans les modules domaines ;
+# les permissions sensibles V8 sont dans empire75.NEVER_DELEGABLE
+# (purge, export d'autrui, maintenance, archive froide chiffrée).
+PERMISSIONS = {
+    role: frozenset(permissions
+                    | PERMISSIONS_V80.get(role, frozenset())
+                    | PERMISSIONS_V80_ADMIN.get(role, frozenset())
+                    | {"v80.view"})
     for role, permissions in PERMISSIONS.items()
 }
 

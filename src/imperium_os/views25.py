@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 
+from .hardening80 import safe_href80
 from .views import (CREST_SVG, _alert, _events_table, _options,
                     _status_badge, esc, paginer, pagination_html, pct_class)
 
@@ -140,7 +141,7 @@ def globe_page(user, departments, chancellor_name) -> str:
         <tbody>{rows}</tbody></table></div>
       </div>
     </div>
-    <script>{GLOBE_JS}</script>"""
+    <script nonce="__IMPERIUM_CSP_NONCE__">{GLOBE_JS}</script>"""
 
 
 CHRONOLOGY_JS = """
@@ -197,7 +198,7 @@ def chronology_page(user, reigns, csrf: str) -> str:
     <div class="card"><div class="timeline">{items}</div></div>
     <div class="card u-mt-1-4rem" id="reign-detail"></div>
     {edit}
-    <script>{CHRONOLOGY_JS}</script>"""
+    <script nonce="__IMPERIUM_CSP_NONCE__">{CHRONOLOGY_JS}</script>"""
 
 
 def reign_form(user, csrf: str, reign, error: str = "", statuses=()) -> str:
@@ -341,7 +342,7 @@ def official_print(doc, crest_html: str) -> str:
     return f"""<!DOCTYPE html>
 <html lang="fr"><head><meta charset="utf-8">
 <title>{esc(doc['number'])} — {esc(doc['title'])}</title>
-<style>
+<style nonce="__IMPERIUM_CSP_NONCE__">
 body{{font-family:Georgia,"Times New Roman",serif;color:#1c1710;
 background:#f7f2e2;margin:0;padding:3rem 1rem}}
 .sheet{{max-width:780px;margin:0 auto;background:#fffdf4;
@@ -575,8 +576,9 @@ def notifications_page(user, csrf: str, notifications,
         rows = ""
         for n in notifications:
             unread = n["read_at"] is None
-            link = (f'<a href="{esc(n["link"])}">Ouvrir</a>' if n["link"]
-                    else "")
+            safe_link = safe_href80(n["link"] or "")  # V8 (D2)
+            link = (f'<a href="{esc(safe_link)}">Ouvrir</a>'
+                    if safe_link else "")
             mark = ""
             if unread:
                 mark = (f'<form method="post" '
@@ -612,7 +614,7 @@ def notifications_page(user, csrf: str, notifications,
     {table}
     {pagination_html(page, total_pages, '/notifications',
                      aria_label="Pagination des notifications")}
-    <script>
+    <script nonce="__IMPERIUM_CSP_NONCE__">
     document.getElementById('notif-permission').addEventListener('click',function(){{
       if(!('Notification' in window)){{(window.imperiumToast?window.imperiumToast('Notifications non disponibles dans ce navigateur.','warn'):void 0);return;}}
       Notification.requestPermission().then(function(p){{
@@ -759,7 +761,7 @@ def overdrive_page(user, csrf: str, sessions, events, stats: dict,
     </div>
     <h2 class="section">Journal en direct</h2>
     <div id="control-events">{_events_table(events, with_ip=True)}</div>
-    <script>
+    <script nonce="__IMPERIUM_CSP_NONCE__">
     setInterval(function(){{
       fetch('/control/state').then(function(r){{return r.json();}})
       .then(function(){{}}).catch(function(){{}});}},15000);
@@ -776,7 +778,7 @@ def offline_page() -> str:
       <p><button class="btn" type="button" id="offline-retry">Réessayer la connexion</button></p>
       <p class="devise">« Vie, peuple ensemble »</p>
     </div>
-    <script>
+    <script nonce="__IMPERIUM_CSP_NONCE__">
     document.getElementById('offline-retry')
       .addEventListener('click', function () {{ location.reload(); }});
     </script>"""

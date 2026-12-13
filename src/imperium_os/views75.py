@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from .empire75 import (NOTIF_CATEGORIES, NOTIF_CHANNELS, OBJECT_TYPES,
                        TEMPLATE_KINDS)
+from .hardening80 import safe_href80
 from .views import esc
 
 NAV75 = (
@@ -125,8 +126,10 @@ def notifications_page(user, csrf, center, preferences,
                 f'value="{item["id"]}">'
                 '<button class="btn ghost small" type="submit">'
                 "Marquer lue</button></form>")
-        link = (f' <a href="{esc(item["link"])}">Ouvrir</a>'
-                if item["link"] else "")
+        # V8 (D2) : href en liste blanche, jamais le seul esc().
+        safe_link = safe_href80(item.get("link") or "")
+        link = (f' <a href="{esc(safe_link)}">Ouvrir</a>'
+                if safe_link else "")
         deferred = (f'<br><span class="muted">Livraison différée '
                     f'au {esc(item["deliver_at"][:16])} (UTC, heures '
                     "calmes).</span>" if item["status"] == "differee"

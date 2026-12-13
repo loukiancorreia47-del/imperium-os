@@ -199,8 +199,9 @@ class TestPagesEtJs(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node indisponible")
-        js = re.search(r"<script>(.*)</script>", views3d._JS3D,
-                       re.S).group(1)
+        js = re.search(
+            r'<script nonce="__IMPERIUM_CSP_NONCE__">(.*)</script>',
+            views3d._JS3D, re.S).group(1)
         with tempfile.NamedTemporaryFile(
                 "w", suffix=".js", delete=False) as handle:
             handle.write(js)

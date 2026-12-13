@@ -17,6 +17,7 @@ lit que le DOM déjà échappé.
 from __future__ import annotations
 
 from .empire65 import FREQUENCIES, PRIORITIES, TARGET_KINDS, WEEKDAYS_FR
+from .hardening80 import safe_href80
 from .views import esc
 
 SEVERITY_LABELS = {"critique": "Critique", "haute": "Haute",
@@ -48,7 +49,7 @@ SHORTCUTS = (
 # Fragment JS inline : raccourcis + Web Speech. Statique, sans donnée
 # utilisateur interpolée. Replis honnêtes si API absente.
 _EXPERIENCE_JS = """
-<script>
+<script nonce="__IMPERIUM_CSP_NONCE__">
 (function () {
   "use strict";
   function typingTarget(el) {
@@ -176,9 +177,8 @@ def _head(kicker, title, sub, notice="", error=""):
 
 
 def _safe_link(link):
-    link = str(link or "")
-    return link if link.startswith("/") and not link.startswith("//") \
-        else "/v65"
+    # V8 (D2) : liste blanche unique safe_href80 (antislash refusé).
+    return safe_href80(str(link or "")) or "/v65"
 
 
 def _badge(text):
@@ -655,7 +655,7 @@ padding-right:1.2rem}h1{font-size:1.8rem}.slide h2{font-size:1.5rem}
 """
 
 _PRESENTATION_JS = """
-<script>
+<script nonce="__IMPERIUM_CSP_NONCE__">
 (function () {
   "use strict";
   var slides = Array.prototype.slice.call(
@@ -750,7 +750,7 @@ def presentation_page(report):
         'initial-scale=1">'
         f"<title>{esc(report.get('title', 'Présentation impériale'))}"
         "</title>"
-        f"<style>{_PRESENTATION_CSS}</style></head><body>"
+        f"<style nonce='__IMPERIUM_CSP_NONCE__'>{_PRESENTATION_CSS}</style></head><body>"
         "<header><div class=\"kicker\">IMPERIUM OS — Ordinateur "
         "Impérial 7874</div>"
         f"<h1>{esc(report.get('title', 'Présentation impériale'))}</h1>"

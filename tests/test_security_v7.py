@@ -72,8 +72,13 @@ class TestCspNonceUnit(unittest.TestCase):
         self.assertIn("Strict-Transport-Security", headers)
 
     def test_injection_nonce(self):
-        html = ("<style>body{}</style><script>var a=1;</script>"
-                '<script type="application/json">{"x":1}</script>'
+        # V8 (D1) : seul le marqueur serveur reçoit le nonce ; les
+        # balises nues (contenu injecté) restent bloquées par la CSP.
+        html = ('<style nonce="__IMPERIUM_CSP_NONCE__">body{}</style>'
+                '<script nonce="__IMPERIUM_CSP_NONCE__">var a=1;</script>'
+                '<script nonce="__IMPERIUM_CSP_NONCE__" '
+                'type="application/json">{"x":1}</script>'
+                "<script>alert(1)</script><style>x{}</style>"
                 '<script nonce="deja-la">var b=2;</script>'
                 "<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>")
         out = apply_csp_nonce(html, "NONCE")
@@ -81,6 +86,8 @@ class TestCspNonceUnit(unittest.TestCase):
         self.assertIn('<script nonce="NONCE">var a=1;</script>', out)
         self.assertIn('<script nonce="NONCE" type="application/json">',
                       out)
+        self.assertIn("<script>alert(1)</script>", out)  # sans nonce
+        self.assertIn("<style>x{}</style>", out)
         self.assertIn('<script nonce="deja-la">', out)  # inchangé
         self.assertIn("&lt;script&gt;", out)  # échappé : jamais touché
         self.assertEqual(out.count('nonce="NONCE"'), 3)

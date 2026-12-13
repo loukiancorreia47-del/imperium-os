@@ -74,19 +74,19 @@ class TestWebV2(unittest.TestCase):
 
     def test_a_v2_flow(self):
         c = Client(self.port)
-        # Santé : version 7.5.0
+        # Santé : version 8.0.1
         status, _h, body = c.request("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "7.5.0")
+        self.assertEqual(json.loads(body)["version"], "8.0.1")
 
         # Fondation : intro cinématique, CSP v2, aucune ressource externe
         status, headers, body = c.request("GET", "/setup")
         self.assertEqual(status, 200)
-        self.assertIn('id="intro"', body)
+        self.assertIn('id="i8-intro"', body)  # intro V8
         self.assertIn("Ordinateur Impérial 7874", body)
         self.assertIn("Autorité impériale", body.replace(
             "En attente de fondation", "Autorité impériale"))
-        self.assertIn("intro-skip", body)
+        self.assertIn("i8-skip", body)
         self.assertIn("prefers-reduced-motion", body)
         csp = headers["Content-Security-Policy"]
         # V7 : nonce par réponse, plus d'unsafe-inline pour les scripts.
@@ -110,7 +110,7 @@ class TestWebV2(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("Parler à 7874", body)
         self.assertIn('class="sidebar"', body)
-        self.assertIn("IMPERIUM OS v7.5.0", body)
+        self.assertIn("IMPERIUM OS v8.0.1", body)
 
         # Chat : page, état de liaison honnête, historique vide
         status, _h, body = c.request("GET", "/chat")

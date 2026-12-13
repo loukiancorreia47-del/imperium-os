@@ -66,7 +66,8 @@ def _pagination(base_path, paging, params=None):
         else:
             query = urlencode({**params, "page": page})
             links.append(
-                f'<a href="{esc(base_path)}?{esc(query)}">{page}</a>')
+                f'<a href="{esc(base_path)}?{esc(query)}" '
+                f'aria-label="Page {page}">{page}</a>')
     return ('<nav class="actions" aria-label="Pagination">'
             f'<span class="muted">Page {paging["page"]}/'
             f'{paging["pages"]} — {paging["total"]} élément(s) :</span> '
@@ -779,9 +780,9 @@ def notifications_page(user, csrf, state, notice="", error=""):
         'au bout d\'environ une minute puis reconnexion du '
         'navigateur. Aucune notification n\'est perdue : elles '
         'restent en base et dans la page Notifications.</p>'
-        '<ul id="sse-liste"></ul></section>')
+        '<ul id="sse-liste" aria-live="polite"></ul></section>')
     body += f"""
-<script>
+<script nonce="__IMPERIUM_CSP_NONCE__">
 (function(){{
   var etat=document.getElementById('sse-etat');
   var compteur=document.getElementById('sse-nonlues');

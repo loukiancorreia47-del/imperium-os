@@ -456,20 +456,23 @@ def vault_decrypt(keys: tuple[bytes, bytes], nonce_b64: str,
 # V7 : 'unsafe-inline' est éliminé pour les scripts et les éléments
 # <style>. Toutes les pages HTML passent par Handler.send_html
 # (web.py), qui génère un nonce aléatoire par réponse
-# (new_csp_nonce), l'injecte dans chaque balise <script>/<style>
-# émise par le serveur (apply_csp_nonce) et émet la CSP assortie :
-# script-src 'nonce-…' 'strict-dynamic', script-src-attr 'none'
-# (les deux derniers onclick inline ont été remplacés par des
-# addEventListener), style-src-elem 'nonce-…'. Le mécanisme couvre
-# donc globalement toutes les vues présentes et futures servies via
-# send_html/page, sans toucher chaque vue.
+# (new_csp_nonce) et émet la CSP assortie : script-src 'nonce-…'
+# 'strict-dynamic', script-src-attr 'none', style-src-elem
+# 'nonce-…'.
 #
-# Invariant de sûreté de l'injection : tout contenu utilisateur est
-# échappé avant insertion (esc() partout, Markdown sûr qui échappe le
-# HTML brut, JSON 3D en \u003c) ; une balise <script>/<style> littérale
-# dans le corps est donc toujours émise par le serveur, jamais par
-# les données. Si une vue future insérait du HTML utilisateur brut,
-# elle créerait un XSS que le nonce autoriserait : ne jamais le faire.
+# V8 (défaut D1 corrigé) : le nonce n'est plus injecté aveuglément
+# dans toute balise <script>/<style> du corps. Les gabarits serveur
+# émettent le marqueur explicite nonce="__IMPERIUM_CSP_NONCE__" et
+# apply_csp_nonce ne remplace que ce marqueur exact
+# (hardening80.apply_csp_nonce_strict, même contrat). Une balise
+# issue d'un contenu insuffisamment échappé ne porte pas le
+# marqueur : elle reste sans nonce et la CSP la bloque. Limite
+# honnête : le marqueur n'est pas un secret (il est dans le code
+# source) ; la défense première reste l'échappement systématique
+# (esc() partout, Markdown sûr, JSON en \u003c). Le marqueur ferme
+# le blanchiment aveugle, il ne remplace pas esc(). Toute nouvelle
+# vue émettant un <script>/<style> DOIT poser le marqueur, sinon
+# le navigateur bloquera son script/style (échec fermé, visible).
 #
 # V7.5 : style-src-attr 'none'. Les vues n'émettent plus aucun
 # attribut style="…" (refonte en classes CSS utilitaires quantifiées,
@@ -495,21 +498,22 @@ def new_csp_nonce() -> str:
     return secrets.token_urlsafe(24)
 
 
-_CSP_TAG_RE = re.compile(r"<(script|style)\b([^>]*)>", re.IGNORECASE)
+CSP_NONCE_PLACEHOLDER = "__IMPERIUM_CSP_NONCE__"
+_CSP_PLACEHOLDER_RE = re.compile(
+    r"""nonce\s*=\s*(["'])""" + re.escape(CSP_NONCE_PLACEHOLDER)
+    + r"""\1""")
 
 
 def apply_csp_nonce(html_text: str, nonce: str) -> str:
-    """Injecte nonce="…" dans chaque <script>/<style> du document.
+    """Remplace le marqueur serveur par le nonce de la réponse (V8).
 
-    Une balise portant déjà un attribut nonce est laissée telle
-    quelle. Le contenu échappé (&lt;script&gt;) n'est jamais touché.
+    Seul ``nonce="__IMPERIUM_CSP_NONCE__"`` posé par les gabarits
+    serveur est remplacé ; toute autre balise <script>/<style>
+    (contenu injecté, oubli d'esc()) reste sans nonce et bloquée
+    par la CSP. Le contenu échappé (&lt;script&gt;) n'est jamais
+    touché. Voir le commentaire d'en-tête pour la limite honnête.
     """
-    def inject(match):
-        tag, attrs = match.group(1), match.group(2)
-        if re.search(r"\bnonce\s*=", attrs, re.IGNORECASE):
-            return match.group(0)
-        return f'<{tag} nonce="{nonce}"{attrs}>'
-    return _CSP_TAG_RE.sub(inject, html_text)
+    return _CSP_PLACEHOLDER_RE.sub(f'nonce="{nonce}"', html_text)
 
 
 def content_security_policy(is_tls: bool = False,

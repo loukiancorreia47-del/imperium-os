@@ -501,6 +501,41 @@ def theme_css_global(theme):
         ("--v55-text", text),
         ("--v55-accent", accent),
     ]
+    # V8.0.1 : le thème personnalisé pilote aussi les composants
+    # « Obsidienne & or liquide » (--v80-*), sinon les cartes V8
+    # restaient noir/or sur un fond personnalisé. L'accent ne sert
+    # de couleur de texte V8 que s'il tient AA sur la surface ;
+    # sinon repli sur la couleur de texte (lisibilité d'abord).
+    accent_texte = accent if contrast_ratio(accent, surface) >= 4.5 else text
+    on_accent = (background if contrast_ratio(background, accent) >= 4.5
+                 else text if contrast_ratio(text, accent) >= 4.5
+                 else "#000000" if contrast_ratio("#000000", accent)
+                 >= contrast_ratio("#ffffff", accent) else "#ffffff")
+    panel2 = _mix_hex(surface, text, 0.06)
+    variables += [
+        ("--v80-bg", background),
+        ("--v80-bg2", _mix_hex(background, surface, 0.45)),
+        ("--v80-panel", surface),
+        ("--v80-panel2", panel2),
+        ("--v80-text", text),
+        ("--v80-muted", muted),
+        ("--v80-faint", faint),
+        ("--v80-gold", accent_texte),
+        ("--v80-gold2", accent_texte),
+        ("--v80-gold3", _mix_hex(accent, background, 0.3)),
+        ("--v80-on-gold", on_accent),
+        ("--v80-lien", accent_texte),
+        ("--v80-focus", accent_texte),
+        ("--v80-line", _mix_hex(surface, text, 0.28)),
+        ("--v80-champ-fond", background),
+        ("--v80-champ-bord", _mix_hex(surface, text, 0.45)),
+        ("--v80-badge-or-fond", panel2),
+        ("--v80-badge-or-texte", accent_texte),
+        ("--v80-badge-neutre-fond", panel2),
+        ("--v80-badge-neutre-texte", text),
+        ("--v80-scene-fond", background),
+        ("--v80-scene-texte", accent_texte),
+    ]
     return ";".join(f"{name}:{value}" for name, value in variables)
 
 

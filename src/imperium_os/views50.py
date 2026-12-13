@@ -390,7 +390,7 @@ def focus_page(user, csrf, stats, notice="", error=""):
     </form>
     <p class="muted">À la fin du minuteur, la session est enregistrée automatiquement.</p>
     </section>
-    <script>
+    <script nonce="__IMPERIUM_CSP_NONCE__">
     (function() {{
       var timer = null, remaining = 0, total = 0;
       var clock = document.getElementById('focus-clock');
@@ -618,7 +618,7 @@ def wall_page(user, csrf, stats, kpis, goals, notice="", error="",
         </div>
       </form>
     </details>
-    <script>
+    <script nonce="__IMPERIUM_CSP_NONCE__">
     (function() {{
       var wall = document.getElementById('wall');
       var panels = Array.prototype.slice.call(

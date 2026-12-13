@@ -1,4 +1,9 @@
-"""IMPERIUM OS V7.5 — profondeur produit (notifications unifiées
+"""IMPERIUM OS V8.0 — graphique total « Obsidienne & or liquide »
+(intro d'allumage cinématique, blason et 75 icônes déclinés,
+scènes 3D trône/réseau/règnes, hub /v80, centre d'administration,
+archive froide chiffrée, délégations multi-permissions, journal
+instrumenté chaîné, nonce CSP à marqueur serveur, durcissement
+D1–D5). V7.5 — profondeur produit (notifications unifiées
 avec préférences et heures calmes, versions de documents et diff,
 modèles de documents/décrets, signatures multiples, délégations
 temporaires auditées, journal des changements, statistiques
@@ -25,4 +30,4 @@ externe. Ordinateur Impérial 7874 — « Comprendre. Analyser. Organiser.
 Exécuter. Vérifier. Archiver. »
 """
 
-__version__ = "7.5.0"
+__version__ = "8.0.1"

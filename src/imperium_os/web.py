@@ -11,8 +11,9 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (__version__, guide, views, views25, views_security, web3d,
-               web30, web50, web55, web60, web65, web70, web75)
+from . import (__version__, guide, views, views25, views80_intro,
+               views_security, web3d, web30, web50, web55, web60,
+               web65, web70, web75, web80)
 from .security_audit import run_security_audit
 from .empire30 import V3Service
 from .empire50 import V5Service
@@ -164,6 +165,7 @@ class Application:
         web3d.register(self)
         web70.register(self)  # schéma v10 additif (tables v70_*)
         web75.register(self)  # schéma v11 additif (tables v75_*)
+        web80.register(self)  # V8.0 : schéma v12, admin, graphique
         from .empire70 import build_scheduler as _build_scheduler
         self.scheduler = _build_scheduler(self.db)
         # V7.5 : maintenance notifications horaire sur l'ordonnanceur
@@ -180,6 +182,14 @@ class Application:
                     "quotidien(s) généré(s).")
         self.scheduler.register_job(
             "notifications-v75", 3600, _notifications_v75_job,
+            lambda now: now.strftime("%Y-%m-%dT%H"))
+        # V8 : relevé horaire des métriques de santé (échantillon
+        # interne sans utilisateur, rétention propre bornée).
+        def _metriques_v80_job():
+            self.v80_admin.record_sample()
+            return "Échantillon de métriques de santé V8 relevé."
+        self.scheduler.register_job(
+            "metriques-v80", 3600, _metriques_v80_job,
             lambda now: now.strftime("%Y-%m-%dT%H"))
         self.db_path = db_path
 
@@ -260,11 +270,10 @@ def make_handler(app: Application):
             return data, False
 
         def send_html(self, body: str, status=HTTPStatus.OK, extra_cookies=()):
-            # V7 : nonce CSP par réponse, injecté dans chaque
-            # <script>/<style> émis par le serveur (toutes les vues,
-            # présentes et futures, passent par ici ou par page()).
-            # Invariant : le contenu utilisateur est toujours échappé
-            # en amont (voir security.apply_csp_nonce).
+            # V7/V8 : nonce CSP par réponse. Depuis V8 (D1), seul le
+            # marqueur serveur nonce="__IMPERIUM_CSP_NONCE__" est
+            # remplacé ; une balise injectée reste sans nonce et
+            # bloquée par la CSP (voir security.apply_csp_nonce).
             self._csp_nonce = new_csp_nonce()
             body = apply_csp_nonce(body, self._csp_nonce)
             data, gzipped = self._maybe_gzip(body.encode("utf-8"))
@@ -340,7 +349,8 @@ def make_handler(app: Application):
                            "/overdrive", "/settings", "/account", "/v5", "/goals",
                            "/maintenance", "/calendar", "/stats",
                            "/automations", "/quality", "/focus", "/wall",
-                           "/fulltext", "/v55", "/v60", "/install-guide"):
+                           "/fulltext", "/v55", "/v60", "/install-guide",
+                           "/v80"):
                 if active == prefix or active.startswith(prefix + "/"):
                     active = prefix
                     break
@@ -706,7 +716,9 @@ def make_handler(app: Application):
             self.close_connection = True
             try:
                 body = (f"<!DOCTYPE html><html lang='fr'><head>"
-                        f"<meta charset='utf-8'><title>{int(code)}</title>"
+                        f"<meta charset='utf-8'>"
+                        f"<meta name='viewport' content='width=device-width, initial-scale=1'>"
+                        f"<title>{int(code)} — IMPERIUM OS</title>"
                         f"</head><body><h1>{int(code)} — requête "
                         f"refusée</h1></body></html>").encode("utf-8")
                 self.send_response(code)
@@ -806,7 +818,7 @@ def make_handler(app: Application):
             if path == "/setup":
                 if app.identity.is_initialized():
                     return self.redirect("/login", cookies)
-                return self.send_html(views.auth_page(
+                return self.send_html(views80_intro.auth_page_v8(
                     "Initialisation", "Fonder l'Empire",
                     "Premier lancement : créez le compte EMPEREUR. "
                     "Aucun mot de passe par défaut n'existe.",
@@ -818,7 +830,7 @@ def make_handler(app: Application):
                     return self.redirect("/setup", cookies)
                 if user:
                     return self.redirect("/dashboard", cookies)
-                return self.send_html(views.auth_page(
+                return self.send_html(views80_intro.auth_page_v8(
                     "Connexion", "Connexion impériale",
                     "Identifiez-vous pour entrer dans l'Empire.",
                     "/login", csrf, intro_enabled=self.intro_enabled()),
@@ -826,7 +838,7 @@ def make_handler(app: Application):
             if path == "/login/totp":
                 if not self.cookies().get(CHALLENGE_COOKIE):
                     return self.redirect("/login", cookies)
-                return self.send_html(views.totp_login_page(csrf),
+                return self.send_html(views80_intro.totp_page_v8(csrf),
                                       extra_cookies=cookies)
 
             if user is None:
@@ -840,6 +852,15 @@ def make_handler(app: Application):
                                      "L'Empire est verrouillé par Sa Majesté : "
                                      "accès EMPEREUR seul jusqu'à la levée du siège."),
                                  HTTPStatus.FORBIDDEN, cookies)
+            # V8 : gate maintenance planifiée (503 non-EMPEREUR ;
+            # liste blanche statut/mentions, login/setup en amont).
+            if path not in web80.MAINTENANCE_WHITELIST:
+                autorise, message = web80.maintenance_gate(app, user)
+                if not autorise:
+                    return self.page(
+                        user, csrf, "Maintenance en cours",
+                        web80.maintenance_blocked_body(message),
+                        HTTPStatus.SERVICE_UNAVAILABLE, cookies)
 
             emp = app.empire
             if path in ("/dashboard", "/control"):
@@ -1209,6 +1230,8 @@ def make_handler(app: Application):
                 return
             if web75.handle_get(app, self, user, csrf, path, query, cookies):
                 return
+            if web80.handle_get(app, self, user, csrf, path, query, cookies):
+                return
             if web3d.handle_get(app, self, user, csrf, path, query, cookies):
                 return
             if web30.handle_get(app, self, user, csrf, path, query, cookies):
@@ -1290,6 +1313,14 @@ def make_handler(app: Application):
                     return self.redirect("/account")
                 if app.v3.siege_active() and user.role != "EMPEREUR":
                     return self.forbidden(user)
+                autorise, message = web80.maintenance_gate(app, user)
+                if not autorise:
+                    return self.page(
+                        user, csrf, "Maintenance en cours",
+                        web80.maintenance_blocked_body(message),
+                        HTTPStatus.SERVICE_UNAVAILABLE)
+                if web80.handle_post(app, self, user, csrf, path, form, files):
+                    return
                 if web30.handle_post(app, self, user, csrf, path, form, files):
                     return
                 if web55.handle_post(app, self, user, csrf, path, form, files):
@@ -1317,7 +1348,7 @@ def make_handler(app: Application):
                 if app.identity.is_initialized():
                     return self.redirect("/login")
                 if form.get("password") != form.get("password2"):
-                    return self.send_html(views.auth_page(
+                    return self.send_html(views80_intro.auth_page_v8(
                         "Initialisation", "Fonder l'Empire",
                         "Premier lancement : créez le compte EMPEREUR.",
                         "/setup", csrf,
@@ -1328,7 +1359,7 @@ def make_handler(app: Application):
                         form.get("username", ""), form.get("display_name", ""),
                         form.get("password", ""), ip=self.ip)
                 except IdentityError as exc:
-                    return self.send_html(views.auth_page(
+                    return self.send_html(views80_intro.auth_page_v8(
                         "Initialisation", "Fonder l'Empire",
                         "Premier lancement : créez le compte EMPEREUR.",
                         "/setup", csrf, error=str(exc), setup=True,
@@ -1355,6 +1386,12 @@ def make_handler(app: Application):
             if app.v3.siege_active() and user.role != "EMPEREUR" \
                     and path != "/logout":
                 return self.forbidden(user)
+            autorise, message = web80.maintenance_gate(app, user)
+            if not autorise:
+                return self.page(
+                    user, csrf, "Maintenance en cours",
+                    web80.maintenance_blocked_body(message),
+                    HTTPStatus.SERVICE_UNAVAILABLE)
 
             emp = app.empire
             try:
@@ -1949,6 +1986,8 @@ def make_handler(app: Application):
                 return
             if web75.handle_post(app, self, user, csrf, path, form):
                 return
+            if web80.handle_post(app, self, user, csrf, path, form):
+                return
             return self.not_found(user, csrf)
 
         def _account(self, user, csrf, error="", notice="", totp_setup=None,
@@ -1973,7 +2012,7 @@ def make_handler(app: Application):
                     username, password, ip=self.ip,
                     user_agent=self.headers.get("User-Agent", ""))
             except IdentityError as exc:
-                return self.send_html(views.auth_page(
+                return self.send_html(views80_intro.auth_page_v8(
                     "Connexion", "Connexion impériale",
                     "Identifiez-vous pour entrer dans l'Empire.",
                     "/login", csrf, error=str(exc), intro_enabled=False),
@@ -1994,7 +2033,7 @@ def make_handler(app: Application):
                     challenge, code, ip=self.ip,
                     user_agent=self.headers.get("User-Agent", ""))
             except IdentityError as exc:
-                return self.send_html(views.totp_login_page(csrf, error=str(exc)),
+                return self.send_html(views80_intro.totp_page_v8(csrf, error=str(exc)),
                                       HTTPStatus.UNAUTHORIZED)
             destination = "/account" if user.must_change_password else "/dashboard"
             return self.redirect(destination, self._session_cookies(token, user))

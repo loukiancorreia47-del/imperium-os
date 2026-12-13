@@ -68,6 +68,7 @@ import sqlite3
 from datetime import datetime, time, timedelta, timezone
 
 from .db import iso, utcnow
+from .hardening80 import safe_href80
 
 # ------------------------------------------------------------ permissions
 _OWN_75 = {"v75.view", "notifications.center.use", "docversions.view",
@@ -76,7 +77,9 @@ _OWN_75 = {"v75.view", "notifications.center.use", "docversions.view",
            "usage.view"}
 _MANAGE_75 = {"templates.manage", "signatures.create",
               "signatures.manage", "changelog.global.view",
-              "usage.global.view"}
+              "usage.global.view",
+              # V8 (D3) : écriture publique du journal réservée.
+              "changelog.write"}
 PERMISSIONS_V75 = {
     "EMPEREUR": frozenset(_OWN_75 | _MANAGE_75
                           | {"delegations.create",
@@ -99,6 +102,13 @@ NEVER_DELEGABLE = frozenset({
     "import.manage", "export.manage", "trash.manage",
     "nominations.manage", "official.manage", "constitution.manage",
     "scheduler.manage", "quotas.manage", "audit.view",
+    # V8 : purge/export personnel/maintenance/archive froide chiffrée
+    # et délégations V8 ne se délèguent jamais.
+    "admin.retention.purge", "admin.retention.manage",
+    "admin.maintenance.manage", "privacy.export.manage",
+    "coldarchive.encrypted.manage", "delegations80.create",
+    "delegations80.manage", "wall.config.manage",
+    "search.deep.manage", "changelog.write",
 })
 
 # ----------------------------------------------------------------- schéma
@@ -388,14 +398,20 @@ def active_delegations_for(conn, user_id, now=None):
     stamp = iso(_moment(now))
     join = " JOIN users g ON g.id = d.grantor_id AND g.is_active = 1" \
         if _table_exists(conn, "users") else ""
+    grantor_role = ", g.role AS grantor_role" if join else ""
     rows = _rows(
         conn,
-        "SELECT d.* FROM v75_delegations d" + join +
+        "SELECT d.*" + grantor_role + " FROM v75_delegations d" + join +
         " WHERE d.grantee_id = ? AND d.revoked_at = ''"
         " AND d.starts_at <= ? AND d.expires_at > ?"
         " ORDER BY d.expires_at",
         (_bounded_int(user_id, 0, 0, 10 ** 9), stamp, stamp))
-    return [r for r in rows if r["permission"] not in NEVER_DELEGABLE]
+    # V8 (D4) : le délégant doit ENCORE détenir la permission par
+    # son rôle actuel ; une rétrogradation éteint la délégation.
+    return [r for r in rows
+            if r["permission"] not in NEVER_DELEGABLE
+            and (not join or r["permission"] in role_permissions(
+                r.get("grantor_role") or ""))]
 
 
 def effective_permissions(conn, user, now=None):
@@ -460,8 +476,14 @@ def _record_change(conn, actor, object_type, object_id, action,
 def record_change(conn, user, object_type, object_id, action,
                   fields=(), ip="", now=None):
     """Point d'entrée pour les autres modules (coordinateur) :
-    journalise qui/quoi/quand + champs modifiés, sans valeurs."""
-    _require(conn, user, "changelog.view", now)
+    journalise qui/quoi/quand + champs modifiés, sans valeurs.
+
+    V8 (D3) : écriture réservée à ``changelog.write``
+    (EMPEREUR/ADMINISTRATEUR) ; un AGENT ne peut plus forger une
+    entrée. Les mutations internes continuent d'utiliser
+    ``_record_change`` après leur propre contrôle de permission.
+    """
+    _require(conn, user, "changelog.write", now)
     entry_id = _record_change(conn, user, object_type, object_id,
                               action, fields, now)
     _audit(conn, user, "v75.journal.ecriture",
@@ -706,9 +728,9 @@ def dispatch_notification(conn, recipient_id, category, title,
     if not title:
         raise V75Error("Le titre de la notification est obligatoire.")
     body = _clean(body, MAX_BODY)
-    link = _clean(link, 300)
-    if not link.startswith("/") or link.startswith("//"):
-        link = ""
+    # V8 (D2) : liste blanche unique safe_href80 (refuse
+    # javascript:/data:/antislash/protocole-relatif au stockage).
+    link = safe_href80(_clean(link, 300)) or ""
     moment = _moment(now)
     stamp = iso(moment)
     result = {"interne": "desactive", "resume": "desactive",
@@ -765,11 +787,20 @@ def list_notifications(conn, user, category="", unread_only=False,
     release_deferred_notifications(conn, user.id, now)
     limit = _bounded_int(limit, 100, 1, MAX_LIST)
     items = []
+    # V8 (D5) : les notifications différées (heures calmes) ne sont
+    # ni listées ni comptées avant leur livraison ; seul le nombre
+    # en attente est exposé, sans titre ni corps.
+    deferred_pending = int(_row(
+        conn, "SELECT COUNT(*) AS n FROM v75_notifications"
+              " WHERE user_id = ? AND channel = 'interne'"
+              " AND status = 'differee'", (user.id,))["n"])
     for row in _rows(conn,
                      "SELECT * FROM v75_notifications"
                      " WHERE user_id = ? AND channel = 'interne'"
                      " ORDER BY id DESC LIMIT ?",
                      (user.id, limit)):
+        if row["status"] == "differee":
+            continue
         items.append({
             "source": "v75", "id": row["id"],
             "category": row["category"], "title": row["title"],
@@ -804,7 +835,8 @@ def list_notifications(conn, user, category="", unread_only=False,
               " WHERE user_id = ? AND status = 'en_attente_resume'",
         (user.id,))["n"]
     return {"items": items[:limit], "unread": unread_total,
-            "pending_digest": int(pending_digest)}
+            "pending_digest": int(pending_digest),
+            "deferred_pending": deferred_pending}
 
 
 def mark_notification_read(conn, user, source, notification_id,

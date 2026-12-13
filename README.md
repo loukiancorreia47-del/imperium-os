@@ -4,6 +4,47 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## V8.0.1 — boucle graphique du garde-fou 07 h 10 (2026-12-13)
+
+Audit adversarial (graphisme, accessibilité, sécurité) puis
+corrections prouvées par `tests/test_v801_graphique.py` : intro non
+clippée sur écrans bas, focus confiné et contenu `inert` pendant
+l'allumage, écran TOTP en design V8, scènes 3D tactiles (pincement
+réel, molette = scroll de page, canvas non réalloué à chaque
+frame), CSS V8 servi une seule fois, thèmes solstice/anniversaire
+et thème personnalisé branchés sur les composants V8 (AAA calculé),
+tableaux et sous-navigation accessibles, compteurs honnêtes (règne
+150 non forcé, délégations comptées en SQL complet), durcissement
+(href protocole-relatif, expurgation de secrets, identifiants
+bornés). Schéma v12 inchangé, installation inchangée.
+
+## V8.0 — graphique total « Obsidienne & or liquide » (2026-12-13)
+
+Détail : `docs/ARCHITECTURE_V8.md`, sécurité : `docs/SECURITE_V8.md`.
+Version 8.0.0 à la livraison, schéma v12 additif (tables `v80_*`),
+migration V7.5 → V8.0 sans perte, testée.
+
+- **La claque à l'allumage** : intro cinématique et écrans
+  d'entrée refondus, direction artistique « Obsidienne & or
+  liquide » sur toutes les pages (blason décliné, 75 icônes,
+  motifs, jetons par thème, contrastes AAA prouvés), atelier
+  `/v80` aux compteurs réels, scènes 3D trône/réseau/règnes
+  (données réelles, inconnus À VÉRIFIER, repli 2D + texte).
+- **Administration et cœur** : centre d'administration, statut,
+  alertes 7874, métriques historisées, rétention simulée avant
+  application, maintenance planifiée avec gate 503, export
+  personnel et effacement préparé, onboarding, mentions ;
+  archive froide chiffrée EMPEREUR seul, délégations
+  multi-permissions, journal instrumenté chaîné, mural persisté,
+  graphiques d'activité.
+- **Sécurité** : défauts D1–D5 corrigés et tests inversés (nonce
+  CSP à marqueur serveur, href en liste blanche, journal non
+  forgeable, délégation éteinte à la rétrogradation, différées
+  invisibles avant livraison) ; CSP toujours sans
+  `unsafe-inline`. Limites honnêtes dans le document
+  d'architecture (rendu navigateur non exécuté ici, index de
+  recherche profonde non alimenté automatiquement).
+
 ## V7.5 — nuit du 2026-12-13 (profondeur produit)
 
 Détail : `docs/ARCHITECTURE_V7_5.md`. Version 7.5.0, schéma v11

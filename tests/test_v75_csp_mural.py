@@ -165,8 +165,9 @@ class CspSansStyleInline(unittest.TestCase):
     def test_theme_personnalise_via_element_style_valide(self):
         page = views.layout("T", "<p>x</p>", user=None,
                             theme_css="--bg:#000000;--text:#ffffff")
-        self.assertIn("<style>:root body{--bg:#000000;--text:#ffffff}"
-                      "</style>", page)
+        self.assertIn(
+            "<style nonce='__IMPERIUM_CSP_NONCE__'>:root body"
+            "{--bg:#000000;--text:#ffffff}</style>", page)
         # Injection refusée : déclarations non conformes abandonnées.
         hostile = views.theme_style_element(
             "--bg:#000000} </style><script>alert(1)</script>"

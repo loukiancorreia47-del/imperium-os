@@ -161,7 +161,7 @@ class JetonsEtComposants(unittest.TestCase):
                       "--leading", "--radius-sm", "--radius-md",
                       "--radius-lg", "--radius-xl", "--radius-pill",
                       "--shadow-sm", "--shadow-md", "--shadow-lg",
-                      "--cible:44px", "--cible-petite:40px"):
+                      "--cible:44px", "--cible-petite:44px"):
             with self.subTest(jeton=jeton):
                 self.assertIn(jeton, css)
 

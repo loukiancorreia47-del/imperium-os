@@ -556,7 +556,7 @@ def dashboard_page(user, csrf, layout, notice="", error=""):
     body += '''</tbody></table></div>
     <button class="btn" type="submit">Enregistrer la disposition</button>
     </form></section>'''
-    body += f"<script>{_DASHBOARD_JS}</script>"
+    body += f"<script nonce='__IMPERIUM_CSP_NONCE__'>{_DASHBOARD_JS}</script>"
     return body
 
 

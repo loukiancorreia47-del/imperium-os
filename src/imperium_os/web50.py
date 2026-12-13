@@ -96,13 +96,20 @@ def _render(app, handler, user, csrf, path, notice="", error="",
         body = views50.focus_page(user, csrf, v5.focus_stats(user),
                                   notice, error)
     elif path == "/wall":
-        # V7.5 : paramètres d'URL du mural (rotation, intervalle,
-        # panneaux, alertes opt-in, refresh) validés par views50.
+        # V7.5 : paramètres d'URL du mural validés par views50.
+        # V8 : configuration persistée par utilisateur
+        # (/v80/mural) ; l'URL explicite (configured=1) prime.
+        from . import empire80_core as _core80
+        query = query if isinstance(query, dict) else {}
+        try:
+            with app.db.transaction(immediate=False) as conn:
+                stored = _core80.get_wall_config(conn, user)
+            config = _core80.merge_wall_config(stored, query)
+        except Exception:
+            config = views50.parse_wall_params(query)
         body = views50.wall_page(
             user, csrf, v5.statistics(), v5.maintenance_kpis(),
-            v5.list_goals(), notice, error,
-            config=views50.parse_wall_params(
-                query if isinstance(query, dict) else {}))
+            v5.list_goals(), notice, error, config=config)
     elif path == "/fulltext":
         q = (query.get("q") or "") if isinstance(query, dict) else ""
         body = views50.fulltext_page(user, csrf, q, v5.search_fulltext(q, user=user),

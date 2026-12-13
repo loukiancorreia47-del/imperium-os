@@ -385,7 +385,7 @@ class TestIntegrationHttpReelle(unittest.TestCase):
             "password2": "motdepasse-tres-long-1"})
         self.assertEqual(headers["Location"], "/dashboard")
         # Schéma porté à v8 par le démarrage.
-        self.assertEqual(self.server.app.db.schema_version(), 11)
+        self.assertEqual(self.server.app.db.schema_version(), 12)
         # Centre V6.0 et favoris accessibles.
         status, _h, body = c.request("GET", "/v60")
         self.assertEqual(status, 200)

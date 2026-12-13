@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
+from .hardening80 import safe_href80
 from .views import _alert, esc, etat_vide, pct_class
 from .views_security import encrypted_backup_card
 
@@ -115,13 +116,15 @@ def _url_id(item) -> str:
 
 
 def _safe_link(link) -> str:
-    """Lien interne ou http(s) uniquement ; sinon aucun lien."""
-    text = str(link or "").strip()
-    if text.startswith("//"):
-        return ""  # URL protocol-relative : jamais
-    if text.startswith("/") or text.startswith(("http://", "https://")):
-        return text
-    return ""
+    """Lien interne ou https externe uniquement ; sinon aucun lien.
+
+    V8 (D2) : liste blanche unique ``safe_href80`` — refuse
+    javascript:/data:, protocole-relatif et antislash (``/\\evil``
+    était accepté). Les liens http:// externes ne sont plus
+    cliquables (texte seul), choix de sécurité assumé.
+    """
+    return safe_href80(str(link or "").strip(),
+                       allow_external_https=True) or ""
 
 
 def _amount(value) -> str:
@@ -703,7 +706,7 @@ def notes_page(user, csrf, data, notice="", error="") -> str:
         </p>''')}
     </div>
     {cards}
-    <script>{_NOTES_JS}</script>"""
+    <script nonce="__IMPERIUM_CSP_NONCE__">{_NOTES_JS}</script>"""
 
 
 # --------------------------------------------- 9. Boîte de réception impériale
@@ -1963,7 +1966,7 @@ def throne_page(user, csrf, data, notice="", error="") -> str:
 
     return f"""
     {_alerts(notice, error)}
-    <style>{_THRONE_CSS}</style>
+    <style nonce="__IMPERIUM_CSP_NONCE__">{_THRONE_CSS}</style>
     <section class="throne" id="throne" data-alerts="{alerts}"
              data-mood="day">
       <div class="throne-crest" aria-hidden="true"><i></i><b>7874</b></div>
@@ -1995,7 +1998,7 @@ def throne_page(user, csrf, data, notice="", error="") -> str:
         L'ambiance visuelle suit l'heure et les alertes.</p>
       <p class="u-mt-1-6rem"><a href="/dashboard">← Salle de contrôle</a></p>
     </section>
-    <script>{_THRONE_JS}</script>"""
+    <script nonce="__IMPERIUM_CSP_NONCE__">{_THRONE_JS}</script>"""
 
 
 # --------------------------------------------------------- 22. Sécurité d'État
@@ -2161,7 +2164,7 @@ def security30_page(user, csrf, data, notice="", error="") -> str:
       <p class="muted u-mt-1rem" id="webauthn-status"></p>
     </div>
     <div class="u-mt-1-4rem">{credentials_html}</div>
-    <script>{_WEBAUTHN_JS}</script>"""
+    <script nonce="__IMPERIUM_CSP_NONCE__">{_WEBAUTHN_JS}</script>"""
 
 
 # ------------------------------------------------------------ 23. Atelier 7874
@@ -2286,7 +2289,7 @@ def atelier_page(user, csrf, data, notice="", error="") -> str:
         </form>
       </div>
     </div>
-    <script>{_SIGNATURE_JS}</script>"""
+    <script nonce="__IMPERIUM_CSP_NONCE__">{_SIGNATURE_JS}</script>"""
 
 
 # --------------------------------------------------------- 24. NOVA OS intégré
