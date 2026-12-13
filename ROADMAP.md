@@ -26,6 +26,7 @@ Règle VALIDÉE : chaque composant fonctionnel et testé avant l'étape suivante
 
 | 18 | V8.0 — graphique total « Obsidienne & or liquide » sur ordre impérial du 2026-12-13 (06 h 08) : intro d'allumage, design/art sur toutes les pages, atelier /v80 et scènes 3D trône/réseau/règnes aux données réelles, centre d'administration, archive froide chiffrée, délégations multi-permissions, journal instrumenté, gate maintenance, défauts sécurité D1–D5 corrigés | VALIDÉ — livrée localement, version 8.0.0, migration V7.5 → V8.0 schéma v12 (voir docs/ARCHITECTURE_V8.md et docs/SECURITE_V8.md ; limites honnêtes dans le document) |
 | 19 | V8.0.1 — boucle graphique garde-fou 07 h 10 du 2026-12-13 : audit adversarial graphisme/accessibilité/sécurité, intro/focus/TOTP V8, 3D tactile et performance, thèmes saisonniers et personnalisé sur V8, compteurs honnêtes, durcissement | VALIDÉ — livrée localement, version 8.0.1, schéma v12 inchangé (voir tests/test_v801_graphique.py) |
+| 20 | V8.0.2 — contrôle complet du code, beauté et compréhensibilité (ordre du 2026-12-13) : audit 51 modules, défauts corrigés avec tests, docstrings FR partout, guide de lecture | VALIDÉ — livrée localement, version 8.0.2, schéma v12 inchangé (voir docs/LISIBILITE_V8_0_2.md) |
 
 Règle de lecture : VALIDÉ = livré et testé ; EN COURS = chantier réel
 mais non livré ; PROPOSÉ = en attente de validation impériale ;

@@ -173,6 +173,7 @@ def register(app):
 
 
 def get_service(app):
+    """Service V7.5 de l'application, créé au premier accès si besoin."""
     return register(app)
 
 
@@ -193,8 +194,8 @@ def can75(app, user, permission):
 
 def _notice_error(query):
     query = query or {}
-    return (str(query.get("notice", ""))[:300],
-            str(query.get("erreur", ""))[:300])
+    return (str(query.get("notice") or "")[:300],
+            str(query.get("erreur") or "")[:300])
 
 
 def _redirect(handler, path, notice="", error=""):
@@ -232,6 +233,8 @@ def _signer_ids_from_form(form):
 
 
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    """Routes GET /v75/* : True si traitée, False sinon (délégations
+    comprises)."""
     template_match = _TEMPLATE_RE.match(path)
     circuit_match = _CIRCUIT_RE.match(path)
     permission = _GET_PERMISSION.get(path)
@@ -335,6 +338,8 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
 
 def handle_post(app, handler, user, csrf, path, form,
                 files=None) -> bool:
+    """Routes POST /v75/* (CSRF déjà vérifié) : True si traitée, False sinon.
+    Routes POST /v75/* (CSRF déjà vérifié) : True si traitée, False sinon."""
     template_action = _TEMPLATE_ACTION_RE.match(path)
     circuit_action = _CIRCUIT_ACTION_RE.match(path)
     permission = _POST_PERMISSION.get(path)

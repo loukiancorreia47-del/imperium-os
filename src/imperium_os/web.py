@@ -1,9 +1,21 @@
-"""Serveur web IMPERIUM OS — http.server de la bibliothèque standard."""
+"""Serveur web IMPERIUM OS — http.server de la bibliothèque standard.
+
+Point d'entrée unique : contrôle de l'hôte, session, mode siège,
+maintenance, puis routage. Les générations (web30…web80, web3d)
+reçoivent la requête déjà authentifiée et, pour les POST, le CSRF
+déjà vérifié ; chacune revérifie ses permissions et retourne False
+si la route n'est pas la sienne. CSP à nonce par réponse, sans
+unsafe-inline, appliquée à toutes les réponses par Handler.
+"""
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import re
 import struct
+import sys
+import threading
 import zlib
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -91,6 +103,7 @@ def _png_icon_compute(size: int) -> bytes:
     raw = b"".join(rows)
 
     def chunk(kind: bytes, data: bytes) -> bytes:
+        """Un bloc PNG : longueur, type, données, somme de contrôle."""
         return (struct.pack(">I", len(data)) + kind + data
                 + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
 
@@ -100,6 +113,8 @@ def _png_icon_compute(size: int) -> bytes:
 
 
 class Application:
+    """Application complète : base, services de toutes les générations,
+    ordonnanceur."""
     def __init__(self, db_path: str):
         # Restauration préparée (v3.0) : appliquée au démarrage, copie de
         # sécurité de l'ancienne base conservée à côté.
@@ -195,19 +210,26 @@ class Application:
 
 
 def make_handler(app: Application):
+    """Fabrique la classe Handler liée à cette application (une par serveur).
+    Fabrique la classe Handler liée à cette application (une par serveur)."""
     class Handler(BaseHTTPRequestHandler):
+        """Traitement HTTP d'une connexion : gardes, routage, réponses."""
         server_version = f"IMPERIUM-OS/{__version__}"
         protocol_version = "HTTP/1.1"
         timeout = 120  # anti-slowloris : une requête ne pend pas éternellement
 
         def log_message(self, fmt, *args):  # silence : l'audit fait foi
+            """Silence les journaux HTTP : le journal d'audit fait foi."""
             pass
 
         @property
         def ip(self) -> str:
+            """Adresse IP du client, ou chaîne vide si elle est inconnue."""
             return self.client_address[0] if self.client_address else ""
 
         def cookies(self) -> dict:
+            """Cookies de la requête sous forme de dictionnaire (vide si
+            illisibles)."""
             jar = SimpleCookie()
             try:
                 jar.load(self.headers.get("Cookie", ""))
@@ -216,13 +238,18 @@ def make_handler(app: Application):
             return {k: morsel.value for k, morsel in jar.items()}
 
         def current_user(self):
+            """Utilisateur de la session en cours, ou None si non connecté."""
             return app.identity.user_for_token(self.cookies().get(SESSION_COOKIE, ""))
 
         def csrf_token(self) -> tuple[str, bool]:
+            """Jeton CSRF du cookie, ou un nouveau jeton à poser (second
+            élément True)."""
             token = self.cookies().get(CSRF_COOKIE, "")
             return (token, False) if token else (new_token(), True)
 
         def handle_one_request(self):
+            """Traite une requête en réinitialisant l'état propre à chaque
+            réponse."""
             # V7 (défaut corrigé) : l'instance Handler vit le temps de
             # la connexion keep-alive, pas d'une requête. Sans cette
             # réinitialisation, _security_headers_sent survivait d'une
@@ -265,11 +292,12 @@ def make_handler(app: Application):
         def _maybe_gzip(self, data: bytes) -> tuple[bytes, bool]:
             if len(data) > 2048 and "gzip" in (
                     self.headers.get("Accept-Encoding") or ""):
-                import gzip as _gzip
-                return _gzip.compress(data, compresslevel=6), True
+                return gzip.compress(data, compresslevel=6), True
             return data, False
 
         def send_html(self, body: str, status=HTTPStatus.OK, extra_cookies=()):
+            """Envoie une page HTML avec nonce CSP neuf et en-têtes de
+            sécurité."""
             # V7/V8 : nonce CSP par réponse. Depuis V8 (D1), seul le
             # marqueur serveur nonce="__IMPERIUM_CSP_NONCE__" est
             # remplacé ; une balise injectée reste sans nonce et
@@ -290,6 +318,8 @@ def make_handler(app: Application):
             self._write(data)
 
         def redirect(self, location: str, extra_cookies=()):
+            """Redirige (303) vers une adresse interne, sans corps de réponse.
+            Redirige (303) vers une adresse interne, sans corps de réponse."""
             self.send_response(HTTPStatus.SEE_OTHER)
             # V6 : jamais de CR/LF dans un en-tête (injection d'en-têtes).
             self.send_header("Location", str(location).replace(
@@ -301,6 +331,7 @@ def make_handler(app: Application):
             self.end_headers()
 
         def cookie(self, name: str, value: str, max_age: int) -> str:
+            """Fabrique un cookie HttpOnly SameSite=Lax (Secure sous TLS)."""
             # V6 : Secure dès que la connexion est TLS (la session ne
             # doit jamais repartir en HTTP clair après un passage HTTPS).
             secure = "; Secure" if type(
@@ -324,6 +355,8 @@ def make_handler(app: Application):
             return host_allowed(self.headers.get("Host") or "")
 
         def form(self) -> dict:
+            """Lit le corps urlencoded en dictionnaire (vide si trop gros ou
+            invalide)."""
             length = self._content_length()
             if length < 0 or length > MAX_BODY:
                 # Corps non consommé : fermer pour ne pas désynchroniser
@@ -336,10 +369,13 @@ def make_handler(app: Application):
             return {k: v[0] for k, v in parse_qs(raw, max_num_fields=1000).items()}
 
         def check_csrf(self, form: dict) -> bool:
+            """Vrai si le jeton CSRF du formulaire correspond au cookie."""
             return tokens_match(form.get("csrf", ""),
                                 self.cookies().get(CSRF_COOKIE, ""))
 
         def page(self, user, csrf, title, body, status=HTTPStatus.OK, cookies=()):
+            """Envoie une page complète dans le layout impérial (navigation,
+            thème)."""
             active = getattr(self, "_active", "")
             for prefix in ("/dashboard", "/chat", "/globe", "/chronology",
                            "/departments", "/decisions", "/archives",
@@ -363,6 +399,7 @@ def make_handler(app: Application):
                 status, cookies)
 
         def send_json(self, payload: dict, status=HTTPStatus.OK):
+            """Envoie un objet JSON avec les en-têtes de sécurité."""
             data, gzipped = self._maybe_gzip(
                 json.dumps(payload, ensure_ascii=False).encode("utf-8"))
             self.send_response(status)
@@ -376,9 +413,12 @@ def make_handler(app: Application):
             self._write(data)
 
         def intro_enabled(self) -> bool:
+            """Vrai sauf si le cookie dit que l'intro cinématique est
+            désactivée."""
             return self.cookies().get(INTRO_COOKIE, "") != "off"
 
         def chat_stats(self, user) -> dict:
+            """Compteurs transmis à 7874 pour situer la conversation."""
             return {**app.identity.stats(), **app.empire.stats(user)}
 
         def _ask7874(self, user, message: str) -> dict:
@@ -408,6 +448,7 @@ def make_handler(app: Application):
             return result
 
         def forbidden(self, user=None):
+            """Page « Accès refusé » (403) pour un rôle sans la permission."""
             csrf, _ = self.csrf_token()
             return self.page(
                 user, csrf, "Accès refusé",
@@ -418,6 +459,7 @@ def make_handler(app: Application):
                 HTTPStatus.FORBIDDEN)
 
         def not_found(self, user, csrf, cookies=()):
+            """Page « Introuvable » (404) pour une route inconnue."""
             return self.page(
                 user, csrf, "Introuvable",
                 views.error_page(
@@ -426,10 +468,11 @@ def make_handler(app: Application):
                     "n'en gardent aucune trace."),
                 HTTPStatus.NOT_FOUND, cookies)
 
-
         # -- PWA / fichiers publics v2.5 ---------------------------------------
         def send_bytes(self, data: bytes, content_type: str,
                        status=HTTPStatus.OK, disposition: str = ""):
+            """Envoie des octets (téléchargement, icône…) avec nom de fichier
+            assaini."""
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             if disposition:
@@ -677,6 +720,7 @@ def make_handler(app: Application):
             self.end_headers()
 
             def emit(event):
+                """Écrit un événement NDJSON en chunked et le pousse."""
                 line = (json.dumps(event, ensure_ascii=False)
                         + "\n").encode("utf-8")
                 self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
@@ -700,6 +744,11 @@ def make_handler(app: Application):
             except (BrokenPipeError, ConnectionResetError,
                     ConnectionAbortedError):
                 return
+            finally:
+                # Navigateur parti ou flux fini : fermer le générateur
+                # libère le créneau de génération de 7874 sans attendre
+                # le ramasse-miettes.
+                events.close()
             try:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
@@ -709,6 +758,8 @@ def make_handler(app: Application):
             return
 
         def send_error(self, code, message=None, explain=None):
+            """Erreur HTTP propre avec en-têtes de sécurité (405 si méthode
+            inconnue)."""
             # V6 : méthode inconnue (BREW…) = 405 propre, pas le 501
             # par défaut sans en-têtes de sécurité ni contrôle Host.
             if code == HTTPStatus.NOT_IMPLEMENTED:
@@ -750,6 +801,8 @@ def make_handler(app: Application):
             do_TRACE = do_CONNECT = _method_not_allowed
 
         def do_GET(self):
+            """Point d'entrée GET : contrôle de l'hôte, puis routage, erreurs
+            contenues."""
             if not self._host_ok():
                 return self.send_html(
                     views.layout("Hôte refusé",
@@ -770,6 +823,8 @@ def make_handler(app: Application):
                 self._server_error(exc)
 
         def do_POST(self):
+            """Point d'entrée POST : contrôle de l'hôte, puis routage, erreurs
+            contenues."""
             if not self._host_ok():
                 return self.send_html(
                     views.layout("Hôte refusé",
@@ -1224,6 +1279,10 @@ def make_handler(app: Application):
                     user, csrf, "Audit de sécurité",
                     views_security.security_audit_page(user, csrf, report),
                     cookies=cookies)
+            # Délégation aux générations : routes disjointes, chacune
+            # retourne False si ce n'est pas la sienne et revérifie ses
+            # permissions. L'ordre ne sert qu'à trancher un éventuel
+            # recouvrement, jamais à ouvrir un accès.
             if web65.handle_get(app, self, user, csrf, path, query, cookies):
                 return
             if web70.handle_get(app, self, user, csrf, path, query, cookies):
@@ -1696,7 +1755,6 @@ def make_handler(app: Application):
                     error=error, notice=notice),
                     HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK)
 
-
             # -- préférences v2.5 (thème, briefing, blason)
             if path == "/account/preferences":
                 try:
@@ -1937,7 +1995,7 @@ def make_handler(app: Application):
                                          app.db.size_bytes(),
                                          error="Confirmation requise."),
                                      HTTPStatus.BAD_REQUEST)
-                current_hash = __import__("hashlib").sha256(
+                current_hash = hashlib.sha256(
                     self.cookies().get(SESSION_COOKIE, "").encode()
                 ).hexdigest()
                 revoked = 0
@@ -1972,6 +2030,8 @@ def make_handler(app: Application):
                 self._write(data)
                 return
 
+            # Même délégation qu'en GET (CSRF déjà vérifié plus haut,
+            # avant tout dispatch, urlencoded comme multipart).
             if web30.handle_post(app, self, user, csrf, path, form):
                 return
             if web50.handle_post(app, self, user, csrf, path, form):
@@ -2042,15 +2102,18 @@ def make_handler(app: Application):
 
 
 class _Server(ThreadingHTTPServer):
+    """Serveur HTTP threadé borné à 64 connexions simultanées."""
     daemon_threads = True
-    # V6 : plafond de fils — un flood de connexions lentes ne crée plus
-    # des milliers de threads (slowloris borné à 64 connexions).
-    _slots = None
+
+    def __init__(self, *args, **kwargs):
+        # V6 : plafond de fils PAR serveur — un flood de connexions
+        # lentes ne crée plus des milliers de threads (slowloris borné
+        # à 64 connexions). Par instance, jamais partagé entre serveurs.
+        self._slots = threading.BoundedSemaphore(64)
+        super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
-        import threading as _threading
-        if self._slots is None:
-            self._slots = _threading.BoundedSemaphore(64)
+        """Accepte une connexion si un emplacement libre existe, sinon 503."""
         if not self._slots.acquire(blocking=False):
             try:
                 request.sendall(
@@ -2067,16 +2130,16 @@ class _Server(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address):
+        """Traite la connexion dans son fil, puis libère l'emplacement."""
         try:
             super().process_request_thread(request, client_address)
         finally:
-            if self._slots is not None:
-                self._slots.release()
+            self._slots.release()
 
     def handle_error(self, request, client_address):
+        """Ignore les abandons de connexion du navigateur, signale le reste."""
         # Abandon de connexion côté navigateur (WinError 10053, etc.) :
         # silencieux. Toute autre erreur garde le traceback standard.
-        import sys
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionAbortedError, BrokenPipeError,
                             ConnectionResetError, TimeoutError)):
@@ -2085,6 +2148,7 @@ class _Server(ThreadingHTTPServer):
 
 
 def serve(host: str, port: int, db_path: str) -> ThreadingHTTPServer:
+    """Crée l'application et le serveur HTTP prêt à démarrer (non lancé)."""
     app = Application(db_path)
     server = _Server((host, port), make_handler(app))
     server.app = app  # accès pour l'auto-vérification au démarrage

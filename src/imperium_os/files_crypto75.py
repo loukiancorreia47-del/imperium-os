@@ -131,6 +131,7 @@ class FileHeader:
     header_size: int
 
     def to_bytes(self) -> bytes:
+        """Sérialise l'en-tête au format du fichier (authentifié par le MAC)."""
         return (_HEADER_FIXED.pack(MAGIC, self.version, self.kdf_id,
                                    self.iterations)
                 + bytes([len(self.salt)]) + self.salt
@@ -207,6 +208,7 @@ class _Keystream:
         self._buffer = b""
 
     def take(self, length: int) -> bytes:
+        """Retourne les ``length`` prochains octets du flux de chiffrement."""
         while len(self._buffer) < length:
             self._buffer += hmac.digest(
                 self._key, self._prefix + _U64.pack(self._counter),
@@ -216,6 +218,7 @@ class _Keystream:
         return out
 
     def apply(self, data: bytes) -> bytes:
+        """Chiffre/déchiffre ``data`` par XOR avec le flux (symétrique)."""
         return _xor(data, self.take(len(data)))
 
 
@@ -281,6 +284,7 @@ def _parse_header_bytes(prefix: bytes, read_more) -> FileHeader:
             raise FileCryptoError(_GENERIC)
 
         def take(n):
+            """Aide locale : voir le contexte de la fonction englobante."""
             nonlocal rest
             if len(rest) < n:
                 rest += read_more(n - len(rest))
@@ -427,9 +431,11 @@ class _PreparedSource:
             raise FileCryptoError(_GENERIC)
 
     def rewind(self):
+        """Repositionne la source au début du chiffré (seconde passe)."""
         self.file.seek(self._start, os.SEEK_SET)
 
     def close(self):
+        """Ferme le fichier temporaire de spool s'il y en a un."""
         if self._spool is not None:
             self._spool.close()
             self._spool = None
@@ -552,6 +558,7 @@ def rotate_stream(src, dst, old_secret, new_secret, *, context=b"",
                 self._remaining = ciphertext_len
 
             def read(self, size=-1):
+                """Aide locale : voir le contexte de la fonction englobante."""
                 if self._remaining <= 0:
                     return b""
                 want = self._remaining if size is None or size < 0 \
@@ -582,6 +589,11 @@ def encrypt_bytes(data, secret, **kwargs) -> bytes:
 
 
 def decrypt_bytes(data, secret, **kwargs) -> bytes:
+    """Déchiffre un ``bytes`` après vérification complète du MAC.
+
+    Même garantie que ``decrypt_stream`` : en cas d'échec,
+    ``FileCryptoError`` au message générique, aucun clair produit.
+    """
     if not isinstance(data, (bytes, bytearray)):
         raise FileCryptoError(_GENERIC)
     out = io.BytesIO()

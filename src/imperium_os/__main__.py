@@ -82,12 +82,26 @@ def _check_tls(cert: str, key: str, host: str) -> int:
 
 
 def main() -> None:
+    """Lit les arguments de la ligne de commande et démarre le serveur.
+
+    Entrées : arguments du processus (``--host``, ``--port``, ``--db``,
+    ``--cert``/``--key``, ``--make-cert``, ``--check-tls``) et variables
+    d'environnement ``IMPERIUM_*`` associées.
+    Sortie : aucune ; le processus sert jusqu'à Ctrl+C, ou se termine
+    avec un code d'erreur (2) si la configuration est invalide.
+    Effets : peut générer un certificat, ouvrir la base SQLite, démarrer
+    l'ordonnanceur et écouter sur le réseau local.
+    """
     parser = argparse.ArgumentParser(
         prog="imperium_os",
         description=f"IMPERIUM OS v{__version__} — serveur local")
     parser.add_argument("--host", default=os.environ.get("IMPERIUM_HOST", "127.0.0.1"),
                         help="Adresse d'écoute (défaut : 127.0.0.1, local uniquement)")
-    parser.add_argument("--port", type=int, default=_env_port(),
+    # default=None : IMPERIUM_PORT n'est lu qu'au démarrage réel.
+    # Sinon une variable invalide casserait aussi --help, --make-cert
+    # et --check-tls, qui n'ont pas besoin du port ; et un --port
+    # explicite doit pouvoir corriger une variable invalide.
+    parser.add_argument("--port", type=int, default=None,
                         help="Port d'écoute (défaut : 8787)")
     parser.add_argument("--db", default=os.environ.get("IMPERIUM_DB", "data/imperium.db"),
                         help="Chemin de la base SQLite (défaut : data/imperium.db)")
@@ -110,6 +124,8 @@ def main() -> None:
     if args.check_tls:
         raise SystemExit(_check_tls(args.cert, args.key, args.host))
 
+    if args.port is None:
+        args.port = _env_port()
     if bool(args.cert) != bool(args.key):
         parser.error("--cert et --key doivent être fournis ensemble.")
     if not 1 <= args.port <= 65535:

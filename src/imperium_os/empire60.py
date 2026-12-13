@@ -43,6 +43,13 @@ voir empire55.migrate_v7 branché dans web.py). La V6.0 ajoute donc un
 schéma v8 strictement additif (tables ``v60_*``) : ``ensure_schema``
 idempotent, ``migrate_v8`` porte ``PRAGMA user_version`` à 8 sans
 toucher à aucune table ni donnée existante.
+Guide de lecture : les définitions d'abord (schéma v8, listes
+triables ``LIST_MODULES``, cibles d'import ``IMPORT_TARGETS``), puis
+``V60Service`` par sections (objets et accès, favoris, commentaires,
+historique, listes, vues enregistrées, import guidé, notifications,
+corbeille unifiée). Règle d'or du fichier : la visibilité d'un objet
+est toujours revérifiée côté serveur avant lecture ou écriture.
+Erreurs affichables : ``V60Error`` en français.
 """
 from __future__ import annotations
 
@@ -279,6 +286,7 @@ def migrate_v8(db):
 
 
 def _clean(value, limit=500):
+    """Texte nettoyé : chaîne, espaces de bord retirés, longueur bornée."""
     if value is None:
         return ""
     if not isinstance(value, str):
@@ -287,18 +295,23 @@ def _clean(value, limit=500):
 
 
 def _bounded_int(value, default, low, high):
+    """Entier borné entre low et high ; valeur illisible = défaut, jamais
+    de plantage."""
     try:
         return max(low, min(high, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _page_params(page, per_page):
+    """Page et taille de page validées et bornées."""
     return (_bounded_int(page, 1, 1, 100000),
             _bounded_int(per_page, PAGE_SIZE_DEFAULT, 1, PAGE_SIZE_MAX))
 
 
 def _paginate(total, page, per_page):
+    """Métadonnées de pagination : total, pages, page ramenée dans les
+    bornes, offset."""
     pages = max(1, math.ceil(total / per_page)) if total else 1
     page = min(page, pages)
     return {"total": total, "page": page, "pages": pages,
@@ -306,6 +319,8 @@ def _paginate(total, page, per_page):
 
 
 def _like(query):
+    """Motif LIKE sûr : %, _ et antislash échappés pour chercher le texte
+    tel quel."""
     escaped = query.replace("\\", "\\\\").replace("%", "\\%") \
         .replace("_", "\\_")
     return f"%{escaped}%"
@@ -517,6 +532,8 @@ class V60Service:
     # ------------------------------------------------------------- utilitaires
     @staticmethod
     def _require(user, permission):
+        """Vérifie une permission (matrice du compte ou table V6.0) ; sinon
+        V60Error."""
         if user is None or not getattr(user, "is_active", False):
             raise V60Error("Session inactive : reconnectez-vous, "
                            "s'il vous plaît.")
@@ -527,6 +544,7 @@ class V60Service:
         raise V60Error("Votre rôle ne vous autorise pas cette action.")
 
     def _count(self, sql, params=()):
+        """Compte SQL qui retombe à 0 si la table est absente (base partielle)."""
         try:
             row = self.db.query_one(sql, params)
             return int(row[0]) if row else 0
@@ -534,6 +552,8 @@ class V60Service:
             return 0
 
     def hub_summary(self, user):
+        """Compteurs du centre V6.0 pour ce compte : favoris, épingles, vues,
+        corbeille…"""
         self._require(user, "v60.view")
         summary = {
             "favoris": self._count(
@@ -602,8 +622,45 @@ class V60Service:
                 "SELECT * FROM departments WHERE id = ?", (ref_id,))
         return None
 
+    # Table et permission de lecture par type d'objet : même règle
+    # que _object_row, mais pour un lot d'identifiants en une requête.
+    _OBJECT_TABLES = {
+        "decision": ("decisions", "decisions.view",
+                     "deleted_at IS NULL"),
+        "document": ("documents", "archives.view",
+                     "deleted_at IS NULL"),
+        "objectif": ("goals", "goals.view", "1 = 1"),
+        "tache": ("tasks", "tasks.view", "deleted_at IS NULL"),
+        "personnel": ("personnel", "personnel.view", "1 = 1"),
+        "departement": ("departments", "departments.view", "1 = 1"),
+    }
+
+    def _visible_object_ids(self, user, kind, ids):
+        """Identifiants visibles parmi ``ids``, en une seule requête.
+
+        Même filtrage que ``_object_row`` (permission + suppression
+        douce + confidentiel) : un objet invisible est simplement
+        absent du résultat, sans fuite d'existence."""
+        spec = self._OBJECT_TABLES.get(kind)
+        if spec is None or not ids:
+            return []
+        table, permission, clause = spec
+        if not user.can(permission):
+            return []
+        params = list(ids)
+        if kind == "document" and not user.can("archives.confidential"):
+            clause += " AND category != ?"
+            params.append(CONFIDENTIAL_CATEGORY)
+        marks = ",".join("?" * len(ids))
+        # L'ordre demandé est conservé pour un affichage stable.
+        found = {row[0] for row in self.db.query(
+            f"SELECT id FROM {table} WHERE id IN ({marks})"
+            f" AND {clause}", tuple(params))}
+        return [ref for ref in ids if ref in found]
+
     @staticmethod
     def _object_title(kind, row):
+        """Titre affichable d'un objet selon son type (nom ou titre)."""
         if row is None:
             return ""
         return row["name"] if kind in ("personnel", "departement") \
@@ -622,10 +679,9 @@ class V60Service:
             value = _bounded_int(ref, 0, 0, 10 ** 9)
             if value and value not in ids:
                 ids.append(value)
-        states = {}
-        for ref in ids[:500]:
-            if self._object_row(user, kind, ref) is not None:
-                states[ref] = {"favorite": False, "comments": 0}
+        states = {ref: {"favorite": False, "comments": 0}
+                  for ref in self._visible_object_ids(
+                      user, kind, ids[:500])}
         if not states:
             return states
         marks = ",".join("?" * len(states))
@@ -637,7 +693,7 @@ class V60Service:
         if kind in COMMENT_KINDS:
             for row in self.db.query(
                     "SELECT ref_id, COUNT(*) FROM v60_comments"
-                    f" WHERE kind = ? AND deleted_at IS NULL"
+                    " WHERE kind = ? AND deleted_at IS NULL"
                     f" AND ref_id IN ({marks}) GROUP BY ref_id",
                     (kind, *states)):
                 states[row[0]]["comments"] = int(row[1])
@@ -737,6 +793,7 @@ class V60Service:
         return state
 
     def set_pinned(self, user, favorite_id, pinned, ip=""):
+        """Épingle ou désépingle un favori du compte ; renvoie le nouvel état."""
         self._require(user, "favorites.use")
         row = self.db.query_one(
             "SELECT * FROM v60_favorites WHERE id = ? AND user_id = ?",
@@ -768,7 +825,7 @@ class V60Service:
         op = "<" if direction == "haut" else ">"
         order = "DESC" if direction == "haut" else "ASC"
         neighbor = self.db.query_one(
-            f"SELECT * FROM v60_favorites WHERE user_id = ?"
+            "SELECT * FROM v60_favorites WHERE user_id = ?"
             f" AND pinned = ? AND (position {op} ?"
             f" OR (position = ? AND id {op} ?))"
             f" ORDER BY position {order}, id {order} LIMIT 1",
@@ -844,6 +901,7 @@ class V60Service:
         return items
 
     def pinnable_pages(self, user):
+        """Pages internes épinglables par ce compte, avec leur état de favori."""
         self._require(user, "favorites.use")
         mine = {(r["kind"], r["ref_id"]) for r in self.db.query(
             "SELECT kind, ref_id FROM v60_favorites WHERE user_id = ?",
@@ -875,6 +933,7 @@ class V60Service:
             by_parent.setdefault(row["parent_id"], []).append(row)
 
         def build(parent_id, depth):
+            """Aide locale : voir le contexte de la fonction englobante."""
             out = []
             for row in by_parent.get(parent_id, []):
                 deleted = row["deleted_at"] is not None
@@ -898,6 +957,8 @@ class V60Service:
 
     def add_comment(self, user, kind, ref_id, body, parent_id=None,
                     ip=""):
+        """Ajoute un commentaire ou une réponse sur un objet visible ;
+        notification ciblée sans le corps."""
         self._require(user, "comments.use")
         if kind not in COMMENT_KINDS:
             raise V60Error("Ce type d'élément n'accepte pas de "
@@ -991,6 +1052,7 @@ class V60Service:
         return True
 
     def comment_count(self, user, kind, ref_id):
+        """Nombre de commentaires visibles d'un objet accessible."""
         self._require(user, "comments.use")
         if self._object_row(user, kind, ref_id) is None:
             raise V60Error("Objet introuvable ou accès non autorisé.")
@@ -1211,6 +1273,8 @@ class V60Service:
         return view_id
 
     def list_saved_views(self, user, module=""):
+        """Vues enregistrées du compte ; celles d'un module disparu sont
+        ignorées."""
         self._require(user, "savedviews.use")
         sql = "SELECT * FROM v60_saved_views WHERE user_id = ?"
         params = [user.id]
@@ -1222,6 +1286,8 @@ class V60Service:
         sql += " ORDER BY module, name COLLATE NOCASE"
         views = []
         for row in self.db.query(sql, tuple(params)):
+            if row["module"] not in LIST_MODULES:
+                continue  # vue d'un module disparu : ignorée
             try:
                 stored = json.loads(row["params_json"] or "{}")
             except ValueError:
@@ -1241,6 +1307,7 @@ class V60Service:
         return views
 
     def get_saved_view(self, user, view_id):
+        """Relit une vue enregistrée du compte, paramètres renormalisés."""
         self._require(user, "savedviews.use")
         row = self.db.query_one(
             "SELECT * FROM v60_saved_views WHERE id = ? AND user_id = ?",
@@ -1251,6 +1318,7 @@ class V60Service:
                     if v["id"] == row["id"])
 
     def delete_saved_view(self, user, view_id, ip=""):
+        """Supprime une vue enregistrée du compte ; journalisé."""
         self._require(user, "savedviews.use")
         row = self.db.query_one(
             "SELECT * FROM v60_saved_views WHERE id = ? AND user_id = ?",
@@ -1356,7 +1424,7 @@ class V60Service:
                 f"Trop de lignes ({len(rows)}), maximum "
                 f"{MAX_IMPORT_ROWS} par import : divisez le fichier.")
         if len(columns) > MAX_IMPORT_COLUMNS:
-            raise V60Error(f"Trop de colonnes, maximum "
+            raise V60Error("Trop de colonnes, maximum "
                            f"{MAX_IMPORT_COLUMNS}.")
         return columns, rows
 
@@ -1381,10 +1449,11 @@ class V60Service:
         return mapping
 
     def _clean_mapping(self, target, columns, mapping):
-        fields = {f[0] for f in IMPORT_TARGETS[target]["fields"]}
+        """Correspondance de colonnes validée, dans l'ordre déclaré des champs."""
         clean = {}
         seen = {}
-        for field in fields:
+        # Ordre déclaré des champs : messages d'erreur stables.
+        for field in (f[0] for f in IMPORT_TARGETS[target]["fields"]):
             column = _clean((mapping or {}).get(field, ""), 80)
             if column and column not in columns:
                 raise V60Error(
@@ -1430,6 +1499,7 @@ class V60Service:
         return self.import_preview(user, session_id)
 
     def _import_session(self, user, session_id):
+        """Session d'import du compte, ou V60Error si introuvable/expirée."""
         row = self.db.query_one(
             "SELECT * FROM v60_import_sessions WHERE id = ?"
             " AND user_id = ?",
@@ -1491,7 +1561,7 @@ class V60Service:
             if key:
                 if key in seen_keys:
                     warnings.append(
-                        f"Doublon dans le fichier (déjà ligne "
+                        "Doublon dans le fichier (déjà ligne "
                         f"{seen_keys[key]}).")
                 else:
                     seen_keys[key] = index
@@ -1513,6 +1583,8 @@ class V60Service:
         # Clé de doublon : titre seul, sauf documents (titre+catégorie)
         # et objectifs (titre+projet) où l'homonyme d'un autre
         # classement n'est pas un doublon.
+        """Clés des éléments déjà au registre, pour signaler les doublons à
+        l'aperçu."""
         queries = {
             "decisions": "SELECT title, '' FROM decisions"
                          " WHERE deleted_at IS NULL",
@@ -1536,6 +1608,8 @@ class V60Service:
             return set()
 
     def _validate_import_line(self, user, target, v):
+        """Valide et normalise une ligne d'import selon la cible ; erreurs et
+        avertissements en français."""
         errors, warnings, out = [], [], {}
         today = datetime.now(timezone.utc).date().isoformat()
         if target == "decisions":
@@ -1574,7 +1648,8 @@ class V60Service:
                 match = next(
                     (c for c in ARCHIVE_CATEGORIES
                      if _norm_key(c) == _norm_key(categorie)), None)
-                if match is None and categorie.strip().isdigit():
+                if match is None and categorie.strip().isascii() \
+                        and categorie.strip().isdigit():
                     numero = int(categorie.strip())
                     if 1 <= numero <= len(ARCHIVE_CATEGORIES):
                         match = ARCHIVE_CATEGORIES[numero - 1]
@@ -1630,7 +1705,7 @@ class V60Service:
                     progression = int(float(brut.replace(",", ".")))
                     if not 0 <= progression <= 100:
                         raise ValueError
-                except ValueError:
+                except (ValueError, OverflowError):
                     errors.append(
                         f"Progression invalide « {v['progression']} » "
                         "(nombre de 0 à 100).")
@@ -1643,7 +1718,7 @@ class V60Service:
             if v["echeance"]:
                 parsed = _valid_date(v["echeance"])
                 if not parsed:
-                    errors.append(f"Échéance invalide "
+                    errors.append("Échéance invalide "
                                   f"« {v['echeance']} » (AAAA-MM-JJ).")
                 out["echeance"] = parsed or ""
             else:
@@ -1659,7 +1734,7 @@ class V60Service:
             if v["echeance"]:
                 parsed = _valid_date(v["echeance"])
                 if not parsed:
-                    errors.append(f"Échéance invalide "
+                    errors.append("Échéance invalide "
                                   f"« {v['echeance']} » (AAAA-MM-JJ).")
                 out["echeance"] = parsed or ""
             else:
@@ -1742,9 +1817,9 @@ class V60Service:
                         v["intervalle_jours"].replace(",", ".")))
                     if not 0 <= interval <= 3650:
                         raise ValueError
-                except ValueError:
+                except (ValueError, OverflowError):
                     errors.append(
-                        f"Intervalle invalide "
+                        "Intervalle invalide "
                         f"« {v['intervalle_jours']} » (jours, 0 à 3650).")
                     interval = 0
             out["intervalle_jours"] = interval
@@ -1752,7 +1827,7 @@ class V60Service:
                 parsed = _valid_date(v["prochain_entretien"])
                 if not parsed:
                     errors.append(
-                        f"Prochain entretien invalide "
+                        "Prochain entretien invalide "
                         f"« {v['prochain_entretien']} » (AAAA-MM-JJ).")
                 out["prochain_entretien"] = parsed or ""
             else:
@@ -1816,6 +1891,8 @@ class V60Service:
         return result
 
     def _insert_import_line(self, user, target, v, now):
+        """Insère une ligne d'import déjà validée dans son registre ; renvoie
+        son identifiant."""
         if target == "decisions":
             return self.db.execute(
                 "INSERT INTO decisions(title, decision_date, body,"
@@ -1865,6 +1942,7 @@ class V60Service:
              v["prochain_entretien"], now, user.username, now))
 
     def cancel_import(self, user, session_id, ip=""):
+        """Annule un aperçu d'import sans aucune écriture dans les registres."""
         self._require(user, "v60.view")
         row = self._import_session(user, session_id)
         if row["status"] != "apercu":
@@ -1875,12 +1953,13 @@ class V60Service:
                 " WHERE id = ?", (row["id"],))
             self.db.audit(
                 "v60.import.annule", user.id, user.username,
-                f"Aperçu d'import vers "
+                "Aperçu d'import vers "
                 f"{IMPORT_TARGETS[row['target']]['label']} annulé, "
                 "aucune écriture.", ip)
         return True
 
     def list_import_sessions(self, user, limit=20):
+        """Sessions d'import récentes du compte, résultat décodé."""
         self._require(user, "v60.view")
         rows = self.db.query(
             "SELECT id, target, format, status, created_at,"
@@ -1890,8 +1969,8 @@ class V60Service:
         out = []
         for row in rows:
             entry = dict(row)
-            entry["target_label"] = \
-                IMPORT_TARGETS[row["target"]]["label"]
+            entry["target_label"] = IMPORT_TARGETS.get(
+                row["target"], {}).get("label", row["target"])
             entry["result"] = json.loads(row["result_json"] or "null")
             out.append(entry)
         return out
@@ -1973,7 +2052,8 @@ class V60Service:
             raise V60Error("Type d'élément inconnu.")
         if sort not in ("date", "titre", "type"):
             sort = "date"
-        items = self._trash_rows(user)
+        all_items = self._trash_rows(user)
+        items = all_items
         if kind:
             items = [i for i in items if i["kind"] == kind]
         needle = _clean(q, 120).lower()
@@ -1988,7 +2068,7 @@ class V60Service:
         paging = _paginate(len(items), page, per_page)
         start = paging["offset"]
         return {"items": items[start:start + per_page],
-                "total_all": len(self._trash_rows(user)),
+                "total_all": len(all_items),
                 "kind": kind, "q": _clean(q, 120), "sort": sort,
                 "direction": "asc" if direction == "asc" else "desc",
                 "kinds": [(k, KIND_LABELS[k])
@@ -2046,7 +2126,7 @@ class V60Service:
                 raise V60Error("Source de corbeille inconnue.")
             self.db.audit(
                 "v60.corbeille.restaure", user.id, user.username,
-                f"Restauré depuis la corbeille unifiée "
+                "Restauré depuis la corbeille unifiée "
                 f"[{kind_out}#{ref_out}] : {title}", ip)
         return {"kind": kind_out, "ref_id": ref_out, "title": title}
 
@@ -2084,7 +2164,7 @@ class V60Service:
         items = self._trash_rows(user)
         if expected != len(items):
             raise V60Error(
-                f"Purge refusée : la corbeille contient "
+                "Purge refusée : la corbeille contient "
                 f"{len(items)} élément(s), pas {expected} — elle a "
                 "changé depuis l'affichage, rechargez la page et "
                 "revérifiez avant de purger.")

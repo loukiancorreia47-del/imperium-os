@@ -1,4 +1,15 @@
-"""IMPERIAL IDENTITY — moteur d'identité, rôles, permissions et sessions."""
+"""IMPERIAL IDENTITY — moteur d'identité, rôles, permissions et sessions.
+
+Trois rôles (EMPEREUR, ADMINISTRATEUR, AGENT) et une table de
+permissions par rôle, toujours vérifiée côté serveur. Le service
+gère les comptes, la connexion (avec verrouillage anti-force-brute
+et double authentification TOTP optionnelle), les sessions
+(jetons hachés en base, 12 h) et l'audit de chaque événement.
+
+Les permissions des versions récentes vivent dans leurs modules
+(empire75, empire80_*) et sont fusionnées ici : ce fichier reste
+le point unique où ``User.can`` répond.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -14,7 +25,7 @@ from .security import (hash_password, hash_recovery_code, hash_token,
                        is_sealed, new_recovery_codes, new_token,
                        new_totp_secret, seal_totp_secret, totp_counter_for,
                        totp_uri, unseal_totp_secret, validate_username,
-                       verify_password, verify_totp)
+                       verify_password)
 
 ROLES = ("EMPEREUR", "ADMINISTRATEUR", "AGENT")
 
@@ -122,6 +133,12 @@ class IdentityError(Exception):
 
 @dataclass(frozen=True)
 class User:
+    """Compte utilisateur tel que lu en base (objet immuable).
+
+    Ne contient jamais le mot de passe ni son empreinte : c'est
+    l'objet qui circule dans le reste du code pour décider des
+    droits (voir ``can``).
+    """
     id: int
     username: str
     display_name: str
@@ -140,6 +157,12 @@ class User:
     previous_login_at: str | None = None
 
     def can(self, permission: str) -> bool:
+        """Vrai si le compte est actif et si son rôle a la permission.
+
+        Entrée : nom de permission (ex. ``users.create``).
+        C'est le contrôle de base ; les délégations temporaires sont
+        vérifiées ailleurs, en base, sans élargir cette table.
+        """
         return self.is_active and permission in PERMISSIONS.get(self.role, frozenset())
 
 
@@ -167,6 +190,12 @@ def _to_user(row) -> User:
 
 
 class IdentityService:
+    """Comptes, sessions, double authentification et permissions.
+
+    Entrée : une ``Database`` déjà initialisée. Toutes les erreurs
+    métier sont des ``IdentityError`` au message affichable, sans
+    fuite d'information (connexion : message générique volontaire).
+    """
     def __init__(self, db: Database):
         self.db = db
         # V6 : borne les vérifications PBKDF2 simultanées (flood CPU et
@@ -175,6 +204,7 @@ class IdentityService:
 
     # -- état / initialisation -------------------------------------------------
     def is_initialized(self) -> bool:
+        """Vrai si au moins un compte existe (première installation faite)."""
         row = self.db.query_one("SELECT COUNT(*) AS n FROM users")
         return bool(row and row["n"] > 0)
 
@@ -216,6 +246,11 @@ class IdentityService:
 
     def create_account(self, actor: User, username: str, display_name: str,
                        password: str, role: str, ip: str = "") -> User:
+        """Crée un compte (ADMINISTRATEUR ou AGENT) pour un acteur autorisé.
+
+        Exige la permission ``users.create`` ; un second EMPEREUR est
+        toujours refusé. Effet : compte créé + entrée d'audit.
+        """
         if not actor.can("users.create"):
             raise IdentityError("Vous n'avez pas la permission de créer des comptes.")
         if role == "EMPEREUR":
@@ -226,15 +261,22 @@ class IdentityService:
         return user
 
     def get_user(self, user_id: int) -> User | None:
+        """Retourne le compte d'id donné, ou ``None`` s'il n'existe pas."""
         row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user_id,))
         return _to_user(row) if row else None
 
     def list_users(self) -> list[User]:
+        """Tous les comptes, EMPEREUR d'abord puis par identifiant."""
         return [_to_user(r) for r in self.db.query(
             "SELECT * FROM users ORDER BY CASE role WHEN 'EMPEREUR' THEN 0"
             " WHEN 'ADMINISTRATEUR' THEN 1 ELSE 2 END, username")]
 
     def set_active(self, actor: User, user_id: int, active: bool, ip: str = "") -> User:
+        """Active ou révoque un compte (permission ``users.revoke``).
+
+        Révoquer ferme aussi les sessions et défis de connexion du
+        compte. Ni soi-même ni l'EMPEREUR ne peuvent être révoqués.
+        """
         if not actor.can("users.revoke"):
             raise IdentityError("Vous n'avez pas la permission de révoquer des comptes.")
         target = self.get_user(user_id)
@@ -450,6 +492,11 @@ class IdentityService:
         return token
 
     def user_for_token(self, token: str) -> User | None:
+        """Retourne le compte d'un jeton de session valide, sinon ``None``.
+
+        Le jeton n'est jamais stocké en clair : seule son empreinte
+        SHA-256 est comparée, avec expiration et compte actif exigés.
+        """
         if not token:
             return None
         row = self.db.query_one(
@@ -459,6 +506,7 @@ class IdentityService:
         return _to_user(row) if row else None
 
     def logout(self, token: str, ip: str = "") -> None:
+        """Ferme la session du jeton donné (sans effet s'il est inconnu)."""
         user = self.user_for_token(token)
         if token:
             self.db.execute("DELETE FROM sessions WHERE token_hash = ?",
@@ -470,6 +518,12 @@ class IdentityService:
     def change_password(self, user: User, current_password: str,
                         new_password: str, keep_token: str = "",
                         ip: str = "") -> User:
+        """Change le mot de passe du titulaire après re-saisie de l'actuel.
+
+        Effets : nouveau mot de passe haché, autres sessions fermées
+        (sauf ``keep_token`` si fourni), défis de connexion annulés,
+        audit. Le nouveau mot de passe doit différer de l'ancien.
+        """
         row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
         if row is None:
             raise IdentityError("Mot de passe actuel incorrect.")
@@ -651,6 +705,11 @@ class IdentityService:
 
     def disable_totp(self, user: User, password: str, ip: str = "") -> User:
         # V6.5 : reconfirmation comptée/verrouillée comme la connexion.
+        """Désactive la double authentification du titulaire.
+
+        Exige la re-saisie du mot de passe ; efface le secret TOTP et
+        les codes de secours. Effet audité.
+        """
         self.verify_current_password(user, password or "", ip)
         self.db.execute(
             "UPDATE users SET totp_enabled = 0, totp_secret = '',"
@@ -755,6 +814,7 @@ class IdentityService:
         return True
 
     def recovery_codes_remaining(self, user_id: int) -> int:
+        """Nombre de codes de secours encore utilisables pour un compte."""
         row = self.db.query_one(
             "SELECT COUNT(*) AS n FROM recovery_codes"
             " WHERE user_id = ? AND used_at IS NULL", (user_id,))
@@ -762,6 +822,7 @@ class IdentityService:
 
     # -- audit / état ----------------------------------------------------------
     def audit_events(self, limit: int = 100) -> list:
+        """Dernières entrées du journal d'audit (limite bornée 1 à 1000)."""
         try:
             bounded = max(1, min(1000, int(limit)))
         except (TypeError, ValueError):
@@ -770,6 +831,9 @@ class IdentityService:
             "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (bounded,))
 
     def stats(self) -> dict:
+        """Compteurs simples : comptes, comptes actifs, sessions actives,
+        entrées d'audit. Lecture seule.
+        """
         users = self.db.query_one(
             "SELECT COUNT(*) AS total,"
             " SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS actifs FROM users")

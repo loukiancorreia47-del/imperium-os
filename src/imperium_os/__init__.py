@@ -30,4 +30,4 @@ externe. Ordinateur Impérial 7874 — « Comprendre. Analyser. Organiser.
 Exécuter. Vérifier. Archiver. »
 """
 
-__version__ = "8.0.1"
+__version__ = "8.0.2"

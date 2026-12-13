@@ -6,6 +6,8 @@ Même contrat que views65 : corps de page HTML (layout par web.py),
 échappement systématique via esc(), aucune ressource externe,
 français avec vouvoiement, états vides explicites, formulaires POST
 avec jeton CSRF (vérifié par web.py avant dispatch).
+
+En clair : les pages qui automatisent en arrière-plan et rendent compte de ce qui a tourné.
 """
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ from urllib.parse import quote
 
 from .empire70 import (REPORT_FREQUENCIES, REPORT_KINDS, RULE_ACTIONS,
                        RULE_FIELDS, RULE_OPS, _human_bytes)
+from .hardening80 import safe_href80
 from .views import esc
 
 NAV70 = (
@@ -48,6 +51,9 @@ def _head(title, sub, notice="", error=""):
             + _alerts(notice, error))
 
 
+# Contrat : les cellules arrivent DÉJÀ échappées (ou en HTML
+# de confiance : badge, formulaire). Échapper ici doublerait
+# l'échappement et casserait ces fragments volontaires.
 def _table(headers, rows, empty):
     if not rows:
         return f'<p class="empty">{esc(empty)}</p>'
@@ -66,6 +72,7 @@ def _badge(text):
 
 
 def hub_page(user, csrf, summary, notice="", error=""):
+    """Page d'accueil V7 : compteurs d'automatisation et état du disque."""
     disk = summary["disk"]
     cards = [
         ("Règles avancées actives", summary["rules_active"]),
@@ -89,6 +96,7 @@ def hub_page(user, csrf, summary, notice="", error=""):
 
 
 def scheduler_page(user, csrf, status, can_manage, notice="", error=""):
+    """Ordonnanceur de fond : jobs, exécutions récentes, lancement manuel."""
     rows = [[esc(r["job_key"]), esc(r["slot_key"]), _badge(r["status"]),
              esc(r["finished_at"] or r["started_at"]),
              esc(r["detail"] or r["error"])]
@@ -128,7 +136,10 @@ def _condition_text(spec):
         parts.append(f"{prefix}{label} {cond['op']} {cond['value']}")
     for group in spec.get("groups", []):
         joiner = " ET " if group.get("logic") == "all" else " OU "
+        # Même règle qu'au premier niveau : une condition niée
+        # doit se lire « NON … », sinon le résumé ment sur la règle.
         parts.append("(" + joiner.join(
+            f"{'NON ' if c.get('negate') else ''}"
             f"{RULE_FIELDS.get(c['field'], c['field'])} {c['op']} "
             f"{c['value']}" for c in group.get("conditions", [])) + ")")
     joiner = " ET " if spec.get("logic") == "all" else " OU "
@@ -136,6 +147,7 @@ def _condition_text(spec):
 
 
 def rules_page(user, csrf, rules, runs, can_manage, notice="", error=""):
+    """Règles avancées ET/OU : création, activation et journal d'évaluation."""
     rows = []
     for rule in rules:
         toggle = ""
@@ -143,7 +155,7 @@ def rules_page(user, csrf, rules, runs, can_manage, notice="", error=""):
             toggle = (f'<form method="post" action="/v70/regles/basculer">'
                       f"{_csrf(csrf)}"
                       f'<input type="hidden" name="rule_id" '
-                      f'value="{rule["id"]}">'
+                      f'value="{esc(rule["id"])}">'
                       f'<button class="btn ghost small" type="submit">'
                       f'{"Désactiver" if rule["enabled"] else "Activer"}'
                       "</button></form>")
@@ -220,6 +232,7 @@ def rules_page(user, csrf, rules, runs, can_manage, notice="", error=""):
 
 def reports_page(user, csrf, schedules, archives, can_manage,
                  notice="", error=""):
+    """Rapports programmés et archives téléchargables avec empreinte."""
     schedule_rows = []
     for schedule in schedules:
         toggle = ""
@@ -227,7 +240,7 @@ def reports_page(user, csrf, schedules, archives, can_manage,
             toggle = ('<form method="post" action="/v70/rapports/basculer">'
                       + _csrf(csrf)
                       + f'<input type="hidden" name="schedule_id" '
-                        f'value="{schedule["id"]}">'
+                        f'value="{esc(schedule["id"])}">'
                       + '<button class="btn ghost small" type="submit">'
                       + ("Désactiver" if schedule["enabled"] else "Activer")
                       + "</button></form>")
@@ -241,7 +254,7 @@ def reports_page(user, csrf, schedules, archives, can_manage,
     archive_rows = [[
         esc(a["title"]), esc(a["created_at"][:19]),
         esc(_human_bytes(a["size"])), esc(a["sha256"][:12] + "…"),
-        f'<a href="/v70/rapports/archive/{a["id"]}">Télécharger</a>']
+        f'<a href="/v70/rapports/archive/{esc(a["id"])}">Télécharger</a>']
         for a in archives]
     kind_options = "".join(
         f'<option value="{esc(k)}">{esc(v)}</option>'
@@ -294,6 +307,7 @@ def reports_page(user, csrf, schedules, archives, can_manage,
 
 
 def center_page(user, csrf, center, notice="", error=""):
+    """Centre des automatisations : vue unifiée en lecture seule."""
     scheduler = center["scheduler"]
     sections = [
         ("Ordonnanceur", [
@@ -356,6 +370,7 @@ def center_page(user, csrf, center, notice="", error=""):
 
 def history_page(user, csrf, history, filters, can_export,
                  notice="", error=""):
+    """Historique d'un utilisateur, filtrable et exportable en CSV/JSON."""
     rows = [[esc(i["created_at"][:19]), esc(i["event"]),
              esc(i["details"]), esc(i["ip"])] for i in history["items"]]
     target = history["target"]
@@ -364,7 +379,7 @@ def history_page(user, csrf, history, filters, can_export,
         # Export en POST (V7.5) : jeton CSRF, filtres en champs
         # cachés, aucune URL de téléchargement rejouable.
         hidden = (
-            f'<input type="hidden" name="cible" value="{target["id"]}">'
+            f'<input type="hidden" name="cible" value="{esc(target["id"])}">'
             f'<input type="hidden" name="evenement" '
             f'value="{esc(filters.get("event", ""))}">'
             f'<input type="hidden" name="depuis" '
@@ -404,6 +419,7 @@ def history_page(user, csrf, history, filters, can_export,
 
 def quotas_page(user, csrf, usage, cold_archives, can_manage,
                 can_cold, notice="", error=""):
+    """Quotas disque et archivage froid (création et restauration vérifiée)."""
     entries = [[esc(e["label"]), esc(_human_bytes(e["bytes"]))]
                for e in usage["entries"]]
     quotas = [[esc(q["scope"]),
@@ -479,6 +495,7 @@ _TYPE_LABELS = {
 
 
 def search_page(user, csrf, result, filters, notice="", error=""):
+    """Recherche fédérée à facettes, pagination par curseur."""
     facets = result["facets"] if result else {"types": {}, "statuses": {},
                                               "months": {}}
     type_links = " · ".join(
@@ -499,7 +516,10 @@ def search_page(user, csrf, result, filters, notice="", error=""):
         for item in result["results"]:
             rows.append([
                 esc(item["type_label"]),
-                f'<a href="{esc(item["link"])}">{esc(item["title"])}</a>',
+                # Liste blanche, pas le seul esc() : esc() laisse
+                # passer un href javascript: déjà en base.
+                f'<a href="{esc(safe_href80(item["link"]) or "#")}">'
+                f'{esc(item["title"])}</a>',
                 esc(item["status"]), esc(item["date"]),
                 esc(item["excerpt"])])
     form = (

@@ -1,5 +1,10 @@
 """IMPERIUM OS V7 « automatisation et mémoire » — Gardien des Systèmes.
 
+En résumé, pour un lecteur non technique : ce fichier fait
+travailler le site tout seul, de façon réglée et journalisée
+(règles automatiques, rapports programmés, quotas d'espace,
+archives de sauvegarde). Rien ne démarre sans le serveur.
+
 Bibliothèque standard uniquement, SQLite locale, aucune ressource
 externe, aucun fait inventé : chaque compteur vient d'une ligne
 réelle, chaque action est journalisée.
@@ -328,9 +333,18 @@ def _clean(value, limit=500):
 
 
 def _bounded_int(value, default, low, high):
+    """Entier borné sans lever : valeur illisible -> ``default``.
+
+    POURQUOI booléen et infini rejetés : ``True`` vaudrait 1 et
+    ``int(float("inf"))`` lève OverflowError ; ni l'un ni l'autre
+    n'est un nombre saisi par l'utilisateur (même règle que
+    empire80_core et empire3d._safe_int).
+    """
+    if isinstance(value, bool):
+        return default
     try:
         return max(low, min(high, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -435,6 +449,7 @@ class V70Service:
             " AND name = ?", (name,)))
 
     def hub_summary(self, user):
+        """Compteurs du centre V7 : règles, rapports, disque, ordonnanceur."""
         self._require(user, "v70.view")
         return {
             "rules_active": self._count(
@@ -551,6 +566,7 @@ class V70Service:
         return f"{len(alerts)} alerte(s) de quota émise(s)."
 
     def scheduler_status(self, user=None):
+        """État public de l'ordonnanceur, sans jeton de propriété."""
         if user is not None:
             self._require(user, "scheduler.view")
         scheduler = self._scheduler \
@@ -601,8 +617,16 @@ class V70Service:
     @staticmethod
     def evaluate_spec(spec, metrics):
         """Évaluation pure ET/OU, négations comprises."""
+        if not isinstance(metrics, dict):
+            metrics = {}
+
         def one(condition):
-            actual = int(metrics.get(condition["field"], 0))
+            """Évalue une condition unique contre les métriques réelles."""
+            # POURQUOI _bounded_int : une métrique sale (texte,
+            # None, infini) vaut 0 plutôt que de planter toute
+            # l'évaluation ; le spec, lui, est déjà validé en amont.
+            actual = _bounded_int(metrics.get(condition["field"], 0),
+                                  0, -10 ** 18, 10 ** 18)
             value, op = condition["value"], condition["op"]
             result = {">": actual > value, ">=": actual >= value,
                       "<": actual < value, "<=": actual <= value,
@@ -610,6 +634,7 @@ class V70Service:
             return not result if condition.get("negate") else result
 
         def group(raw):
+            """Évalue un groupe de conditions en ET (all) ou en OU (any)."""
             results = [one(c) for c in raw.get("conditions", [])]
             results += [group(g) for g in raw.get("groups", [])]
             if not results:
@@ -620,6 +645,7 @@ class V70Service:
         return group(spec)
 
     def rule_metrics(self, user, now=None):
+        """Métriques réelles servant aux conditions des règles avancées."""
         moment = now or utcnow()
         today = moment.date().isoformat()
         return {
@@ -665,6 +691,7 @@ class V70Service:
 
     def create_rule(self, user, name, spec, actions,
                     cooldown_minutes=60, max_runs_per_day=4, ip=""):
+        """Crée une règle avancée validée pour l'utilisateur, puis la relit."""
         self._require(user, "rules.advanced.manage")
         name = _clean(name, 200)
         if not name:
@@ -700,6 +727,7 @@ class V70Service:
         return view
 
     def get_rule(self, user, rule_id):
+        """Relit une règle avancée appartenant à l'utilisateur."""
         self._require(user, "rules.advanced.use")
         rows = self._rows(
             "SELECT * FROM v70_rules WHERE id = ? AND owner_id = ?",
@@ -709,12 +737,14 @@ class V70Service:
         return self._rule_view(rows[0])
 
     def list_rules(self, user):
+        """Liste les règles avancées de l'utilisateur, récentes d'abord."""
         self._require(user, "rules.advanced.use")
         return [self._rule_view(r) for r in self._rows(
             "SELECT * FROM v70_rules WHERE owner_id = ?"
             " ORDER BY id DESC LIMIT 100", (user.id,))]
 
     def toggle_rule(self, user, rule_id, ip=""):
+        """Active ou désactive une règle avancée (journalisé)."""
         self._require(user, "rules.advanced.manage")
         rule = self.get_rule(user, rule_id)
         self.db.execute("UPDATE v70_rules SET enabled = ? WHERE id = ?",
@@ -724,6 +754,7 @@ class V70Service:
         return not rule["enabled"]
 
     def delete_rule(self, user, rule_id, ip=""):
+        """Supprime une règle avancée de l'utilisateur (journalisé)."""
         self._require(user, "rules.advanced.manage")
         rule = self.get_rule(user, rule_id)
         self.db.execute("DELETE FROM v70_rules WHERE id = ?",
@@ -930,6 +961,7 @@ class V70Service:
         return fired
 
     def rule_runs(self, user, limit=30):
+        """Historique d'exécution des règles de l'utilisateur, borné."""
         self._require(user, "rules.advanced.use")
         return self._rows(
             "SELECT r.*, ru.name AS rule_name FROM v70_rule_runs r"
@@ -939,6 +971,7 @@ class V70Service:
 
     # ------------------------------------- 3. rapports programmés archivés
     def report_sections(self, user, kind="synthese"):
+        """Sections d'un rapport, depuis les seules données visibles."""
         if kind not in REPORT_KINDS:
             raise V70Error("Type de rapport inconnu.")
         today = _today().isoformat()
@@ -992,30 +1025,55 @@ class V70Service:
                     f"{_human_bytes(quota['limit_bytes'])} "
                     f"({quota['percent']} %, niveau {quota['level']})")
             return [("Quotas et espace disque (mesures réelles)", lines)]
+        # POURQUOI compter avant d'écrire : chaque requête reste
+        # lisible sur ses propres lignes, et le texte du rapport
+        # ci-dessous se relit comme le rapport lui-même.
+        counts = {
+            "decisions": self._count(
+                "SELECT COUNT(*) FROM decisions"
+                " WHERE deleted_at IS NULL"),
+            "archives": self._count(
+                "SELECT COUNT(*) FROM documents"
+                " WHERE deleted_at IS NULL"),
+            "taches_ouvertes": self._count(
+                "SELECT COUNT(*) FROM tasks"
+                " WHERE deleted_at IS NULL AND status != ?",
+                ("Terminée",)),
+            "taches_echues": self._count(
+                "SELECT COUNT(*) FROM tasks"
+                " WHERE deleted_at IS NULL AND due_at != ?"
+                " AND substr(due_at,1,10) < ? AND status != ?",
+                ("", today, "Terminée")),
+            "objectifs": self._count(
+                "SELECT COUNT(*) FROM goals WHERE status = ?",
+                ("EN COURS",)),
+            "equipements": self._count(
+                "SELECT COUNT(*) FROM equipment"),
+            "audit": self._count("SELECT COUNT(*) FROM audit_log"),
+            "regles": self._count(
+                "SELECT COUNT(*) FROM v70_rules"
+                " WHERE owner_id = ? AND enabled = 1", (user.id,)),
+            "rapports": self._count(
+                "SELECT COUNT(*) FROM v70_report_archives"
+                " WHERE owner_id = ?", (user.id,)),
+            "notifications": self._count(
+                "SELECT COUNT(*) FROM notifications"
+                " WHERE user_id = ? AND read_at IS NULL", (user.id,)),
+        }
         return [
             ("État de l'Empire", [
-                f"Décisions au registre : "
-                f"{self._count('SELECT COUNT(*) FROM decisions WHERE deleted_at IS NULL')}",
-                f"Archives : "
-                f"{self._count('SELECT COUNT(*) FROM documents WHERE deleted_at IS NULL')}",
-                f"Tâches ouvertes : "
-                f"{self._count('SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status != ?', ('Terminée',))}",
-                f"Tâches échues : "
-                f"{self._count('SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND due_at != ? AND substr(due_at,1,10) < ? AND status != ?', ('', today, 'Terminée'))}",
-                f"Objectifs en cours : "
-                f"{self._count('SELECT COUNT(*) FROM goals WHERE status = ?', ('EN COURS',))}",
-                f"Équipements de maintenance : "
-                f"{self._count('SELECT COUNT(*) FROM equipment')}",
-                f"Événements d'audit au total : "
-                f"{self._count('SELECT COUNT(*) FROM audit_log')}",
+                f"Décisions au registre : {counts['decisions']}",
+                f"Archives : {counts['archives']}",
+                f"Tâches ouvertes : {counts['taches_ouvertes']}",
+                f"Tâches échues : {counts['taches_echues']}",
+                f"Objectifs en cours : {counts['objectifs']}",
+                f"Équipements de maintenance : {counts['equipements']}",
+                f"Événements d'audit au total : {counts['audit']}",
             ]),
             ("Vos modules V7", [
-                f"Règles avancées actives : "
-                f"{self._count('SELECT COUNT(*) FROM v70_rules WHERE owner_id = ? AND enabled = 1', (user.id,))}",
-                f"Rapports archivés : "
-                f"{self._count('SELECT COUNT(*) FROM v70_report_archives WHERE owner_id = ?', (user.id,))}",
-                f"Notifications non lues : "
-                f"{self._count('SELECT COUNT(*) FROM notifications WHERE user_id = ? AND read_at IS NULL', (user.id,))}",
+                f"Règles avancées actives : {counts['regles']}",
+                f"Rapports archivés : {counts['rapports']}",
+                f"Notifications non lues : {counts['notifications']}",
             ]),
         ]
 
@@ -1088,6 +1146,7 @@ class V70Service:
     def create_report_schedule(self, user, name, kind="synthese",
                                frequency="quotidienne", fmt="texte",
                                next_run_on="", retention=30, ip=""):
+        """Programme un rapport récurrent validé, puis le relit."""
         self._require(user, "reports.scheduled.manage")
         name = _clean(name, 200)
         if not name:
@@ -1116,6 +1175,7 @@ class V70Service:
         return self.get_report_schedule(user, schedule_id)
 
     def get_report_schedule(self, user, schedule_id):
+        """Relit un rapport programmé de l'utilisateur et son archivage."""
         self._require(user, "reports.scheduled.use")
         rows = self._rows(
             "SELECT * FROM v70_report_schedules WHERE id = ?"
@@ -1131,6 +1191,7 @@ class V70Service:
         return view
 
     def list_report_schedules(self, user):
+        """Liste les rapports programmés de l'utilisateur."""
         self._require(user, "reports.scheduled.use")
         return [dict(r, enabled=bool(r["enabled"])) for r in self._rows(
             "SELECT s.*, (SELECT COUNT(*) FROM v70_report_archives a"
@@ -1139,6 +1200,7 @@ class V70Service:
             " ORDER BY s.next_run_on, s.id LIMIT 100", (user.id,))]
 
     def toggle_report_schedule(self, user, schedule_id, ip=""):
+        """Active ou désactive un rapport programmé (journalisé)."""
         self._require(user, "reports.scheduled.manage")
         schedule = self.get_report_schedule(user, schedule_id)
         self.db.execute(
@@ -1149,6 +1211,7 @@ class V70Service:
         return not schedule["enabled"]
 
     def delete_report_schedule(self, user, schedule_id, ip=""):
+        """Supprime un rapport programmé de l'utilisateur (journalisé)."""
         self._require(user, "reports.scheduled.manage")
         schedule = self.get_report_schedule(user, schedule_id)
         self.db.execute("DELETE FROM v70_report_schedules WHERE id = ?",
@@ -1157,6 +1220,7 @@ class V70Service:
                       schedule["name"], ip)
 
     def list_report_archives(self, user, limit=50):
+        """Liste les rapports archivés de l'utilisateur, sans leur contenu."""
         self._require(user, "reports.scheduled.use")
         return self._rows(
             "SELECT id, schedule_id, owner_id, title, kind, format,"
@@ -1166,6 +1230,7 @@ class V70Service:
             (user.id, _bounded_int(limit, 50, 1, 200)))
 
     def get_report_archive(self, user, archive_id, with_content=True):
+        """Relit un rapport archivé ; contenu seulement si demandé."""
         self._require(user, "reports.scheduled.use")
         rows = self._rows(
             "SELECT * FROM v70_report_archives WHERE id = ?",
@@ -1447,6 +1512,7 @@ class V70Service:
                 "warn_percent": 80, "updated_at": "", "updated_by": ""}
 
     def set_quota(self, user, scope, limit_bytes, warn_percent=80, ip=""):
+        """Définit le quota d'espace d'une portée validée (journalisé)."""
         self._require(user, "quotas.manage")
         # Portée ASCII stricte, sans tronquage ni normalisation :
         # « user:١٢٣ » (chiffres non ASCII, isdigit() vrai) ou un
@@ -1460,9 +1526,13 @@ class V70Service:
             if target_id < 1 or not self._rows(
                     "SELECT id FROM users WHERE id = ?", (target_id,)):
                 raise V70Error("Portée de quota : compte introuvable.")
+        # POURQUOI booléen/infini refusés : True vaudrait 1 octet
+        # et int(infini) lève OverflowError, pas l'erreur métier.
+        if isinstance(limit_bytes, bool):
+            raise V70Error("Limite de quota : nombre d'octets attendu.")
         try:
             limit = int(limit_bytes)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise V70Error("Limite de quota : nombre d'octets attendu.")
         if not 1024 <= limit <= 10 * 1024 ** 4:
             raise V70Error("Limite de quota hors bornes (1 Kio à 10 Tio).")
@@ -1518,6 +1588,7 @@ class V70Service:
                 host_total = host_free = 0
 
         def quota_view(scope, used):
+            """Vue d'un quota : usage, limite, pourcentage et niveau d'alerte."""
             config = self._quota_config(scope)
             limit = int(config["limit_bytes"])
             percent = round(100 * used / limit, 1) if limit else 0.0
@@ -1685,6 +1756,7 @@ class V70Service:
             raise V70Error(str(exc)) from None
 
     def verify_cold_archive(self, user, data, ip=""):
+        """Vérifie une archive froide (empreintes) sans rien restaurer."""
         self._require(user, "coldarchive.manage")
         manifest, payloads = self._read_cold_archive(data)
         digest = hashlib.sha256(bytes(data)).hexdigest()
@@ -1726,6 +1798,7 @@ class V70Service:
                 "integrity": "ok", "manifest": manifest}
 
     def list_cold_archives(self, user, limit=20):
+        """Liste les archives froides de l'utilisateur, bornée."""
         self._require(user, "coldarchive.manage")
         return self._rows(
             "SELECT id, filename, sha256, size, status, created_at,"

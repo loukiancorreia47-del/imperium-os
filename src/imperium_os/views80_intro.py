@@ -30,6 +30,8 @@ particules de poussière d'or sont un canvas 2D plafonné (90 points,
 DPR 1, pause si l'onglet est masqué, arrêt à la fin de l'intro).
 Le son éventuel est synthétisé en WebAudio, désactivé par défaut et
 déclenché uniquement par un bouton explicite : aucun autoplay.
+
+En clair : la porte d'entrée — l'allumage cinématique, puis connexion, fondation et double authentification.
 """
 from __future__ import annotations
 
@@ -86,6 +88,7 @@ DEFAULT_THEME = "noir-or"
 
 
 def esc(value) -> str:
+    """Échappe une valeur pour l'insérer sans risque dans du HTML."""
     return html.escape("" if value is None else str(value), quote=True)
 
 
@@ -719,9 +722,13 @@ def _password_field(field_id: str, label: str, autocomplete: str,
                     invalid: bool = False) -> str:
     hint_html = (f'<p class="i8-hint" id="{field_id}-hint">{esc(hint)}</p>'
                  if hint else "")
+    # Un seul aria-describedby, fusionné : deux attributs du même
+    # nom sont invalides et le navigateur ignore le second (l'erreur
+    # n'était alors jamais annoncée quand une aide existait).
     described = " ".join(x for x in
                          (f"{field_id}-hint" if hint else "",
-                          describedby_extra) if x)
+                          describedby_extra,
+                          "i8-error" if invalid else "") if x)
     described_attr = (f' aria-describedby="{esc(described)}"'
                       if described else "")
     return f"""
@@ -730,7 +737,7 @@ def _password_field(field_id: str, label: str, autocomplete: str,
       <div class="i8-pass-row">
         <input id="{field_id}" name="{field_id}" type="password"
                autocomplete="{autocomplete}" required{described_attr}
-               {'aria-invalid="true" aria-describedby="i8-error"' if invalid else ''}>
+               {'aria-invalid="true"' if invalid else ''}>
         <button class="i8-toggle" type="button" data-i8-toggle="{field_id}"
                 aria-pressed="false"
                 aria-label="Afficher le mot de passe">Afficher</button>

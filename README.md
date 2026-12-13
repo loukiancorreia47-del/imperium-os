@@ -4,6 +4,22 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## V8.0.2 — code contrôlé, beau et compréhensible (2026-12-13)
+
+Ordre de Sa Majesté : « Contrôle tout ton code, regarde les
+erreurs et fais un code plus beau, plus esthétique, et fais en
+sorte que n'importe qui peut comprendre le code. » Audit complet
+des 51 modules en six domaines, défauts réels corrigés chacun
+avec test (dont un contournement SSRF webhook par formes
+d'IP numériques, une action d'automatisation qui échouait
+toujours en silence, des liens `javascript:` encore possibles
+dans d'anciennes vues), docstrings françaises simples sur
+**toutes** les fonctions publiques, commentaires « pourquoi »,
+et `docs/GUIDE_LECTURE_CODE.md` pour comprendre l'architecture
+en 30 minutes. Comportement inchangé hors corrections
+documentées ; schéma v12 inchangé. Détail :
+`docs/LISIBILITE_V8_0_2.md`.
+
 ## V8.0.1 — boucle graphique du garde-fou 07 h 10 (2026-12-13)
 
 Audit adversarial (graphisme, accessibilité, sécurité) puis

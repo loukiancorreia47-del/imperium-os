@@ -22,14 +22,11 @@ File des Gardiens : le traitement utilise ``app.assistant``
 (AssistantService) — runner construit si ``probe()`` dit Ollama
 joignable et le modèle configuré présent, attente honnête sinon.
 
-Thème personnalisé global (branchement coordinateur, views.py/web.py) :
-``app.v55.theme_css_global(user)`` retourne "" sans thème personnalisé
-(les thèmes prédéfinis du compte décident), sinon les variables du
-layout validées. À injecter dans views.layout, par exemple paramètre
-``theme_css=""`` ajouté à layout(), puis sur le <body> :
-``<body{body_class} style="{esc(theme_css)}">`` (l'attribut style
-écrase :root et body.theme-*) ; web.py Handler.page passe
-``theme_css=app.v55.theme_css_global(user) if user else ""``.
+Thème personnalisé global : ``app.v55.theme_css_global(user)``
+retourne "" sans thème personnalisé (les thèmes prédéfinis du compte
+décident), sinon les variables validées. web.py Handler.page les passe
+à views.layout (``theme_css=…``), qui les émet en élément <style> à
+nonce CSP — jamais en attribut style=, la CSP l'interdit.
 """
 from __future__ import annotations
 
@@ -168,6 +165,7 @@ def register(app):
 
 
 def get_service(app):
+    """Service V5.5 de l'application, créé au premier accès si besoin."""
     return register(app)
 
 
@@ -285,10 +283,13 @@ def _render(app, handler, user, csrf, path, query=None, notice="",
 
 
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    """Routes GET /v55/* : True si traitée, False sinon (permission
+    revérifiée)."""
     query = query or {}
     service = None
 
     def svc():
+        """Service V5.5, créé seulement si la route en a besoin."""
         nonlocal service
         if service is None:
             service = get_service(app)
@@ -390,6 +391,8 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
 
 
 def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
+    """Routes POST /v55/* (CSRF déjà vérifié) : True si traitée, False sinon.
+    Routes POST /v55/* (CSRF déjà vérifié) : True si traitée, False sinon."""
     if path not in POST_ROUTES:
         return False
     if not can55(user, _POST_PERMISSION[path]):

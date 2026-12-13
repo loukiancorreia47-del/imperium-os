@@ -8,8 +8,8 @@ Post/Redirect/Get sur les POST d'action ; le résumé répond en page
 (aucun état modifié, aucun rejeu dangereux).
 
 La présentation plein écran est un document HTML autonome (sans
-layout) : elle est servie telle quelle, CSP inchangée (inline seul,
-aucune ressource externe).
+layout) : elle est servie telle quelle, CSP inchangée (nonce par
+réponse, aucune ressource externe).
 """
 from __future__ import annotations
 
@@ -72,10 +72,13 @@ def register(app):
 
 
 def get_service(app):
+    """Service V6.5 de l'application, créé au premier accès si besoin."""
     return register(app)
 
 
 def can65(user, permission):
+    """Vrai si le compte actif a la permission (rôle fusionné ou table V6.5).
+    Vrai si le compte actif a la permission (rôle fusionné ou table V6.5)."""
     if user is None or not getattr(user, "is_active", False):
         return False
     if user.can(permission):
@@ -85,8 +88,8 @@ def can65(user, permission):
 
 def _notice_error(query):
     query = query or {}
-    return (str(query.get("notice", ""))[:300],
-            str(query.get("erreur", ""))[:300])
+    return (str(query.get("notice") or "")[:300],
+            str(query.get("erreur") or "")[:300])
 
 
 def _redirect(handler, path, notice="", error=""):
@@ -109,6 +112,8 @@ def _equipment(app):
 
 
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    """Routes GET /v65/* : True si traitée, False sinon (permission
+    revérifiée)."""
     if path not in _GET_PERMISSION:
         return False
     if not can65(user, _GET_PERMISSION[path]):
@@ -153,10 +158,18 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
         else:  # pragma: no cover
             return False
     except V65Error as exc:
+        try:
+            body = views65.hub_page(user, csrf,
+                                    service.hub_summary(user),
+                                    "", str(exc))
+        except V65Error:
+            # Même cause au hub : alerte échappée plutôt qu'un 500
+            # (même repli que web70/web75).
+            from .views import esc
+            body = (f'<div class="alert err" role="alert">'
+                    f"{esc(exc)}</div>")
         handler.page(user, csrf, _TITLES.get(path, "IMPERIUM OS V6.5"),
-                     views65.hub_page(user, csrf,
-                                      service.hub_summary(user),
-                                      "", str(exc)))
+                     body)
         return True
     handler.page(user, csrf, _TITLES.get(path, "IMPERIUM OS V6.5"),
                  body)
@@ -164,6 +177,8 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
 
 
 def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
+    """Routes POST /v65/* (CSRF déjà vérifié) : True si traitée, False sinon.
+    Routes POST /v65/* (CSRF déjà vérifié) : True si traitée, False sinon."""
     if path not in _POST_PERMISSION:
         return False
     if not can65(user, _POST_PERMISSION[path]):

@@ -1,5 +1,10 @@
 """IMPERIUM OS V8.0 « maturité » — domaine B : administration.
 
+En résumé, pour un lecteur non technique : ce fichier sert
+à administrer le site au quotidien (état du système,
+nettoyage programmé des vieilles données, export personnel,
+maintenance planifiée, alertes, démarrage guidé).
+
 Bibliothèque standard uniquement, SQLite locale, aucune ressource
 externe, aucun fait inventé. Nouveaux fichiers uniquement : le
 coordinateur branche routes, navigation et fusion des permissions
@@ -226,9 +231,18 @@ def _clean(value, limit=500):
 
 
 def _bounded_int(value, default, low, high):
+    """Entier borné sans lever : valeur illisible -> ``default``.
+
+    POURQUOI booléen et infini rejetés : ``True`` vaudrait 1 et
+    ``int(float("inf"))`` lève OverflowError ; ni l'un ni l'autre
+    n'est un nombre saisi par l'utilisateur (même règle que
+    empire80_core et empire3d._safe_int).
+    """
+    if isinstance(value, bool):
+        return default
     try:
         return max(low, min(high, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -284,6 +298,7 @@ def role_permissions(role):
 
 
 def can_admin(user, permission):
+    """Vrai si le rôle de l'utilisateur actif donne la permission d'administration."""
     if user is None or not getattr(user, "is_active", False):
         return False
     return permission in role_permissions(getattr(user, "role", ""))
@@ -541,9 +556,13 @@ def set_retention_policy(conn, user, category, retention_days, action,
         raise V80AdminError(
             "Action non autorisée pour cette catégorie : "
             + ", ".join(spec["actions"]) + ".")
+    # POURQUOI booléen/infini refusés : True vaudrait 1 jour et
+    # int(infini) lève OverflowError, pas l'erreur métier.
+    if isinstance(retention_days, bool):
+        raise V80AdminError("Durée de rétention invalide (jours).")
     try:
         days = int(retention_days)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise V80AdminError("Durée de rétention invalide (jours).") from exc
     if days < spec["min_days"] or days > MAX_RETENTION_DAYS:
         raise V80AdminError(
@@ -566,6 +585,10 @@ def set_retention_policy(conn, user, category, retention_days, action,
 
 
 def _retention_eligible(conn, spec, cutoff):
+    # POURQUOI interpolation plus bas : table/colonne/condition
+    # viennent du catalogue interne des catégories (jamais de
+    # l'utilisateur) et un identifiant SQL ne peut pas être un
+    # paramètre « ? » ; la date, elle, reste paramétrée.
     if not _table_exists(conn, spec["table"]):
         return 0
     if spec["date_column"] not in _columns(conn, spec["table"]):
@@ -712,6 +735,7 @@ def export_personal_data(conn, user, target_id=None, ip="", now=None):
     }
 
     def rubrique(name, sql, params):
+        """Ajoute une rubrique bornée à l'export, si sa table existe."""
         if not _table_exists(conn, sql_table(sql)):
             export[name] = []
             return
@@ -724,6 +748,7 @@ def export_personal_data(conn, user, target_id=None, ip="", now=None):
         export[name] = rows
 
     def sql_table(sql):
+        """Nom de la table visée par une requête d'export interne."""
         return sql.split(" FROM ", 1)[1].split()[0]
 
     rubrique("taches",
@@ -784,6 +809,7 @@ def erasure_impact_report(conn, user, target_id=None, ip="", now=None):
     username, uid = target["username"], target["id"]
 
     def compte(table, sql, params):
+        """Compte les lignes visées, ou zéro si la table est absente."""
         return _count(conn, sql, params) if _table_exists(conn, table) else 0
 
     impact = {
@@ -931,6 +957,7 @@ def maintenance_state(conn, now=None):
 
 
 def list_maintenance(conn, user, now=None):
+    """Fenêtres de maintenance récentes, avec leur statut calculé."""
     _require(user, "admin.maintenance.view")
     ensure_schema(conn)
     moment = _moment(now)
@@ -985,6 +1012,7 @@ def internal_status(conn, user, ollama_probe=None, bridge_probe=None,
     age, last = _backup_age_hours(conn, moment)
 
     def probe_state(probe, configured, label):
+        """État honnête d'un service sondé : jamais « en ligne » sans preuve."""
         if probe is not None:
             try:
                 result = probe()
@@ -1133,6 +1161,7 @@ def proactive_alerts(conn, user, now=None):
     alerts = []
 
     def add(level, code, title, detail):
+        """Ajoute une alerte fondée sur une donnée réelle déjà lue."""
         alerts.append({"niveau": level, "code": code, "titre": title,
                        "detail": detail})
 
@@ -1423,87 +1452,109 @@ class V80AdminService:
 
     # centre / statut / alertes / métriques
     def overview(self, user, now=None):
+        """Adaptateur : état système agrégé, sans aucun secret."""
         return self._read(admin_overview, user,
                           app_version=self.app_version, now=now)
 
     def status(self, user, ollama_probe=None, bridge_probe=None, now=None):
+        """Adaptateur : page de statut interne, sondes injectables."""
         return self._read(internal_status, user,
                           ollama_probe=ollama_probe,
                           bridge_probe=bridge_probe, now=now)
 
     def alerts(self, user, now=None):
+        """Adaptateur : alertes proactives sur données réelles."""
         return self._read(proactive_alerts, user, now=now)
 
     def record_sample(self, user=None, now=None):
+        """Adaptateur : enregistre un échantillon de santé borné."""
         return self._write(record_health_sample, user, now=now)
 
     def health(self, user, limit=90):
+        """Adaptateur : historique des échantillons de santé."""
         return self._read(health_history, user, limit=limit)
 
     # rétention
     def retention_policies(self, user):
+        """Adaptateur : politiques de rétention par catégorie."""
         return self._read(list_retention_policies, user)
 
     def set_retention(self, user, category, days, action, enabled=True,
                       ip="", now=None):
+        """Adaptateur : crée ou met à jour une politique de rétention."""
         return self._write(set_retention_policy, user, category, days,
                            action, enabled=enabled, ip=ip, now=now)
 
     def preview_retention(self, user, category, now=None):
+        """Adaptateur : aperçu d'une rétention, sans rien appliquer."""
         return self._read(preview_retention, user, category, now=now)
 
     def apply_retention(self, user, category, dry_run=True,
                         confirm_purge=False, ip="", now=None):
+        """Adaptateur : applique une rétention (purge seulement confirmée)."""
         return self._write(apply_retention, user, category,
                            dry_run=dry_run, confirm_purge=confirm_purge,
                            ip=ip, now=now)
 
     # conformité
     def export_personal(self, user, target_id=None, ip="", now=None):
+        """Adaptateur : export des données personnelles d'un compte."""
         return self._write(export_personal_data, user, target_id,
                            ip=ip, now=now)
 
     def export_personal_json(self, user, target_id=None, ip="", now=None):
+        """Adaptateur : même export, sérialisé en JSON."""
         return self._write(export_personal_json, user, target_id,
                            ip=ip, now=now)
 
     def erasure_report(self, user, target_id=None, ip="", now=None):
+        """Adaptateur : rapport d'impact avant effacement, sans suppression."""
         return self._write(erasure_impact_report, user, target_id,
                            ip=ip, now=now)
 
     # maintenance
     def schedule_maintenance(self, user, starts_at, ends_at, message="",
                              ip="", now=None):
+        """Adaptateur : planifie une fenêtre de maintenance."""
         return self._write(schedule_maintenance, user, starts_at, ends_at,
                            message=message, ip=ip, now=now)
 
     def cancel_maintenance(self, user, window_id, ip="", now=None):
+        """Adaptateur : annule une fenêtre de maintenance."""
         return self._write(cancel_maintenance, user, window_id,
                            ip=ip, now=now)
 
     def maintenance_windows(self, user, now=None):
+        """Adaptateur : fenêtres de maintenance et leurs statuts."""
         return self._read(list_maintenance, user, now=now)
 
     def maintenance_gate(self, user, now=None):
+        """Adaptateur : dit si l'accès est bloqué par une maintenance en cours."""
         return self._read(maintenance_gate, user, now=now)
 
     # onboarding / mentions
     def onboarding(self, user):
+        """Adaptateur : état du parcours de démarrage de l'utilisateur."""
         return self._read(onboarding_state, user)
 
     def onboarding_start(self, user, restart=False, ip="", now=None):
+        """Adaptateur : démarre ou recommence le parcours de démarrage."""
         return self._write(onboarding_start, user, restart=restart,
                            ip=ip, now=now)
 
     def onboarding_advance(self, user, ip="", now=None):
+        """Adaptateur : passe à l'étape suivante du parcours."""
         return self._write(onboarding_advance, user, ip=ip, now=now)
 
     def onboarding_goto(self, user, step_index, ip="", now=None):
+        """Adaptateur : va à une étape précise du parcours."""
         return self._write(onboarding_goto, user, step_index,
                            ip=ip, now=now)
 
     def onboarding_abandon(self, user, ip="", now=None):
+        """Adaptateur : abandonne le parcours de démarrage."""
         return self._write(onboarding_abandon, user, ip=ip, now=now)
 
     def legal(self, user):
+        """Adaptateur : données de la page licences et mentions."""
         return legal_mentions(user)

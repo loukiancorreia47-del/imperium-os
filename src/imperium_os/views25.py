@@ -4,13 +4,18 @@ Globe impérial (canvas), chronologie des 150 règnes, cérémonie de
 nomination, documents officiels, vote mondial, coffre-fort, notifications,
 clés API, mode OVERDRIVE. JS/CSS/SVG inline uniquement, échappement
 systématique, aucune ressource externe.
+
+Même contrat que views.py : chaque fonction retourne le corps de page
+en HTML, les données sont fournies par l'appelant, tout est échappé
+par esc(). Le paramètre csrf est présent partout pour une signature
+uniforme, même sur les pages sans formulaire.
 """
 from __future__ import annotations
 
 import json
 
 from .hardening80 import safe_href80
-from .views import (CREST_SVG, _alert, _events_table, _options,
+from .views import (crest_svg, _alert, _events_table, _options,
                     _status_badge, esc, paginer, pagination_html, pct_class)
 
 GLOBE_JS = """
@@ -102,6 +107,8 @@ _DEPT_POSITIONS = [(48, 10), (35, -95), (-15, -55), (25, 78), (5, 22), (-28, 140
 
 
 def globe_page(user, departments, chancellor_name) -> str:
+    """Corps du globe impérial : marqueurs des départements sur un canvas, Grand
+    Chancelier et tableau des départements. Retourne du HTML."""
     markers = [{"nom": "Capitale — à définir", "lat": 47, "lon": 3,
                 "lien": "/departments", "couleur": "#ff5d6c"}]
     rows = ""
@@ -172,6 +179,8 @@ CHRONOLOGY_JS = """
 
 
 def chronology_page(user, reigns, csrf: str) -> str:
+    """Corps de la chronologie des 150 règnes : boutons par règne et panneau de détail
+    rempli côté client en textContent. Retourne du HTML."""
     items = ""
     for r in reigns:
         known = " known" if r["status"] == "VALIDÉ" else ""
@@ -202,6 +211,7 @@ def chronology_page(user, reigns, csrf: str) -> str:
 
 
 def reign_form(user, csrf: str, reign, error: str = "", statuses=()) -> str:
+    """Corps du formulaire de correction/validation d'un règne. Retourne du HTML."""
     return f"""
     <h1>{reign['number']}<sup>e</sup> <span class="gold">règne</span></h1>
     <p class="sub"><a href="/chronology">← Chronologie</a> · Correction et
@@ -225,6 +235,8 @@ def reign_form(user, csrf: str, reign, error: str = "", statuses=()) -> str:
 
 def nominations_page(user, csrf: str, departments, chancellor,
                      ranks=(), error: str = "", notice: str = "") -> str:
+    """Corps de la cérémonie de nomination : départements, Grand Chancelier et
+    formulaires de nomination. Retourne du HTML."""
     if chancellor:
         state = (f'<div class="alert ok">Grand Chancelier en fonction : '
                  f"<b>{esc(chancellor['name'])}</b>. Pour nommer un successeur, "
@@ -246,7 +258,7 @@ def nominations_page(user, csrf: str, departments, chancellor,
     {_alert(error)}{_alert(notice, 'ok')}{state}
     <div class="card">
       <div class="u-d-flex u-gap-1-4rem u-ai-center u-fw-wrap">
-        <div class="u-w-92px u-h-92px">{CREST_SVG}</div>
+        <div class="u-w-92px u-h-92px">{crest_svg()}</div>
         <p class="sub u-flex-1 u-minw-240px">« Nul ne peut prétendre à
         la fonction sans acte de nomination impérial. » La nomination relève de
         la seule décision de Sa Majesté.</p>
@@ -277,6 +289,8 @@ _KIND_LABELS = {"decret": "Décret impérial", "ordre": "Ordre impérial",
 
 def official_page(user, csrf: str, documents, error: str = "",
                   notice: str = "") -> str:
+    """Corps des documents officiels : liste et formulaire de création. Retourne du
+    HTML."""
     if documents:
         rows = "".join(
             f"<tr><td><code>{esc(d['number'])}</code></td>"
@@ -289,7 +303,7 @@ def official_page(user, csrf: str, documents, error: str = "",
                  f'<th>Date (UTC)</th></tr></thead><tbody>{rows}</tbody>'
                  f'</table></div>')
     else:
-        table = (f'<div class="empty" role="status">{CREST_SVG}<p>Aucun document officiel. '
+        table = (f'<div class="empty" role="status">{crest_svg()}<p>Aucun document officiel. '
                  f'Le premier décret attend votre signature.</p></div>')
     form = ""
     if user.can("official.manage"):
@@ -322,6 +336,8 @@ def official_page(user, csrf: str, documents, error: str = "",
 
 
 def official_detail(user, doc, csrf: str) -> str:
+    """Corps de la fiche d'un document officiel, avec liens vers la version imprimable
+    et le téléchargement. Retourne du HTML."""
     return f"""
     <div class="kicker">{esc(_KIND_LABELS.get(doc['kind'], doc['kind']))} ·
     {esc(doc['number'])}</div>
@@ -382,6 +398,8 @@ border-top:1px solid #cbbd8f;padding-top:1.1rem}}
 
 def polls_page(user, csrf: str, polls, error: str = "",
                notice: str = "") -> str:
+    """Corps du vote mondial : liste des scrutins et formulaire de création. Retourne
+    du HTML."""
     if polls:
         rows = "".join(
             f"<tr><td><a href=\"/polls/{p['id']}\"><b>{esc(p['question'])}</b></a></td>"
@@ -392,7 +410,7 @@ def polls_page(user, csrf: str, polls, error: str = "",
                  f'<th>État</th><th>Créé le (UTC)</th><th>Par</th></tr></thead>'
                  f'<tbody>{rows}</tbody></table></div>')
     else:
-        table = (f'<div class="empty" role="status">{CREST_SVG}<p>Aucun scrutin. Le vote '
+        table = (f'<div class="empty" role="status">{crest_svg()}<p>Aucun scrutin. Le vote '
                  f'mondial contraignant attend sa première question.</p></div>')
     form = ""
     if user.can("polls.manage"):
@@ -426,6 +444,8 @@ def polls_page(user, csrf: str, polls, error: str = "",
 
 def poll_detail(user, csrf: str, data: dict, error: str = "",
                 notice: str = "") -> str:
+    """Corps d'un scrutin : options, résultats en barres et vote ; data regroupe
+    scrutin, options et vote courant. Retourne du HTML."""
     poll, options, total = data["poll"], data["options"], data["total"]
     bars = ""
     for o in options:
@@ -478,6 +498,8 @@ def poll_detail(user, csrf: str, data: dict, error: str = "",
 
 def vault_page(user, csrf: str, is_setup: bool, unlocked: bool,
                documents=(), error: str = "", notice: str = "") -> str:
+    """Corps du coffre-fort : initialisation, déverrouillage ou liste des documents
+    chiffrés selon is_setup/unlocked. Retourne du HTML."""
     if not is_setup:
         content = f"""
     <div class="card">
@@ -528,7 +550,7 @@ def vault_page(user, csrf: str, is_setup: bool, unlocked: bool,
                      f'<th>Modifié le (UTC)</th><th></th></tr></thead>'
                      f'<tbody>{rows}</tbody></table></div>')
         else:
-            table = (f'<div class="empty" role="status">{CREST_SVG}<p>Coffre vide. '
+            table = (f'<div class="empty" role="status">{crest_svg()}<p>Coffre vide. '
                      f'Les secrets de l\'Empire attendent.</p></div>')
         content = f"""
     <p class="actions u-mb-1-2rem">
@@ -560,6 +582,8 @@ def vault_page(user, csrf: str, is_setup: bool, unlocked: bool,
 
 
 def vault_document_page(document: dict) -> str:
+    """Corps d'un document du coffre déchiffré en session (titre et contenu échappés).
+    Retourne du HTML."""
     return f"""
     <div class="kicker">Coffre-fort · document déchiffré en session</div>
     <h1>{esc(document['title'])}</h1>
@@ -570,6 +594,8 @@ def vault_document_page(document: dict) -> str:
 
 def notifications_page(user, csrf: str, notifications,
                        page: int = 1, par_page: int = 50) -> str:
+    """Corps des notifications paginées ; seuls les liens internes validés deviennent
+    cliquables. Retourne du HTML."""
     notifications, page, total_pages, _total = paginer(
         notifications, page, par_page)
     if notifications:
@@ -597,7 +623,7 @@ def notifications_page(user, csrf: str, notifications,
                  f'<th>Notification</th><th>Type</th><th></th></tr></thead>'
                  f'<tbody>{rows}</tbody></table></div>')
     else:
-        table = (f'<div class="empty" role="status">{CREST_SVG}<p>Aucune notification. '
+        table = (f'<div class="empty" role="status">{crest_svg()}<p>Aucune notification. '
                  f'L\'Empire est calme.</p></div>')
     return f"""
     <div class="kicker">Alertes et événements</div>
@@ -625,6 +651,8 @@ def notifications_page(user, csrf: str, notifications,
 
 def api_keys_page(user, csrf: str, keys, error: str = "", notice: str = "",
                   new_key: dict | None = None) -> str:
+    """Corps des clés API : liste, création, révocation ; new_key n'est affichée qu'une
+    fois, à la création. Retourne du HTML."""
     created = ""
     if new_key:
         created = f"""
@@ -655,7 +683,7 @@ def api_keys_page(user, csrf: str, keys, error: str = "", notice: str = "",
                  f'<th>Dernier usage</th><th></th></tr></thead>'
                  f'<tbody>{rows}</tbody></table></div>')
     else:
-        table = (f'<div class="empty" role="status">{CREST_SVG}<p>Aucune clé API. NOVA OS '
+        table = (f'<div class="empty" role="status">{crest_svg()}<p>Aucune clé API. NOVA OS '
                  f'attend son laissez-passer.</p></div>')
     return f"""
     <div class="kicker">Réservé à l'EMPEREUR</div>
@@ -701,6 +729,8 @@ En-tête : Authorization: Bearer &lt;votre clé&gt;</pre>
 def overdrive_page(user, csrf: str, sessions, events, stats: dict,
                    schema_version: int, db_size: int,
                    error: str = "", notice: str = "") -> str:
+    """Corps du mode OVERDRIVE : sessions, événements et statistiques système. Retourne
+    du HTML."""
     rows = ""
     for s in sessions:
         rows += (f"<tr><td><b>{esc(s['username'])}</b></td>"
@@ -769,8 +799,9 @@ def overdrive_page(user, csrf: str, sessions, events, stats: dict,
 
 
 def offline_page() -> str:
+    """Corps de la page hors-ligne servie sans connexion. Retourne du HTML."""
     return f"""
-    <div class="empty u-mt-3rem">{CREST_SVG}
+    <div class="empty u-mt-3rem">{crest_svg()}
       <h1>Hors <span class="gold">ligne</span></h1>
       <p class="sub u-m-1rem-auto">IMPERIUM OS est injoignable pour
       le moment. 7874 conserve les archives ; reconnectez-vous à votre machine

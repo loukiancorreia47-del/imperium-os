@@ -1,5 +1,10 @@
 """IMPERIUM OS V8 (domaine A) — restes V7.5 / cœur de données.
 
+En résumé, pour un lecteur non technique : ce fichier protège
+et organise les données sensibles (archives chiffrées,
+métadonnées de fichiers chiffrées, recherche, journal des
+changements, délégations, configuration du mur, graphiques).
+
 Module autonome et testable, bibliothèque standard uniquement. Le
 coordinateur branche (routes, menus, fusion des permissions) ; aucun
 fichier existant n'est modifié par ce module. Conventions reprises :
@@ -67,6 +72,7 @@ import functools
 import hashlib
 import io
 import json
+import math
 import re
 import sqlite3
 import zipfile
@@ -290,11 +296,17 @@ def _clean(value, limit=500):
 
 
 def _bounded_int(value, default, low, high):
+    """Entier borné sans lever : valeur illisible -> ``default``.
+
+    POURQUOI booléen et infini rejetés : ``True`` vaudrait 1 et
+    ``int(float("inf"))`` lève OverflowError ; ni l'un ni l'autre
+    n'est un nombre saisi par l'utilisateur.
+    """
     if isinstance(value, bool):
         return default
     try:
         return max(low, min(high, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -361,6 +373,9 @@ def _cold_plain_zip(conn, user, tables, now=None):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for table in tables:
+            # POURQUOI liste fermée : un nom de table ne peut pas
+            # être un paramètre SQL « ? » ; seuls les noms connus
+            # de COLD_TABLES80 sont donc interpolés ci-dessous.
             if table not in COLD_TABLES80 or not _table_exists(conn,
                                                                table):
                 continue
@@ -668,6 +683,7 @@ def index_document(conn, source_type, source_id, title, body="",
 
 
 def remove_document(conn, source_type, source_id):
+    """Retire un document de l'index de recherche ; retourne les lignes ôtées."""
     ensure_schema(conn)
     doc_key, _, _ = _doc_key(source_type, source_id)
     _exec(conn, "DELETE FROM v80_search_terms WHERE doc_key = ?",
@@ -698,6 +714,7 @@ def rebuild_index(conn, documents, now=None):
 
 
 def index_stats(conn):
+    """État de l'index de recherche : documents et termes, par source."""
     if not _table_exists(conn, "v80_search_docs"):
         return {"index_ready": False, "documents": 0, "terms": 0,
                 "by_source": {}}
@@ -1006,6 +1023,7 @@ class ChangeRecorder:
 
     def record(self, action, object_type, object_id, before=None,
                after=None, now=None):
+        """Journalise un changement avant/après via record_change80."""
         return record_change80(self.conn, self.actor, action,
                                object_type, object_id, before, after,
                                ip=self.ip, now=now)
@@ -1015,8 +1033,10 @@ class ChangeRecorder:
         ``(résultat, avant, après)`` ; le journal est écrit après
         succès seulement, le résultat seul est rendu à l'appelant."""
         def decorator(func):
+            """Enveloppe la fonction pour journaliser après son succès."""
             @functools.wraps(func)
             def wrapper(*args, **kwargs):
+                """Exécute, journalise le changement, puis rend le seul résultat."""
                 result, before, after = func(*args, **kwargs)
                 self.record(action, object_type, object_id_of(result),
                             before, after)
@@ -1080,12 +1100,14 @@ def create_delegation80(conn, user, grantee_id, permissions, hours,
         raise V80Error("Vous ne pouvez déléguer que des permissions "
                        "que votre rôle détient déjà (aucune élévation, "
                        f"aucune chaîne) : {', '.join(excess)}")
-    if isinstance(hours, bool):
+    if isinstance(hours, bool) or isinstance(starts_in_hours, bool):
         raise V80Error("Durée invalide (en heures).")
     try:
         hours = int(hours)
         starts_in_hours = int(starts_in_hours or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # POURQUOI OverflowError : int(infini) ne doit pas fuir en
+        # erreur 500, la durée invalide est une erreur métier.
         raise V80Error("Durée invalide (en heures).") from None
     if not 1 <= hours <= MAX_DELEGATION_HOURS80:
         raise V80Error("Durée bornée : de 1 heure à "
@@ -1192,6 +1214,7 @@ def can80(conn, user, permission, now=None):
 
 
 def list_delegations80(conn, user, limit=100, now=None):
+    """Délégations V8 visibles : toutes pour l'EMPEREUR, sinon les siennes."""
     _require_active(user)
     ensure_schema(conn)
     if getattr(user, "role", "") == "EMPEREUR":
@@ -1206,6 +1229,7 @@ def list_delegations80(conn, user, limit=100, now=None):
 
 
 def revoke_delegation80(conn, user, delegation_id, ip="", now=None):
+    """Révoque une délégation V8 (délégant ou EMPEREUR), journalisé."""
     _require_active(user)
     ensure_schema(conn)
     row = _delegation_row80(
@@ -1388,6 +1412,7 @@ def set_wall_config(conn, user, raw, ip="", now=None):
 
 
 def reset_wall_config(conn, user, ip="", now=None):
+    """Efface la configuration murale personnelle (retour aux défauts)."""
     _require_active(user)
     ensure_schema(conn)
     before = get_wall_config(conn, user)
@@ -1438,7 +1463,11 @@ def daily_series(counts_by_day, days=30, end=None):
         not isinstance(end, datetime) else _moment(end).date()
     dates = [end_day - timedelta(days=days - 1 - i) for i in range(days)]
     counts = counts_by_day if isinstance(counts_by_day, dict) else {}
-    data = [int(counts.get(d.isoformat(), 0) or 0) for d in dates]
+    # POURQUOI _bounded_int : un compteur sale (texte, infini,
+    # booléen) vaut 0 plutôt que de planter le graphique ; les
+    # compteurs réels viennent de COUNT(*) et restent inchangés.
+    data = [_bounded_int(counts.get(d.isoformat(), 0), 0,
+                         -10 ** 12, 10 ** 12) for d in dates]
     return {"dates": [d.isoformat() for d in dates],
             "labels": [d.strftime("%d/%m") for d in dates],
             "data": data, "total": sum(data),
@@ -1450,11 +1479,25 @@ def chart_payload(labels, datasets):
     ``{labels, datasets:[{label, data, total, max}], max, total}``.
     Les séries sont alignées sur ``labels`` (tronquées/complétées)."""
     labels = [str(label)[:40] for label in (labels or ())][:366]
+    def chart_value(value):
+        """Nombre fini pour graphique, sinon 0 (voir ci-dessous)."""
+        # POURQUOI fini exigé : infini/NaN produiraient un JSON
+        # invalide (Infinity/NaN) alors que le contrat annonce une
+        # structure JSON-sérialisable ; ils valent 0, comme les
+        # valeurs non numériques, les booléens et les entiers trop
+        # grands pour un flottant.
+        if not isinstance(value, (int, float)) \
+                or isinstance(value, bool):
+            return 0
+        try:
+            number = float(value)
+        except OverflowError:
+            return 0
+        return number if math.isfinite(number) else 0
+
     clean = []
     for dataset in datasets or ():
-        data = [float(v) if isinstance(v, (int, float))
-                and not isinstance(v, bool) else 0
-                for v in (dataset.get("data") or ())]
+        data = [chart_value(v) for v in (dataset.get("data") or ())]
         data = (data + [0] * len(labels))[:len(labels)]
         data = [int(v) if float(v).is_integer() else v for v in data]
         clean.append({"label": _clean(dataset.get("label"), 80),
@@ -1467,6 +1510,10 @@ def chart_payload(labels, datasets):
 
 def _counts_by_day(conn, table, date_column, days, where="", params=(),
                    now=None):
+    # POURQUOI interpolation : table/colonne/condition sont des
+    # constantes internes des trois appels ci-dessous (un
+    # identifiant SQL ne peut pas être un paramètre « ? ») ; les
+    # valeurs passent toujours par ``params``.
     if not _table_exists(conn, table):
         return {}
     since = (_moment(now).date() - timedelta(days=days - 1)).isoformat()

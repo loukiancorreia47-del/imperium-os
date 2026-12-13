@@ -100,10 +100,12 @@ def register(app):
 
 
 def get_service(app):
+    """Service V7 de l'application, créé au premier accès si besoin."""
     return register(app)
 
 
 def can70(user, permission):
+    """Vrai si le compte actif a la permission (rôle fusionné ou table V7)."""
     if user is None or not getattr(user, "is_active", False):
         return False
     if user.can(permission):
@@ -113,8 +115,8 @@ def can70(user, permission):
 
 def _notice_error(query):
     query = query or {}
-    return (str(query.get("notice", ""))[:300],
-            str(query.get("erreur", ""))[:300])
+    return (str(query.get("notice") or "")[:300],
+            str(query.get("erreur") or "")[:300])
 
 
 def _redirect(handler, path, notice="", error=""):
@@ -137,6 +139,8 @@ def _send_download(handler, content, content_type, filename):
 
 
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    """Routes GET /v70/* : True si traitée, False sinon (permission
+    revérifiée)."""
     archive_match = _ARCHIVE_RE.match(path)
     permission = _GET_PERMISSION.get(path)
     if archive_match:
@@ -251,6 +255,8 @@ def _rule_spec_from_form(form):
 
 
 def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
+    """Routes POST /v70/* (CSRF déjà vérifié) : True si traitée, False sinon.
+    Routes POST /v70/* (CSRF déjà vérifié) : True si traitée, False sinon."""
     if path not in _POST_PERMISSION:
         return False
     if not can70(user, _POST_PERMISSION[path]):

@@ -2,9 +2,12 @@
 triables, vues enregistrées, import guidé, corbeille unifiée,
 notifications temps réel.
 
-Même contrat que views55 : corps de page HTML, layout par web.py,
-échappement systématique via esc(), aucune ressource externe, labels
-associés (for/id) côté serveur, états vides explicites.
+Même contrat que views55 : corps de page HTML retourné en chaîne,
+layout par web.py, données fournies par l'appelant, échappement
+systématique via esc(), aucune ressource externe, labels associés
+(for/id) côté serveur, états vides explicites. Le paramètre csrf est
+présent partout pour une signature uniforme, même sans formulaire.
+Les liens d'objets sont filtrés par safe_href80 avant d'être cliquables.
 """
 from __future__ import annotations
 
@@ -12,10 +15,12 @@ from urllib.parse import urlencode
 
 from .empire60 import (COMMENT_KINDS, FAVORITE_KINDS, KIND_LABELS,
                        LIST_MODULES)
+from .hardening80 import safe_href80
 from .views import esc, indent_class
 
 
 def _alerts(notice="", error=""):
+    """Alertes erreur/notice avec rôle ARIA adapté."""
     html = ""
     if error:
         html += f'<div class="alert err" role="alert">{esc(error)}</div>'
@@ -25,21 +30,25 @@ def _alerts(notice="", error=""):
 
 
 def _csrf(csrf):
+    """Champ caché portant le jeton CSRF du formulaire."""
     return f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
 
 
 def _head(kicker, title, sub, notice="", error=""):
+    """En-tête de page : surtitre, titre, sous-titre échappés, puis alertes."""
     return (f'<div class="kicker">{esc(kicker)}</div><h1>{esc(title)}</h1>'
             f'<p class="sub">{esc(sub)}</p>' + _alerts(notice, error))
 
 
 def _options(values, current=""):
+    """Options d'un select, valeur courante marquée selected."""
     return "".join(
         f'<option value="{esc(v)}"{" selected" if v == current else ""}>'
         f'{esc(v)}</option>' for v in values)
 
 
 def _badge(text):
+    """Badge coloré selon le texte du statut ; texte échappé."""
     cls = {"VALIDÉ": "on", "EN COURS": "info", "PROPOSÉ": "warn",
            "À VÉRIFIER": "warn", "ARCHIVÉ": "muted-b", "Actif": "on",
            "Suspendu": "err-b", "Terminée": "on", "À faire": "info",
@@ -51,10 +60,12 @@ def _badge(text):
 
 
 def _empty(text):
+    """État vide simple, texte échappé."""
     return f'<p class="empty">{esc(text)}</p>'
 
 
 def _pagination(base_path, paging, params=None):
+    """Liens de pagination d'une liste ; paging porte page, pages et total."""
     params = {k: v for k, v in dict(params or {}).items() if v != ""}
     if paging["pages"] <= 1:
         return (f'<p class="muted">{paging["total"]} élément(s).</p>'
@@ -74,7 +85,8 @@ def _pagination(base_path, paging, params=None):
             + " ".join(links) + "</nav>")
 
 
-def _fav_form(csrf, kind, ref_id, is_favorite, label=None, suffix=""):
+def _fav_form(csrf, kind, ref_id, is_favorite, label=None):
+    """Bouton favori (ajouter/retirer) en formulaire POST avec jeton CSRF."""
     text = label or ("Retirer des favoris" if is_favorite
                      else "Ajouter aux favoris")
     return (f'<form method="post" action="/v60/favoris/basculer" '
@@ -120,6 +132,8 @@ def fiche_actions_html(csrf, kind, ref_id, state):
 # --------------------------------------------------------------------- hub
 def hub_page(user, csrf, summary, can_import, can_trash, notice="",
              error=""):
+    """Corps du Centre V6.0 : cartes favoris, listes, notifications, et
+    import/corbeille selon les permissions. Retourne du HTML."""
     cards = [
         ("/v60/favoris", "Vos favoris et épingles",
          f"{summary['favoris']} favori(s), {summary['epingles']} "
@@ -161,6 +175,8 @@ def hub_page(user, csrf, summary, can_import, can_trash, notice="",
 # ------------------------------------------------------------------ favoris
 def favorites_page(user, csrf, items, pages, kind="", q="",
                    notice="", error=""):
+    """Corps des favoris et épingles du compte, plus les pages épinglables ; kind/q
+    sont les filtres courants. Retourne du HTML."""
     body = _head(
         "V6.0 · Favoris", "Vos favoris et épingles",
         "Vos éléments épinglés d'abord, dans votre ordre. Les titres "
@@ -187,8 +203,12 @@ def favorites_page(user, csrf, items, pages, kind="", q="",
                  '<th>Ajouté le</th><th>Actions</th></tr></thead>'
                  '<tbody>')
         for item in items:
-            title = (f'<a href="{esc(item["link"])}">'
-                     f'{esc(item["title"])}</a>' if item["available"]
+            # Lien filtré en plus d'être échappé : esc() seul laisserait
+            # passer javascript:/data: si la donnée était forgée.
+            lien = safe_href80(item["link"] or "")
+            title = (f'<a href="{esc(lien)}">'
+                     f'{esc(item["title"])}</a>'
+                     if item["available"] and lien
                      else esc(item["title"]))
             pin_label = "Désépingler" if item["pinned"] else "Épingler"
             body += (
@@ -226,7 +246,7 @@ def favorites_page(user, csrf, items, pages, kind="", q="",
              '<div class="table-wrap"><table><tbody>')
     for page in pages:
         body += (
-            f'<tr><td><a href="{esc(page["path"])}">'
+            f'<tr><td><a href="{esc(safe_href80(page["path"] or "") or "#")}">'
             f'{esc(page["label"])}</a></td><td>'
             + _fav_form(csrf, "page", page["path"], page["favorite"])
             + '</td></tr>')
@@ -236,6 +256,7 @@ def favorites_page(user, csrf, items, pages, kind="", q="",
 
 # --------------------------------------------------------------- fiche objet
 def _comment_html(user, csrf, comment, kind, ref_id):
+    """Un commentaire de fiche, indenté selon sa profondeur, actions selon l'auteur."""
     indent = comment["depth"] * 1.5
     if comment["deleted"]:
         content = ('<p class="muted"><em>Commentaire supprimé'
@@ -291,6 +312,8 @@ _BODY_FIELDS = ("body", "content", "notes", "description")
 
 
 def object_page(user, csrf, detail, notice="", error=""):
+    """Corps de la fiche d'un objet : détails, discussion commentée et historique
+    d'activité ; detail porte tout l'objet. Retourne du HTML."""
     kind, ref_id = detail["kind"], detail["id"]
     favorite = detail["favorite"]
     body = _head(
@@ -372,6 +395,8 @@ def object_page(user, csrf, detail, notice="", error=""):
 
 # -------------------------------------------------------------------- listes
 def list_page(user, csrf, listing, saved_views, notice="", error=""):
+    """Corps d'une liste triable côté serveur : tri, filtre, pagination et vues
+    enregistrées ; listing porte la page de résultats. Retourne du HTML."""
     module = listing["module"]
     params = listing["params"]
     base = f"/v60/listes/{module}"
@@ -443,13 +468,14 @@ def list_page(user, csrf, listing, saved_views, notice="", error=""):
              f'<thead><tr>{headers}</tr></thead><tbody>')
     for item in listing["items"]:
         cells = ""
+        lien = safe_href80(item.get("link") or "")
         for index, (key, _label) in enumerate(listing["columns"]):
             value = item.get(key)
             text = "" if value is None else str(value)
             if key == "status" and text:
                 cells += f"<td>{_badge(text)}</td>"
-            elif index == 0 and item.get("link"):
-                cells += (f'<td><a href="{esc(item["link"])}">'
+            elif index == 0 and lien:
+                cells += (f'<td><a href="{esc(lien)}">'
                           f'{esc(text)}</a></td>')
             else:
                 cells += f"<td>{esc(text)}</td>"
@@ -471,6 +497,7 @@ def list_page(user, csrf, listing, saved_views, notice="", error=""):
 
 
 def saved_views_page(user, csrf, views, notice="", error=""):
+    """Corps de gestion des vues enregistrées du compte. Retourne du HTML."""
     body = _head(
         "V6.0 · Vues enregistrées", "Vos vues et filtres persistants",
         "Chaque vue réapplique son filtre, son tri et son sens sur la "
@@ -505,6 +532,8 @@ def saved_views_page(user, csrf, views, notice="", error=""):
 
 # -------------------------------------------------------------------- import
 def import_page(user, csrf, targets, sessions, notice="", error=""):
+    """Corps de l'import guidé : cibles d'import et sessions récentes. Retourne du
+    HTML."""
     body = _head(
         "V6.0 · Import guidé", "Import CSV / JSON avec aperçu",
         "Déposez vos données, vérifiez la correspondance de colonnes "
@@ -574,6 +603,8 @@ def import_page(user, csrf, targets, sessions, notice="", error=""):
 
 
 def import_preview_page(user, csrf, preview, notice="", error=""):
+    """Corps de l'aperçu d'import : correspondance de colonnes et validation ligne par
+    ligne avant confirmation. Retourne du HTML."""
     report = preview["report"]
     body = _head(
         "V6.0 · Aperçu d'import",
@@ -658,6 +689,8 @@ def import_preview_page(user, csrf, preview, notice="", error=""):
 
 # ----------------------------------------------------------------- corbeille
 def trash_page(user, csrf, trash, notice="", error=""):
+    """Corps de la corbeille globale unifiée : éléments restaurables, filtrables et
+    triables. Retourne du HTML."""
     body = _head(
         "V6.0 · Corbeille unifiée", "Corbeille globale",
         "Tous les éléments supprimés récupérables, quelle que soit "
@@ -762,6 +795,8 @@ def trash_page(user, csrf, trash, notice="", error=""):
 
 # -------------------------------------------------------------- notifications
 def notifications_page(user, csrf, state, notice="", error=""):
+    """Corps des notifications temps réel : état du flux et dernières notifications.
+    Retourne du HTML."""
     body = _head(
         "V6.0 · Temps réel", "Notifications en direct",
         "Flux SSE authentifié (/events/stream) : les nouvelles "

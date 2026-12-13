@@ -18,12 +18,13 @@ from . import views, views30
 from .empire30 import V3Error
 from .identity import IdentityError
 from .hardening60 import host_allowed
-from .qr_webauthn import (b64url_decode, b64url_encode, qr_svg,
+from .qr_webauthn import (b64url_encode, qr_svg,
                           validate_expected_origin, verify_assertion,
                           verify_registration)
 from .security import hash_token
 
-# chemin -> (permission de lecture, constructeur de données)
+# Données de chaque page V3.0 ; la permission est vérifiée dans le
+# service (IdentityError = page refusée côté handle_get).
 def _data_for(app, user, path, query, handler):
     v3 = app.v3
     if path == "/memory":
@@ -87,6 +88,8 @@ def _data_for(app, user, path, query, handler):
 
 
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    """Routes GET V3.0 : True si traitée, False si ce n'est pas une route V3.0.
+    Routes GET V3.0 : True si traitée, False si ce n'est pas une route V3.0."""
     if path.startswith("/remote/file/"):
         try:
             row = app.v3.shared_file_get(user, int(path.rsplit("/", 1)[1]))
@@ -133,12 +136,18 @@ def _render(app, handler, user, csrf, path, notice="", error="",
 def parse_multipart(handler) -> tuple[dict, dict]:
     """Parse multipart/form-data minimal (champs + un fichier)."""
     content_type = handler.headers.get("Content-Type", "")
-    m = re.search(r"boundary=(.+)$", content_type)
+    # Le boundary s'arrête au premier « ; » (paramètres suivants ignorés).
+    m = re.search(r"boundary=([^;]+)", content_type)
     try:
         length = int(handler.headers.get("Content-Length") or 0)
     except (TypeError, ValueError):
+        handler.close_connection = True  # corps illisible, non consommé
         return {}, {}
     if not m or length <= 0 or length > 10 * 1024 * 1024:
+        if length > 0:
+            # Corps non consommé : fermer plutôt que laisser le
+            # keep-alive relire ces octets comme une nouvelle requête.
+            handler.close_connection = True
         return {}, {}
     boundary = m.group(1).strip().strip('"').encode()
     raw = handler.rfile.read(length)
@@ -154,13 +163,14 @@ def parse_multipart(handler) -> tuple[dict, dict]:
         name_m = re.search(rb'name="([^"]+)"', head)
         if not name_m:
             continue
-        name = name_m.group(1).decode()
+        name = name_m.group(1).decode("utf-8", "replace")
         file_m = re.search(rb'filename="([^"]*)"', head)
         if file_m and file_m.group(1):
             type_m = re.search(rb"Content-Type:\s*([^\r\n]+)", head)
             files[name] = {
                 "filename": file_m.group(1).decode("utf-8", "replace"),
-                "content_type": type_m.group(1).decode() if type_m
+                "content_type": type_m.group(1).decode("utf-8", "replace")
+                if type_m
                 else "application/octet-stream",
                 "data": body}
         else:
@@ -169,6 +179,7 @@ def parse_multipart(handler) -> tuple[dict, dict]:
 
 
 def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
+    """Routes POST V3.0 (CSRF déjà vérifié) : True si traitée, False sinon."""
     files = files or {}
     v3, ip = app.v3, handler.ip
     f = form.get
@@ -309,8 +320,12 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
             _render(app, handler, user, csrf, "/territories",
                     notice="Territoire retiré.")
         elif path == "/economy/account":
+            # Solde validé avant création : un solde illisible ne doit
+            # pas laisser un compte créé derrière l'erreur affichée.
+            balance = (float(f("balance").replace(",", "."))
+                       if f("balance") else 0)
             aid = v3.economy_account(user, f("name", ""), f("kind", "Budget"), ip)
-            if f("balance") and float(f("balance").replace(",", ".")) != 0:
+            if balance != 0:
                 v3.economy_entry(user, aid, "Solde initial", f("balance"), ip)
             _render(app, handler, user, csrf, "/economy", notice="Compte créé.")
         elif path == "/economy/entry":
@@ -405,14 +420,16 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
         elif path == "/settings/models":
             if not user.can("settings.manage"):
                 handler.forbidden(user); return True
-            import re as _re
-            model_re = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-:/]{0,79}$")
+            model_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-:/]{0,79}$")
+            # Tout valider avant d'écrire : sinon un champ invalide
+            # laissait les précédents déjà enregistrés malgré l'erreur.
+            pending = []
             for key in ("ollama_model_fast", "ollama_model_write",
                         "ollama_model_vision"):
                 value = f(key, "").strip()
                 if value and not model_re.match(value):
                     raise V3Error(f"Nom de modèle invalide : {value}")
-                v3.set_setting(user, key, value)
+                pending.append((key, value))
             timeout_value = f("ollama_timeout", "").strip()
             if timeout_value:
                 try:
@@ -421,7 +438,9 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
                     raise V3Error("Délai Ollama invalide (secondes).")
                 if not 30 <= seconds <= 1800:
                     raise V3Error("Délai Ollama : 30 à 1800 secondes.")
-                v3.set_setting(user, "ollama_timeout", str(seconds))
+                pending.append(("ollama_timeout", str(seconds)))
+            for key, value in pending:
+                v3.set_setting(user, key, value)
             handler.redirect("/settings")
         # -- Télécommande -------------------------------------------------------------
         elif path == "/remote/clipboard":
@@ -507,6 +526,8 @@ def _challenge(app, handler, purpose: str, user_id=None) -> str:
 
 
 class _SystemActor:
+    """Acteur interne pour écrire les défis WebAuthn sans compte utilisateur.
+    Acteur interne pour écrire les défis WebAuthn sans compte utilisateur."""
     username = "systeme"
 
 

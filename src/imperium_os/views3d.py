@@ -31,6 +31,8 @@ Repli et accessibilité, sur chaque scène :
   points ≤ 150, étiquettes ≤ 24), DPR ≤ 2, boucle
   ``requestAnimationFrame`` suspendue hors écran (IntersectionObserver)
   et onglet caché (visibilitychange), bouton Pause.
+
+En clair : l'Empire en trois dimensions, toujours doublé d'une liste texte complète et honnête.
 """
 from __future__ import annotations
 
@@ -227,6 +229,7 @@ def _scene(scene, data, items, aria_label, hint, throne_controls=False,
 
 
 def hub_page(user, csrf, summary, notice="", error=""):
+    """Page d'accueil 3D : cartes vers chaque scène, compteurs réels."""
     cards = "".join(
         f'<article class="card"><h2><a href="{esc(path)}">{esc(label)}</a>'
         f'</h2><p>{esc(detail)}</p></article>'
@@ -250,6 +253,7 @@ def hub_page(user, csrf, summary, notice="", error=""):
 
 
 def globe_page(user, csrf, data, notice="", error=""):
+    """Globe impérial 3D : départements et territoires en marqueurs."""
     items = [{
         "id": m["id"], "label": m["label"], "status": m.get("status", ""),
         "href": m.get("href", ""),
@@ -281,6 +285,7 @@ def globe_page(user, csrf, data, notice="", error=""):
 
 
 def hierarchy_page(user, csrf, data, notice="", error=""):
+    """Hiérarchie impériale en graphe 3D, du sommet aux départements."""
     items = [{"id": n["id"], "label": n["label"],
               "status": n.get("status", ""), "detail": n.get("detail", ""),
               "href": n.get("href", "")}
@@ -303,6 +308,7 @@ def hierarchy_page(user, csrf, data, notice="", error=""):
 
 
 def reigns_page(user, csrf, data, notice="", error=""):
+    """Les 150 règnes en hélice 3D, validés en or, inconnus en gris-bleu."""
     counts = data.get("counts", {})
     items = [{
         "id": p["id"],
@@ -329,6 +335,7 @@ def reigns_page(user, csrf, data, notice="", error=""):
 
 
 def relief_page(user, csrf, data, notice="", error=""):
+    """Relief d'activité réelle et territoires symboliques à hauteur neutre."""
     items = []
     for b in data.get("bars", []):
         if b.get("group") == "territoire":
@@ -383,6 +390,7 @@ def relief_page(user, csrf, data, notice="", error=""):
 
 
 def tour_page(user, csrf, data, notice="", error=""):
+    """Visite guidée en étapes, sans avancement automatique imposé."""
     steps = data.get("steps", [])
     items = [{
         "id": step["id"],
@@ -415,6 +423,7 @@ def tour_page(user, csrf, data, notice="", error=""):
 
 
 def data_page(user, csrf, data, notice="", error=""):
+    """Données réelles en barres 3D : économie, maintenance, activité."""
     sections = data.get("sections", {})
     items = [{
         "id": b["id"], "label": b["label"], "status": b.get("status", ""),
@@ -469,6 +478,7 @@ def data_page(user, csrf, data, notice="", error=""):
 
 
 def throne_page(user, csrf, data, notice="", error=""):
+    """Salle du trône navigable, décor symbolique et écrans réels."""
     items = [{"id": s["id"], "label": s["label"], "status": "Écran réel",
               "detail": s.get("detail", ""), "href": s.get("href", "")}
              for s in data.get("screens", [])]
@@ -812,7 +822,12 @@ _JS3D = r"""
     panelStatus.textContent = found.status || "";
     panelDetail.textContent = found.detail || "";
     if (panelLink) {
-      if (found.href) {
+      // Même liste blanche que la liste texte serveur : le JSON
+      // peut contenir un href à schéma dangereux si la donnée est sale,
+      // esc() côté serveur ne le neutralise pas dans le DOM.
+      if (found.href && found.href.charAt(0) === "/" &&
+          found.href.charAt(1) !== "/" &&
+          found.href.charAt(1) !== "\\") {
         panelLink.href = found.href;
         panelLink.textContent = found.href.indexOf("/3d") === 0 ?
           "Ouvrir cette vue 3D" : "Ouvrir la fiche correspondante";

@@ -2,8 +2,8 @@
 
 Contenu embarqué (aucune ressource externe, aucun appel réseau) décrivant
 uniquement les modules et routes réellement présents dans le code
-(``web.py``, ``web30.py``, ``web50.py``, ``web55.py`` vérifiés avant
-rédaction). Chaque sujet donne la route du module, un résumé en français
+(routes de web.py et des générations web30…web80/web3d, sujets V7.5/V8
+repris de web75/web80). Chaque sujet donne la route du module, un résumé en français
 simple, un pas à pas et, quand c'est utile, la limite honnête.
 
 Deux aides coexistent, sans doublon de rôle :
@@ -804,10 +804,12 @@ def search(query: str):
 
 
 def get_topic(topic_id: str):
+    """Sujet du guide par identifiant, ou None s'il n'existe pas."""
     return TOPICS_BY_ID.get(str(topic_id or "")[:80])
 
 
 def esc(value) -> str:
+    """Échappe un texte pour l'afficher sans risque dans le HTML."""
     return html.escape("" if value is None else str(value), quote=True)
 
 

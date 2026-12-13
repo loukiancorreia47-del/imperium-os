@@ -24,7 +24,6 @@ import re
 import unicodedata
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
 
 from .db import Database, iso, utcnow
 from .hardening55 import HardeningError, validate_model_name, validate_ollama_url
@@ -209,6 +208,8 @@ class AssistantService:
 
     # -- réglages (EMPEREUR) ---------------------------------------------------
     def settings(self) -> dict:
+        """Réglages Ollama relus et revalidés (URL, modèle, délai, dernière
+        erreur)."""
         rows = self.db.query(
             "SELECT key, value FROM settings WHERE key LIKE 'ollama_%'")
         values = {r["key"]: r["value"] for r in rows}
@@ -237,6 +238,7 @@ class AssistantService:
 
     def update_settings(self, actor: User, ollama_url: str, ollama_model: str,
                         ip: str = "") -> dict:
+        """Enregistre URL et modèle Ollama après validation (EMPEREUR seul)."""
         if not actor.can("settings.manage"):
             raise AssistantError(
                 "Seul l'EMPEREUR peut modifier les paramètres de la liaison.")
@@ -268,6 +270,8 @@ class AssistantService:
     def _opener():
         class _NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
+                """Refuse toute redirection HTTP vers Ollama (anti-
+                détournement)."""
                 return None
         return urllib.request.build_opener(_NoRedirect())
 
@@ -386,6 +390,8 @@ class AssistantService:
 
     # -- historique -------------------------------------------------------------
     def history(self, user: User, limit: int = 100) -> list:
+        """Derniers messages du compte, du plus ancien au plus récent (borné).
+        Derniers messages du compte, du plus ancien au plus récent (borné)."""
         if not user.can("chat.view"):
             raise AssistantError("Votre rôle ne vous autorise pas cette conversation.")
         try:
@@ -398,6 +404,7 @@ class AssistantService:
         return list(reversed(rows))
 
     def clear_history(self, user: User, ip: str = "") -> int:
+        """Efface l'historique du compte et retourne le nombre de messages."""
         if not user.can("chat.view"):
             raise AssistantError("Votre rôle ne vous autorise pas cette conversation.")
         row = self.db.query_one(
@@ -425,6 +432,7 @@ class AssistantService:
         return config["ollama_model"]
 
     def chat_timeout(self) -> float:
+        """Délai de génération en secondes, borné entre 30 et 1800."""
         try:
             return max(30.0, min(1800.0,
                                  float(self.settings()["ollama_timeout"])))
@@ -559,6 +567,8 @@ class AssistantService:
     def ask(self, user: User, message: str, stats: dict | None = None,
             ip: str = "", knowledge: str = "",
             sources: list | None = None) -> dict:
+        """Question à 7874, une seule génération à la fois par compte (voir
+        _ask)."""
         try:
             with self._chat_gate.slot(user.id):
                 return self._ask(user, message, stats, ip, knowledge,
@@ -638,6 +648,7 @@ class AssistantService:
     def ask_stream(self, user: User, message: str, stats: dict | None = None,
                    ip: str = "", knowledge: str = "",
                    sources: list | None = None):
+        """Question à 7874 en flux de fragments, une génération par compte."""
         try:
             with self._chat_gate.slot(user.id):
                 yield from self._ask_stream(user, message, stats, ip,
@@ -727,6 +738,8 @@ class AssistantService:
     # -- repli système (sans IA, et il le dit) -------------------------------------
     def fallback_reply(self, user: User, message: str,
                        stats: dict | None = None) -> str:
+        """Réponse système intégrée quand Ollama est injoignable (sans IA,
+        dit)."""
         stats = stats or {}
         text = _normalize(message)
         majesty = "Votre Majesté" if user.role == "EMPEREUR" else user.display_name

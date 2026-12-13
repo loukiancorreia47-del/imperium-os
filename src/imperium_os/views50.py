@@ -1,8 +1,10 @@
 """Pages V5 d'IMPERIUM OS — objectifs, maintenance, calendrier, statistiques,
 automatisations, qualité, focus, écran mural, recherche plein texte.
 
-Même contrat que views30 : corps de page HTML, layout par web.py,
-échappement systématique via esc(), aucune ressource externe.
+Même contrat que views30 : corps de page HTML retourné en chaîne,
+layout par web.py, données fournies par l'appelant, échappement
+systématique via esc(), aucune ressource externe. Le paramètre csrf
+est présent partout pour une signature uniforme, même sans formulaire.
 """
 from __future__ import annotations
 
@@ -18,21 +20,25 @@ def _alerts(notice="", error=""):
 
 
 def _csrf(csrf):
+    """Champ caché portant le jeton CSRF du formulaire."""
     return f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
 
 
 def _head(kicker, title, sub, notice="", error=""):
+    """En-tête de page : surtitre, titre, sous-titre échappés, puis alertes."""
     return (f'<div class="kicker">{esc(kicker)}</div><h1>{esc(title)}</h1>'
             f'<p class="sub">{esc(sub)}</p>' + _alerts(notice, error))
 
 
 def _options(values, current=""):
+    """Options d'un select, valeur courante marquée selected."""
     return "".join(
         f'<option value="{esc(v)}"{" selected" if v == current else ""}>{esc(v)}</option>'
         for v in values)
 
 
 def _badge(text):
+    """Badge coloré selon le texte du statut ; texte échappé."""
     cls = {"TERMINÉ": "on", "EN COURS": "info", "EN PAUSE": "warn",
            "ABANDONNÉ": "muted-b", "En panne": "err-b", "Critique": "err-b",
            "Haute": "warn", "En service": "on", "Terminée": "on",
@@ -41,7 +47,11 @@ def _badge(text):
 
 
 def _bar(percent):
-    percent = max(0, min(100, int(percent or 0)))
+    """Barre de progression accessible, pourcentage borné 0-100."""
+    try:
+        percent = max(0, min(100, int(float(percent or 0))))
+    except (TypeError, ValueError):
+        percent = 0
     return (f'<div class="progress" role="progressbar" aria-valuenow="{percent}"'
             f' aria-valuemin="0" aria-valuemax="100" aria-label="Progression {percent} %">'
             f'<span class="{pct_class(percent)}"></span></div>')
@@ -49,6 +59,8 @@ def _bar(percent):
 
 # ------------------------------------------------------------------- hub V5
 def v5_hub(user, csrf, stats, kpis, integrity, notice="", error=""):
+    """Corps du Centre V5 : cartes vers les modules, avec compteurs réels (stats, kpis,
+    intégrité). Retourne du HTML."""
     cards = [
         ("/goals", "Objectifs impériaux", f"{stats['goals']} objectif(s), {stats['goals_done']} terminé(s)"),
         ("/maintenance", "Maintenance", f"{kpis['equipment']} équipement(s), {kpis['en_retard']} en retard, {kpis['en_panne']} en panne"),
@@ -76,6 +88,8 @@ def v5_hub(user, csrf, stats, kpis, integrity, notice="", error=""):
 # ---------------------------------------------------------------- objectifs
 def goals_page(user, csrf, goals, can_manage, notice="", error="",
                actions_by_id=None):
+    """Corps des objectifs impériaux : progression calculée, étapes cochables ;
+    actions_by_id porte les fragments d'actions déjà produits. Retourne du HTML."""
     body = _head("V5 · Objectifs", "Objectifs impériaux",
                  "Vos cinq projets au même niveau, des étapes cochables, "
                  "une progression calculée — pas déclarée.", notice, error)
@@ -125,6 +139,8 @@ def goals_page(user, csrf, goals, can_manage, notice="", error="",
 # --------------------------------------------------------------- maintenance
 def maintenance_page(user, csrf, equipment, interventions, kpis, can_manage,
                      notice="", error=""):
+    """Corps de la maintenance : équipements, interventions et indicateurs ; can_manage
+    autorise les formulaires. Retourne du HTML."""
     body = _head("V5 · Maintenance", "Maintenance et équipements",
                  "Registre réel pour votre travail : équipements, interventions, "
                  "préventif par échéance. Aucun équipement inventé — le registre "
@@ -201,6 +217,8 @@ _MONTHS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet",
 
 def calendar_page(user, csrf, year, month, weeks, events, can_manage,
                   notice="", error=""):
+    """Corps du calendrier impérial du mois year/month : semaines et événements.
+    Retourne du HTML."""
     prev_y, prev_m = (year - 1, 12) if month == 1 else (year, month - 1)
     next_y, next_m = (year + 1, 1) if month == 12 else (year, month + 1)
     body = _head("V5 · Calendrier", f"{_MONTHS[month - 1].capitalize()} {year}",
@@ -245,6 +263,8 @@ def calendar_page(user, csrf, year, month, weeks, events, can_manage,
 
 # -------------------------------------------------------------- statistiques
 def stats_page(user, csrf, stats, can_export, notice="", error=""):
+    """Corps des statistiques et exports ; can_export autorise les liens d'export.
+    Retourne du HTML."""
     body = _head("V5 · Statistiques", "L'Empire en chiffres",
                  "Uniquement des agrégats réels de votre base locale.",
                  notice, error)
@@ -292,6 +312,8 @@ def stats_page(user, csrf, stats, can_export, notice="", error=""):
 # ----------------------------------------------------------- automatisations
 def automations_page(user, csrf, rules, produced, can_manage,
                      notice="", error=""):
+    """Corps des automatisations : règles si-alors et productions récentes. Retourne du
+    HTML."""
     body = _head("V5 · Automatisations", "Règles si → alors",
                  "7874 surveille vos échéances et produit des alertes, "
                  "sans doublon le même jour. Rien ne part vers l'extérieur.",
@@ -339,6 +361,8 @@ def automations_page(user, csrf, rules, produced, can_manage,
 # -------------------------------------------------------------------- qualité
 def quality_page(user, csrf, report, log, repair, can_manage,
                  notice="", error=""):
+    """Corps de la qualité et de l'intégrité : rapport de contrôles, journal et
+    réparation éventuelle. Retourne du HTML."""
     body = _head("V5 · Qualité", "Intégrité et auto-réparation",
                  "7874 vérifie sa propre base et répare ce qui peut l'être "
                  "sans risque. Jamais de suppression de données métier.",
@@ -368,6 +392,7 @@ def quality_page(user, csrf, report, log, repair, can_manage,
 
 # ---------------------------------------------------------------------- focus
 def focus_page(user, csrf, stats, notice="", error=""):
+    """Corps de la concentration : sessions de focus et totaux. Retourne du HTML."""
     body = _head("V5 · Concentration", "Session de concentration",
                  "Un minuteur impérial : choisissez une durée, travaillez, "
                  "7874 enregistre la session terminée.", notice, error)
@@ -436,12 +461,15 @@ _WALL_FALSE = {"0", "false", "non", "off", "no", ""}
 
 
 def _wall_first(value):
+    """Première valeur d'un paramètre d'URL répété, ou la valeur telle quelle."""
     if isinstance(value, (list, tuple)):
         return value[0] if value else ""
     return value
 
 
 def _wall_bool(query, name, default, configured):
+    """Booléen d'URL de l'écran mural ; configured distingue case décochée et paramètre
+    absent."""
     if name not in query:
         return False if configured else default
     raw = str(_wall_first(query.get(name)) or "").strip().lower()
@@ -453,6 +481,7 @@ def _wall_bool(query, name, default, configured):
 
 
 def _wall_int(query, name, default, minimum, maximum):
+    """Entier d'URL borné, défaut si illisible : jamais d'exception."""
     try:
         value = int(str(_wall_first(query.get(name))).strip())
     except (TypeError, ValueError):
@@ -521,6 +550,8 @@ _WALL_SOUND_JS = """
 
 def wall_page(user, csrf, stats, kpis, goals, notice="", error="",
               config=None):
+    """Corps de l'écran mural plein écran : horloge, indicateurs, objectifs ; config
+    porte les paramètres validés de l'URL. Retourne du HTML."""
     cfg = parse_wall_params(config)
     active_goals = [g for g in goals if g["status"] == "EN COURS"][:5]
     try:
@@ -569,13 +600,17 @@ def wall_page(user, csrf, stats, kpis, goals, notice="", error="",
     sound_js = _WALL_SOUND_JS if cfg["alerte_sonore"] else ""
 
     def coche(name):
+        """Aide locale : voir le contexte de la fonction englobante."""
         return " checked" if cfg[name] else ""
 
     panel_boxes = "".join(
         f'<label><input type="checkbox" name="panels" value="{p}"'
         f'{" checked" if p in cfg["panels"] else ""}> {p}</label>'
         for p in WALL_PANELS)
-    body = f'''<section class="wall" id="wall"
+    # notice/error viennent de l'appelant (message flash) : les
+    # afficher, sinon ils disparaissent sans trace. Vide = aucun
+    # changement du HTML produit.
+    body = _alerts(notice, error) + f'''<section class="wall" id="wall"
     data-rotation="{1 if cfg['rotation'] else 0}"
     data-interval="{cfg['interval']}" data-refresh="{cfg['refresh']}"
     data-alerte="{1 if retard > 0 else 0}">
@@ -713,6 +748,8 @@ def wall_page(user, csrf, stats, kpis, goals, notice="", error="",
 
 # ---------------------------------------------------------- recherche FTS5
 def fulltext_page(user, csrf, query, results, fts_ok, notice="", error=""):
+    """Corps de la recherche plein texte : requête et résultats classés ; fts_ok dit si
+    FTS5 est disponible. Retourne du HTML."""
     body = _head("V5 · Recherche", "Recherche plein texte",
                  "Archives, décisions, notes et tâches classées par pertinence"
                  + (" (FTS5)." if fts_ok else " (repli LIKE : FTS5 absent de ce SQLite)."),
@@ -735,6 +772,8 @@ def fulltext_page(user, csrf, query, results, fts_ok, notice="", error=""):
 
 # ----------------------------------------------------------------- webhooks
 def webhooks_page(user, csrf, hooks, notice="", error="", new_secret=""):
+    """Corps des webhooks signés : liste et gestion ; new_secret n'est affiché qu'à la
+    création. Retourne du HTML."""
     body = _head("Intégrations V5", "Webhooks signés",
                  "Signaux sortants signés HMAC-SHA256 (en-tête "
                  "X-Imperium-Signature). Aucune redirection suivie, "

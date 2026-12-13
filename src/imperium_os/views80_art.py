@@ -20,6 +20,8 @@ Performance : icônes réutilisables via ``icon_sprite()`` (<symbol>) +
 Couleurs paramétrables par variables CSS : ``--art-or``, ``--art-or-clair``,
 ``--art-or-sombre``, ``--art-encre``, ``--art-texte`` (repli sur les
 variables de thème existantes ``--gold``/``--gold2``/``--gold3``/``--bg``).
+
+En clair : les dessins de l'Empire en SVG — blason, icônes, états vides et graphiques dorés.
 """
 from __future__ import annotations
 
@@ -66,7 +68,12 @@ CONTRAST_PAIRS = (
 
 
 def _luminance(hex_color: str) -> float:
-    h = hex_color.lstrip("#")
+    # Valider avant de découper : une couleur invalide doit lever
+    # une erreur claire, pas un int() cryptique sur un fragment.
+    text = str(hex_color).strip()
+    if not re.fullmatch(r"#?[0-9a-fA-F]{6}", text):
+        raise ValueError(f"Couleur invalide : {hex_color!r}")
+    h = text.lstrip("#")
     channels = [int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
     linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
               for c in channels]
@@ -82,7 +89,8 @@ def contrast_ratio(foreground: str, background: str) -> float:
 
 # ---------------------------------------------------------------- utilitaires
 def _esc(value) -> str:
-    return html.escape(str(value), quote=True)
+    # None = absence, pas le texte « None » affiché à l'écran.
+    return html.escape("" if value is None else str(value), quote=True)
 
 
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -574,6 +582,7 @@ def _empty_404():
 
 def _empty_maintenance():
     def gear(cx, cy, r, teeth):
+        """Aide locale : voir le contexte de la fonction englobante."""
         parts = [f'<circle cx="{cx}" cy="{cy}" r="{r}"/>',
                  f'<circle cx="{cx}" cy="{cy}" r="{r * 0.38:.0f}"/>']
         for i in range(teeth):
@@ -770,7 +779,9 @@ def bar_chart(data, title: str = "Comparaison", unit: str = "",
 def ring_progress(value, maximum=100, label: str = "Progression",
                   size: int = 150, unit: str = "%") -> str:
     """Anneau de progression doré, pourcentage au centre."""
-    maximum = _num(maximum, 100) or 100.0
+    maximum = _num(maximum, 100)
+    if maximum <= 0:  # un plafond nul/négatif n'a pas de sens ici
+        maximum = 100.0
     value = max(0.0, min(_num(value), maximum))
     pct = value / maximum * 100
     size = max(80, min(int(_num(size, 150)) or 150, 420))
@@ -890,7 +901,11 @@ def calendar_heatmap(days, title: str = "Activité", unit: str = "") -> str:
     rows = _clean_series(days, limit=371)
     if not rows:
         rows = [("", 0.0)]
-    vmax = max([v for _, v in rows] + [1.0])
+    # Maximum réel affiché dans la description : ne pas inventer
+    # « 1 » quand tout est à zéro ou négatif. Le dénominateur
+    # d'opacité, lui, reste borné à 1 pour éviter la division par 0.
+    vmax = max(v for _, v in rows)
+    scale = max(vmax, 1.0)
     cell, gap = 13, 3.5
     cols = math.ceil(len(rows) / 7)
     width = int(cols * (cell + gap) + 8)
@@ -899,7 +914,7 @@ def calendar_heatmap(days, title: str = "Activité", unit: str = "") -> str:
     for i, (label, v) in enumerate(rows):
         col, row = divmod(i, 7)
         x, y = 4 + col * (cell + gap), 4 + row * (cell + gap)
-        opacity = 0.07 + 0.93 * max(0.0, v) / vmax
+        opacity = 0.07 + 0.93 * max(0.0, v) / scale
         cells += (f'<rect x="{x:.1f}" y="{y:.1f}" width="{cell}" height="{cell}" '
                   f'rx="3" fill="{_OR}" fill-opacity="{opacity:.2f}">'
                   f'<title>{_esc(label)} : {_esc(_fmt(v))}{_esc(unit)}</title></rect>')

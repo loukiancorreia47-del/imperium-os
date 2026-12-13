@@ -80,10 +80,13 @@ texte ne repose jamais sur le seul dégradé (repli couleur pleine).
 Le rendu WebGL réel n'est pas testable ici sans navigateur : la
 syntaxe JS est vérifiée par ``node --check`` quand il est présent,
 le repli 2D et l'équivalent texte couvrent l'absence de WebGL.
+
+En clair : la boîte à outils visuelle V8 — thèmes, composants et scènes — dont tout le reste se sert.
 """
 from __future__ import annotations
 
 import html
+import itertools
 import json
 import math
 import re
@@ -763,6 +766,7 @@ _BADGE_KINDS = ("ok", "err", "warn", "info", "violet", "or", "neutre")
 
 
 def badge80(text, kind: str = "neutre", pulse: bool = False) -> str:
+    """Petit badge d'état coloré ; le texte porte l'information, pas la couleur seule."""
     kind = kind if kind in _BADGE_KINDS else "neutre"
     extra = " v80-badge-pulse" if pulse else ""
     return f'<span class="v80-badge v80-badge-{kind}{extra}">{esc(text)}</span>'
@@ -810,6 +814,7 @@ def _delay_cls(delay) -> str:
 
 def stat_card(label, value, note: str = "", icon_name: str = "",
               delay: int = 0) -> str:
+    """Carte compteur : libellé, grande valeur, note et icône optionnels."""
     delay_cls = _delay_cls(delay)
     ico = icon(icon_name) + " " if icon_name else ""
     return (
@@ -830,6 +835,7 @@ def card80(title, body_html: str, kicker: str = "", delay: int = 0) -> str:
 
 
 def section_head(kicker, title, lead: str = "", level: int = 2) -> str:
+    """En-tête de section : kicker espacé, titre display, texte d'introduction."""
     tag = "h1" if level == 1 else "h2"
     return (f'<p class="v80-kicker">{esc(kicker)}</p>'
             f'<{tag} class="v80-display">{esc(title)}</{tag}>'
@@ -858,6 +864,7 @@ _ALERT_ICONS = {"ok": "check", "err": "alerte", "warn": "alerte",
 
 
 def alert80(text, kind: str = "info") -> str:
+    """Alerte V8 avec icône ; rôle alert pour les erreurs, status sinon."""
     kind = kind if kind in _ALERT_ICONS else "info"
     role = "alert" if kind == "err" else "status"
     return (f'<div class="v80-alerte v80-alerte-{kind}" role="{role}">'
@@ -895,6 +902,7 @@ def empty_state(title, text, art: str = "constellation",
 
 
 def error_state(title, text, action_html: str = "") -> str:
+    """État d'erreur illustré, annoncé aux lecteurs d'écran (role=alert)."""
     return ('<section class="v80-vide" role="alert">'
             f'<svg viewBox="0 0 112 112" fill="none" stroke="currentColor" '
             f'stroke-width="2" stroke-linecap="round" aria-hidden="true">'
@@ -904,6 +912,7 @@ def error_state(title, text, action_html: str = "") -> str:
 
 def loading_state(label: str = "Chargement en cours, Votre Majesté…",
                   demo: bool = False) -> str:
+    """Squelette de chargement ; en démo, aucun rôle d'annonce n'est émis."""
     role = "" if demo else ' role="status" aria-busy="true"'
     return (
         f'<div class="v80-card"{role} '
@@ -918,10 +927,10 @@ def loading_state(label: str = "Chargement en cours, Votre Majesté…",
 
 def table80(caption, headers, rows, empty_text: str = "Aucune donnée.") -> str:
     """Tableau V8 ; cellules = texte échappé ici (jamais de HTML brut)."""
-    if not rows:
+    # Type d'abord : une chaîne non vide n'est pas des lignes,
+    # elle doit donner l'état vide, pas un tableau vide trompeur.
+    if not isinstance(rows, (list, tuple)) or not rows:
         return empty_state(caption, empty_text, art="archive")
-    if not isinstance(rows, (list, tuple)):
-        rows = []
     if not isinstance(headers, (list, tuple)):
         headers = []
     head = "".join(f'<th scope="col">{esc(h)}</th>'
@@ -943,7 +952,9 @@ def table80(caption, headers, rows, empty_text: str = "Aucune donnée.") -> str:
 _UID_RE = re.compile(r"[^a-z0-9-]")
 
 
-_UID_COUNTER = [0]
+# itertools.count : next() est atomique sous CPython, deux fils
+# du serveur ne peuvent pas recevoir le même identifiant ARIA.
+_UID_COUNTER = itertools.count(1)
 
 
 def _uid(value, default="g") -> str:
@@ -952,8 +963,7 @@ def _uid(value, default="g") -> str:
         return cleaned
     # 8.0.1 : uid absent = unique par appel (deux graphiques sans
     # uid sur une page ne partagent plus les mêmes IDs ARIA).
-    _UID_COUNTER[0] += 1
-    return f"{default}-{_UID_COUNTER[0]}"
+    return f"{default}-{next(_UID_COUNTER)}"
 
 
 def _finite(value, default=0.0) -> float:
@@ -975,15 +985,18 @@ def _clean_series(series, limit=31):
         items = iter(series)
     except TypeError:
         return out
-    for item in [next(items, None) for _ in range(limit)]:
-        if item is None:
+    # Sentinelle dédiée : un None légitime dans la série est une
+    # valeur sale (-> 0 étiqueté), pas la fin de la série.
+    sentinel = object()
+    for item in [next(items, sentinel) for _ in range(limit)]:
+        if item is sentinel:
             break
         if isinstance(item, dict):
             label, value = item.get("label", ""), item.get("value", 0)
         elif isinstance(item, (list, tuple)) and len(item) >= 2:
             label, value = item[0], item[1]
         else:
-            label, value = item, 0
+            label, value = ("" if item is None else item), 0
         out.append((str(label)[:40], _finite(value)))
     return out
 
@@ -1891,6 +1904,7 @@ def _alerts80(notice="", error=""):
 
 
 def throne_scene_page(user, csrf, counters=None, notice="", error=""):
+    """Page scène 3D de la salle du trône, écrans aux compteurs réels."""
     data = throne_data(counters)
     return (_alerts80(notice, error)
             + _scene_html(
@@ -1907,6 +1921,7 @@ def throne_scene_page(user, csrf, counters=None, notice="", error=""):
 
 def network_scene_page(user, csrf, departments=None, guardians=None,
                        chancellor_label="", notice="", error=""):
+    """Page scène 3D du réseau : Empereur, Chancelier, 7874, départements."""
     data = network_data(departments, guardians, chancellor_label)
     return (_alerts80(notice, error)
             + _scene_html(
@@ -1923,6 +1938,7 @@ def network_scene_page(user, csrf, departments=None, guardians=None,
 
 
 def timeline_scene_page(user, csrf, reigns=None, notice="", error=""):
+    """Page scène 3D de l'hélice des 150 règnes, inconnus À VÉRIFIER."""
     data = timeline_data(reigns)
     counts = data["counts"]
     return (_alerts80(notice, error)
@@ -2085,6 +2101,7 @@ def design_hub_page(user, csrf, summary=None, series=None,
 
 
 def toast80(title, text, kind: str = "info", demo: bool = False) -> str:
+    """Notification éphémère V8 ; en démo, elle n'est pas annoncée."""
     kind = kind if kind in _ALERT_ICONS else "info"
     role = "" if demo else (' role="alert"' if kind == "err"
                              else ' role="status"')
@@ -2094,6 +2111,7 @@ def toast80(title, text, kind: str = "info", demo: bool = False) -> str:
 
 
 def accordion80(title, body_text, open_: bool = False) -> str:
+    """Accordéon natif <details> : aucun JavaScript nécessaire."""
     opened = " open" if open_ else ""
     return (f'<details class="v80-accordeon"{opened}>'
             f'<summary>{esc(title)}</summary>'
@@ -2120,6 +2138,7 @@ def steps80(steps, current: int = 1) -> str:
 
 
 def chip80(name, detail: str = "") -> str:
+    """Pastille identité : initiales en avatar et libellé échappé."""
     initials = "".join(part[0] for part in
                        _clean_text(name, 40).split()[:2]).upper() or "◆"
     suffix = f' <span class="v80-stat-note">{esc(detail)}</span>' if detail else ""
@@ -2129,6 +2148,7 @@ def chip80(name, detail: str = "") -> str:
 
 
 def ornament() -> str:
+    """Séparateur ornemental décoratif, masqué aux lecteurs d'écran."""
     return '<div class="v80-ornement" aria-hidden="true">◆</div>'
 
 

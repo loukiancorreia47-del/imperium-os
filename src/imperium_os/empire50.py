@@ -15,6 +15,12 @@ Modules V5 (tous fonctionnels en bibliothèque standard, données locales) :
 - Webhooks sortants signés HMAC, EMPEREUR uniquement, sans redirection.
 
 Rien n'est simulé ici : chaque chiffre vient de la base locale.
+Guide de lecture : ``V5Service`` est découpé en sections commentées
+(objectifs, maintenance, calendrier, automatisations, statistiques,
+recherche plein texte, intégrité, focus, webhooks). Les lectures
+n'exigent pas de permission ici — c'est la couche web qui décide qui
+voit la page — mais chaque écriture est journalisée dans l'audit.
+Les erreurs affichables sont des ``V5Error`` en français.
 """
 from __future__ import annotations
 
@@ -68,10 +74,21 @@ class V5Error(ValueError):
 
 
 def _clean(value, limit=500):
+    """Texte nettoyé : chaîne, espaces de bord retirés, longueur bornée."""
     return str(value or "").strip()[:limit]
 
 
+def _bounded_limit(value, default, high):
+    """Limite de liste toujours utilisable : une valeur illisible
+    retombe sur le défaut au lieu de planter la page (500)."""
+    try:
+        return max(1, min(high, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _date_ok(value):
+    """Date AAAA-MM-JJ réelle ou chaîne vide ; sinon V5Error explicite."""
     value = _clean(value, 10)
     if not value:
         return ""
@@ -83,11 +100,15 @@ def _date_ok(value):
 
 
 class V5Service:
+    """Objectifs, maintenance, calendrier, automatisations, recherche et
+    webhooks V5."""
     def __init__(self, db):
         self.db = db
 
     # ------------------------------------------------------------- objectifs
     def list_goals(self):
+        """Objectifs avec leurs étapes ; progression recalculée depuis les
+        étapes quand il y en a."""
         goals = [dict(r) for r in self.db.query(
             "SELECT * FROM goals ORDER BY CASE status WHEN 'EN COURS' THEN 0"
             " WHEN 'EN PAUSE' THEN 1 WHEN 'TERMINÉ' THEN 2 ELSE 3 END,"
@@ -106,6 +127,8 @@ class V5Service:
 
     def create_goal(self, user, title, description="", project="Autre",
                     target_date="", ip=""):
+        """Crée un objectif impérial (projet et échéance validés) et le
+        journalise."""
         title = _clean(title, 200)
         if not title:
             raise V5Error("Le titre de l'objectif est obligatoire.")
@@ -121,25 +144,33 @@ class V5Service:
         return gid
 
     def update_goal(self, user, goal_id, status=None, progress=None, ip=""):
+        """Met à jour statut et/ou progression ; tout est validé avant la
+        moindre écriture."""
         goal = self.db.query_one("SELECT * FROM goals WHERE id = ?", (goal_id,))
         if not goal:
             raise V5Error("Objectif introuvable.")
-        if status is not None:
-            if status not in GOAL_STATUSES:
-                raise V5Error("Statut d'objectif inconnu.")
-            self.db.execute("UPDATE goals SET status = ?, updated_at = ?"
-                            " WHERE id = ?", (status, iso(utcnow()), goal_id))
+        # Validation complète avant la moindre écriture : sinon un
+        # statut valide + une progression invalide = état à moitié
+        # modifié malgré l'erreur affichée.
+        value = None
+        if status is not None and status not in GOAL_STATUSES:
+            raise V5Error("Statut d'objectif inconnu.")
         if progress is not None:
             try:
                 value = max(0, min(100, int(progress)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise V5Error("Progression invalide (0 à 100).")
+        if status is not None:
+            self.db.execute("UPDATE goals SET status = ?, updated_at = ?"
+                            " WHERE id = ?", (status, iso(utcnow()), goal_id))
+        if value is not None:
             self.db.execute("UPDATE goals SET progress = ?, updated_at = ?"
                             " WHERE id = ?", (value, iso(utcnow()), goal_id))
         self.db.audit("objectif.maj", user.id, user.username,
                       f"#{goal_id} {status or ''} {progress if progress is not None else ''}", ip)
 
     def add_goal_step(self, user, goal_id, title, ip=""):
+        """Ajoute une étape à la fin d'un objectif."""
         title = _clean(title, 200)
         if not title:
             raise V5Error("Le titre de l'étape est obligatoire.")
@@ -155,6 +186,7 @@ class V5Service:
         return sid
 
     def toggle_goal_step(self, user, step_id, ip=""):
+        """Bascule une étape entre faite et à faire."""
         row = self.db.query_one("SELECT * FROM goal_steps WHERE id = ?", (step_id,))
         if not row:
             raise V5Error("Étape introuvable.")
@@ -165,6 +197,8 @@ class V5Service:
 
     # ------------------------------------------------------------ maintenance
     def list_equipment(self):
+        """Équipements de maintenance, criticité d'abord, avec échéance en
+        langage clair."""
         rows = [dict(r) for r in self.db.query(
             "SELECT * FROM equipment ORDER BY CASE criticality"
             " WHEN 'Critique' THEN 0 WHEN 'Haute' THEN 1 WHEN 'Normale' THEN 2"
@@ -189,6 +223,8 @@ class V5Service:
     def create_equipment(self, user, name, code="", location="",
                          criticality="Normale", status="À vérifier", notes="",
                          interval_days=0, next_service="", ip=""):
+        """Enregistre un équipement réel (aucun n'est inventé : le registre
+        part vide)."""
         name = _clean(name, 200)
         if not name:
             raise V5Error("Le nom de l'équipement est obligatoire.")
@@ -212,16 +248,18 @@ class V5Service:
         return eid
 
     def list_interventions(self, limit=100):
+        """Interventions récentes avec le nom de l'équipement (limite bornée)."""
         return [dict(r) for r in self.db.query(
             "SELECT i.*, e.name AS equipment_name FROM interventions i"
             " JOIN equipment e ON e.id = i.equipment_id"
             " ORDER BY CASE i.status WHEN 'En cours' THEN 0"
             " WHEN 'Planifiée' THEN 1 ELSE 2 END,"
             " i.planned_date = '', i.planned_date, i.id DESC LIMIT ?",
-            (max(1, min(500, int(limit))),))]
+            (_bounded_limit(limit, 100, 500),))]
 
     def create_intervention(self, user, equipment_id, title, kind="Préventive",
                             planned_date="", notes="", ip=""):
+        """Planifie une intervention sur un équipement existant."""
         title = _clean(title, 200)
         if not title:
             raise V5Error("Le titre de l'intervention est obligatoire.")
@@ -242,6 +280,8 @@ class V5Service:
 
     def complete_intervention(self, user, intervention_id, duration_min=0,
                               notes="", ip=""):
+        """Clôture une intervention et recalcule le prochain préventif ; double
+        clôture refusée."""
         row = self.db.query_one("SELECT * FROM interventions WHERE id = ?",
                                 (intervention_id,))
         if not row:
@@ -278,6 +318,8 @@ class V5Service:
                       row["title"], ip)
 
     def maintenance_kpis(self):
+        """Indicateurs de maintenance réels : pannes, retards, échéances à 30
+        jours, minutes."""
         eq = self.list_equipment()
         interventions = self.list_interventions(500)
         done = [i for i in interventions if i["status"] == "Terminée"]
@@ -296,6 +338,7 @@ class V5Service:
 
     # ------------------------------------------------------------- calendrier
     def list_events(self, start="", end=""):
+        """Événements du calendrier, éventuellement bornés à une période."""
         sql = "SELECT * FROM calendar_events"
         params = []
         if start and end:
@@ -306,6 +349,7 @@ class V5Service:
 
     def create_event(self, user, title, starts_at, ends_at="", kind="Autre",
                      notes="", ip=""):
+        """Crée un événement ; fin avant début refusée, dates normalisées."""
         title = _clean(title, 200)
         if not title:
             raise V5Error("Le titre de l'événement est obligatoire.")
@@ -326,6 +370,8 @@ class V5Service:
 
     @staticmethod
     def _datetime_ok(value):
+        """Date/heure acceptée en plusieurs formats, rendue en « AAAA-MM-JJ
+        HH:MM »."""
         value = _clean(value, 32).replace("T", " ")
         for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
             try:
@@ -338,7 +384,11 @@ class V5Service:
     def calendar_month(self, year, month):
         """Grille mensuelle : événements, tâches échues, maintenances dues."""
         import calendar as _cal
-        first = datetime(year, month, 1)
+        try:
+            first = datetime(int(year), int(month), 1)
+            year, month = first.year, first.month
+        except (TypeError, ValueError, OverflowError):
+            raise V5Error("Mois invalide : année et mois attendus.")
         nxt = (datetime(year + 1, 1, 1) if month == 12
                else datetime(year, month + 1, 1))
         by_day = {}
@@ -356,7 +406,9 @@ class V5Service:
         except sqlite3.Error:
             pass
         for eq in self.list_equipment():
-            if eq["next_service"] and first.strftime("%Y-%m-%d") <= eq["next_service"] < nxt.strftime("%Y-%m-%d"):
+            debut = first.strftime("%Y-%m-%d")
+            fin = nxt.strftime("%Y-%m-%d")
+            if eq["next_service"] and debut <= eq["next_service"] < fin:
                 by_day.setdefault(eq["next_service"], []).append(
                     {"kind": "Maintenance", "title": eq["name"]})
         weeks = []
@@ -368,6 +420,8 @@ class V5Service:
         return weeks
 
     def export_ics(self):
+        """Exporte le calendrier en iCalendar (.ics) standard, texte échappé et
+        lignes pliées."""
         esc = ics_escape  # V6 : CR/LF neutralisés (injection de lignes)
         lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
                  "PRODID:-//IMPERIUM OS//7874//FR", "CALSCALE:GREGORIAN"]
@@ -386,11 +440,13 @@ class V5Service:
 
     # ----------------------------------------------------------- automatisations
     def list_automations(self):
+        """Règles d'automatisation V5, récentes d'abord."""
         return [dict(r) for r in self.db.query(
             "SELECT * FROM automations ORDER BY id DESC")]
 
     def create_automation(self, user, name, trigger_kind, action_kind,
                           action_value="", ip=""):
+        """Crée une règle si → alors (déclencheur et action en listes fermées)."""
         name = _clean(name, 200)
         if not name:
             raise V5Error("Le nom de la règle est obligatoire.")
@@ -409,6 +465,7 @@ class V5Service:
         return aid
 
     def toggle_automation(self, user, automation_id, ip=""):
+        """Active ou désactive une règle d'automatisation."""
         row = self.db.query_one("SELECT * FROM automations WHERE id = ?",
                                 (automation_id,))
         if not row:
@@ -419,13 +476,15 @@ class V5Service:
                       row["name"], ip)
 
     def _trigger_hits(self, trigger_kind):
+        """Alertes réelles d'un déclencheur, lues dans les données du moment."""
         today = datetime.now(timezone.utc).date().isoformat()
         hits = []
         try:
             if trigger_kind == "tache_echue":
                 hits = [f"Tâche échue : {r['title']} (échéance {r['due_at'][:10]})"
                         for r in self.db.query(
-                            "SELECT title, due_at FROM tasks WHERE due_at IS NOT NULL AND due_at != ''"
+                            "SELECT title, due_at FROM tasks"
+                            " WHERE due_at IS NOT NULL AND due_at != ''"
                             " AND substr(due_at,1,10) < ? AND status != 'Terminée'"
                             " ORDER BY due_at LIMIT 20", (today,))]
             elif trigger_kind == "tache_aujourdhui":
@@ -458,7 +517,8 @@ class V5Service:
             if not rule["enabled"]:
                 continue
             for hit in self._trigger_hits(rule["trigger_kind"]):
-                marker = f"auto:{rule['id']}:{today}:{hashlib.sha256(hit.encode()).hexdigest()[:12]}"
+                empreinte = hashlib.sha256(hit.encode()).hexdigest()[:12]
+                marker = f"auto:{rule['id']}:{today}:{empreinte}"
                 # V6 : marqueur + action atomiques (deux exécutions
                 # parallèles ne produisent plus l'alerte en double).
                 with self.db.serialized():
@@ -484,6 +544,8 @@ class V5Service:
         return produced
 
     def _apply_action(self, user, action_kind, text, hit):
+        """Applique l'action d'une règle (notification, tâche, note, journal) ;
+        échec journalisé."""
         now = iso(utcnow())
         try:
             if action_kind == "notification":
@@ -500,9 +562,12 @@ class V5Service:
                     " VALUES (?, ?, 'À faire', 'Normale', ?, ?, ?)",
                     (_clean(text, 200), hit, now, user.username, now))
             elif action_kind == "note":
+                # updated_at est NOT NULL sans défaut : sans lui (et
+                # avec un paramètre de trop), l'insertion échouait
+                # toujours et la note n'existait jamais.
                 self.db.execute(
-                    "INSERT INTO notes(title, body, created_at, created_by)"
-                    " VALUES (?, ?, ?, ?)",
+                    "INSERT INTO notes(title, body, created_at, created_by,"
+                    " updated_at) VALUES (?, ?, ?, ?, ?)",
                     (_clean(text, 200), hit, now, user.username, now))
             else:
                 self.db.execute(
@@ -518,7 +583,10 @@ class V5Service:
 
     # -------------------------------------------------------------- statistiques
     def statistics(self):
+        """Statistiques réelles de la base : compteurs par module et activité
+        sur 30 jours."""
         def count(sql, params=()):
+            """Aide locale : voir le contexte de la fonction englobante."""
             try:
                 row = self.db.query_one(sql, params)
                 return int(row[0]) if row else 0
@@ -563,13 +631,19 @@ class V5Service:
         "decisions": ("decisions", "id, title, decision_date, status, author, created_at"),
         "personnel": ("personnel", "id, name, function, rank, status, created_at"),
         "objectifs": ("goals", "id, title, project, status, progress, target_date"),
-        "equipements": ("equipment", "id, name, code, location, criticality, status, last_service, next_service"),
-        "interventions": ("interventions", "id, equipment_id, title, kind, status, planned_date, done_date, duration_min"),
+        "equipements": ("equipment", "id, name, code, location,"
+                        " criticality, status, last_service,"
+                        " next_service"),
+        "interventions": ("interventions", "id, equipment_id, title,"
+                          " kind, status, planned_date, done_date,"
+                          " duration_min"),
         "evenements": ("calendar_events", "id, title, starts_at, ends_at, kind"),
         "audit": ("audit_log", "id, created_at, actor_username, event, details, ip"),
     }
 
     def export_csv(self, module):
+        """Exporte un module en CSV point-virgule, cellules anti-formule ;
+        colonnes en liste blanche."""
         if module not in self.EXPORTABLE:
             raise V5Error("Module non exportable.")
         table, columns = self.EXPORTABLE[module]
@@ -586,11 +660,11 @@ class V5Service:
 
     # ------------------------------------------------- recherche plein texte FTS5
     def fts_available(self):
+        """L'index de recherche plein texte FTS5 existe-t-il dans cette base ?"""
         try:
-            self.db.query_one("SELECT name FROM sqlite_master WHERE type='table'"
-                              " AND name = 'search_fts'")
             row = self.db.query_one(
-                "SELECT sql FROM sqlite_master WHERE name = 'search_fts'")
+                "SELECT sql FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'search_fts'")
             return bool(row)
         except sqlite3.Error:
             return False
@@ -655,6 +729,7 @@ class V5Service:
                                 and user.can("archives.confidential"))
 
         def visible(kind, ref):
+            """Aide locale : voir le contexte de la fonction englobante."""
             try:
                 ref_id = int(ref)
             except (TypeError, ValueError):
@@ -721,6 +796,8 @@ class V5Service:
 
     # ---------------------------------------------- intégrité / auto-réparation
     def integrity_report(self):
+        """Rapport d'intégrité : SQLite, clés étrangères, schéma, journal WAL,
+        taille."""
         report = {"checks": [], "ok": True}
         try:
             rows = self.db.query("PRAGMA integrity_check")
@@ -803,12 +880,15 @@ class V5Service:
         return {"actions": actions, "before": before, "after": after}
 
     def quality_log(self, limit=50):
+        """Journal de qualité récent (automatisations, réparations), limite
+        bornée."""
         return [dict(r) for r in self.db.query(
             "SELECT * FROM quality_log ORDER BY id DESC LIMIT ?",
-            (max(1, min(200, int(limit))),))]
+            (_bounded_limit(limit, 50, 200),))]
 
     # ------------------------------------------------------------------- focus
     def record_focus(self, user, minutes, task="", ip=""):
+        """Enregistre une session de concentration (1 à 600 minutes)."""
         try:
             minutes = int(minutes)
         except (TypeError, ValueError):
@@ -823,6 +903,7 @@ class V5Service:
                       f"{minutes} min", ip)
 
     def focus_stats(self, user):
+        """Sessions de concentration du compte : total et 7 derniers jours."""
         row = self.db.query_one(
             "SELECT COUNT(*) AS n, COALESCE(SUM(minutes), 0) AS total"
             " FROM focus_sessions WHERE user_id = ?", (user.id,))
@@ -835,11 +916,14 @@ class V5Service:
 
     # ---------------------------------------------------------------- webhooks
     def list_webhooks(self):
+        """Webhooks sortants, sans jamais exposer leur secret."""
         return [dict(r) for r in self.db.query(
             "SELECT id, name, url, event, enabled, created_at, last_status"
             " FROM webhooks ORDER BY id DESC")]
 
     def create_webhook(self, user, name, url, event="test", ip=""):
+        """Crée un webhook signé HMAC ; secret aléatoire scellé, rendu une
+        seule fois."""
         name, url = _clean(name, 120), _clean(url, 500)
         if not name:
             raise V5Error("Nom et URL http(s) valide obligatoires.")
@@ -863,6 +947,7 @@ class V5Service:
         return wid, secret
 
     def toggle_webhook(self, user, webhook_id, ip=""):
+        """Active ou désactive un webhook ; renvoie le nouvel état."""
         row = self.db.query_one("SELECT * FROM webhooks WHERE id = ?",
                                 (webhook_id,))
         if not row:
@@ -874,6 +959,7 @@ class V5Service:
         return not row["enabled"]
 
     def delete_webhook(self, user, webhook_id, ip=""):
+        """Supprime un webhook ; journalisé."""
         row = self.db.query_one("SELECT * FROM webhooks WHERE id = ?",
                                 (webhook_id,))
         if not row:
@@ -883,6 +969,8 @@ class V5Service:
                       row["name"], ip)
 
     def send_webhook_test(self, user, webhook_id, ip=""):
+        """Envoie un signal de test signé, sans suivre les redirections ;
+        statut consigné."""
         row = self.db.query_one("SELECT * FROM webhooks WHERE id = ?",
                                 (webhook_id,))
         if not row:
@@ -931,4 +1019,6 @@ class V5Service:
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
+        """Refuse toute redirection HTTP du webhook (retourner None
+        l'interrompt)."""
         return None

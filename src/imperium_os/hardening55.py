@@ -148,6 +148,7 @@ def atomic_write_bytes(path, data: bytes, mode: int = 0o600) -> Path:
 
 
 def atomic_write_text(path, text: str, mode: int = 0o600) -> Path:
+    """Écrit un texte UTF-8 de façon atomique (voir ``atomic_write_bytes``)."""
     if not isinstance(text, str):
         raise HardeningError("atomic_write_text attend du texte.")
     return atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
@@ -262,7 +263,11 @@ def sqlite_diagnostic(path) -> dict:
     except OSError as exc:
         report["errors"].append(str(exc))
     try:
-        conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=0.5)
+        # URI construite par as_uri() : un chemin contenant « ? » ou
+        # « # » ne doit pas être relu comme des paramètres d'URI
+        # (mode d'accès forgé ou diagnostic sur le mauvais fichier).
+        uri = target.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
         try:
             row = conn.execute("PRAGMA quick_check(10)").fetchone()
             report["quick_check"] = row[0] if row else None
@@ -321,6 +326,11 @@ class RateLimiter:
         self._lock = threading.Lock()
 
     def allow(self, key, now: float | None = None) -> tuple:
+        """Enregistre une tentative pour ``key`` si la fenêtre le permet.
+
+        Sortie : ``(autorisé, secondes avant nouvel essai)``. ``now``
+        est injectable pour les tests (horloge monotone par défaut).
+        """
         moment = time.monotonic() if now is None else float(now)
         name = str(key)[:200]
         with self._lock:
@@ -342,6 +352,7 @@ class RateLimiter:
             return True, 0.0
 
     def reset(self, key=None) -> None:
+        """Oublie les tentatives d'une clé, ou de toutes si ``key`` est None."""
         with self._lock:
             if key is None:
                 self._hits.clear()
@@ -398,6 +409,11 @@ def generate_update_key(path, force: bool = False) -> dict:
 
 
 def load_update_key(path) -> bytes:
+    """Charge la clé de signature des mises à jour depuis un fichier.
+
+    Sortie : octets de clé. Lève ``HardeningError`` si le fichier
+    est illisible ou la clé trop courte.
+    """
     target = Path(path)
     try:
         text = target.read_text(encoding="utf-8")
@@ -554,6 +570,11 @@ def verify_update_package(zip_bytes, manifest, key, policy: str = "strict",
 
 def sign_update_file(zip_path, manifest_path, version: str, key,
                      signer: str = "") -> dict:
+    """Signe un ZIP de mise à jour et écrit son manifeste à côté.
+
+    Sortie : le manifeste (dict). Le manifeste est public (0644) :
+    c'est la signature HMAC qui prouve l'origine, pas le secret.
+    """
     data = Path(zip_path).read_bytes()
     manifest = sign_update_package(data, version, key, signer=signer)
     atomic_write_text(manifest_path,
@@ -563,6 +584,11 @@ def sign_update_file(zip_path, manifest_path, version: str, key,
 
 
 def verify_update_file(zip_path, manifest_path, key, **kwargs) -> dict:
+    """Vérifie un ZIP et son manifeste avant installation.
+
+    Mêmes règles que ``verify_update_package`` ; manifeste absent
+    = paquet non signé (refusé en politique stricte).
+    """
     data = Path(zip_path).read_bytes()
     manifest = None
     if manifest_path and Path(manifest_path).is_file():
@@ -770,6 +796,12 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-:/]{0,79}$")
 
 
 def validate_model_name(model) -> str:
+    """Valide un nom de modèle Ollama (ex. ``qwen2.5:7b``).
+
+    Sortie : nom nettoyé. Lève ``HardeningError`` sinon — le nom
+    part dans une requête HTTP, il ne doit contenir ni espace ni
+    caractère de contrôle.
+    """
     name = model.strip() if isinstance(model, str) else ""
     if not _MODEL_RE.match(name):
         raise HardeningError(
@@ -1245,6 +1277,7 @@ def tls_diagnostic(cert_path, key_path=None, hostnames=()) -> dict:
             server = server_ctx.wrap_bio(outgoing, incoming, server_side=True)
             client = client_ctx.wrap_bio(incoming, outgoing,
                                          server_hostname="localhost")
+            done = False
             for _ in range(50):
                 done = True
                 for endpoint in (client, server):
@@ -1254,6 +1287,10 @@ def tls_diagnostic(cert_path, key_path=None, hostnames=()) -> dict:
                         done = False
                 if done:
                     break
+            # Ne pas annoncer une poignée de main réussie si la boucle
+            # s'est épuisée sans que les deux côtés aient terminé.
+            if not done:
+                raise ssl.SSLError("poignée de main incomplète")
             report["handshake_ok"] = True
             report["tls_version"] = client.version()
         except Exception as exc:

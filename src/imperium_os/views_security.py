@@ -24,6 +24,7 @@ _SEVERITY_LABELS = {"critique": "Critique", "haute": "Haute",
 
 
 def _badge(text: str, kind: str = "") -> str:
+    """Badge de statut ; kind est une classe interne, text est échappé."""
     return f'<span class="badge {esc(kind)}">{esc(text)}</span>'
 
 

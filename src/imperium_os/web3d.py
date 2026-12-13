@@ -30,12 +30,15 @@ _ROUTES = {
 
 
 def register(app):
+    """Branche le service 3D (app.v3d) s'il ne l'est pas déjà, et le retourne.
+    Branche le service 3D (app.v3d) s'il ne l'est pas déjà, et le retourne."""
     if getattr(app, "v3d", None) is None:
         app.v3d = Empire3DService(app.db)
     return app.v3d
 
 
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    """Routes GET /3d/* en lecture seule : True si traitée, False sinon."""
     if not isinstance(path, str):
         return False
     route = _ROUTES.get(path)
@@ -72,4 +75,5 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
 
 
 def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
+    """Aucun POST en 3D : retourne toujours False (lecture seule)."""
     return False

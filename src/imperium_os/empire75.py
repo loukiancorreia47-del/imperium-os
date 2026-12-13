@@ -1,5 +1,10 @@
 """IMPERIUM OS V7.5 « profondeur produit » — Gardien des Systèmes.
 
+En résumé, pour un lecteur non technique : ce fichier gère
+les notifications, les versions de documents, les modèles de
+textes, les signatures à plusieurs et les délégations
+temporaires de permissions entre comptes.
+
 Bibliothèque standard uniquement, SQLite locale, aucune ressource
 externe, aucun fait inventé. Domaine B de la mission de nuit V7.5 :
 nouveaux fichiers uniquement, aucun fichier existant modifié.
@@ -346,9 +351,18 @@ def _clean(value, limit=500):
 
 
 def _bounded_int(value, default, low, high):
+    """Entier borné sans lever : valeur illisible -> ``default``.
+
+    POURQUOI booléen et infini rejetés : ``True`` vaudrait 1 et
+    ``int(float("inf"))`` lève OverflowError ; ni l'un ni l'autre
+    n'est un nombre saisi par l'utilisateur (même règle que
+    empire80_core et empire3d._safe_int).
+    """
+    if isinstance(value, bool):
+        return default
     try:
         return max(low, min(high, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -425,6 +439,7 @@ def effective_permissions(conn, user, now=None):
 
 
 def can_effective(conn, user, permission, now=None):
+    """Vrai si le rôle ou une délégation active donne la permission."""
     if user is None or not getattr(user, "is_active", False):
         return False
     if permission in role_permissions(user.role):
@@ -521,6 +536,7 @@ def object_history(conn, user, object_type, object_id, limit=100,
 
 
 def recent_changes(conn, user, object_type="", limit=100, now=None):
+    """Changements récents visibles, éventuellement d'un seul type d'objet."""
     _require(conn, user, "changelog.view", now)
     if object_type:
         if object_type not in OBJECT_TYPES:
@@ -532,6 +548,7 @@ def recent_changes(conn, user, object_type="", limit=100, now=None):
 
 # ------------------------------------------- 1. notifications unifiées
 def category_for_kind(kind):
+    """Catégorie de notification d'un type d'événement (défaut : general)."""
     return _KIND_CATEGORY.get(_clean(kind, 60).lower(), "general")
 
 
@@ -567,6 +584,7 @@ def get_notification_preferences(conn, user, now=None):
 
 def set_notification_preference(conn, user, category, channel,
                                 enabled, ip="", now=None):
+    """Règle une préférence catégorie × canal, puis retourne la matrice."""
     _require(conn, user, "notifications.center.use", now)
     if category not in NOTIF_CATEGORIES:
         raise V75Error("Catégorie de notification inconnue.")
@@ -841,6 +859,7 @@ def list_notifications(conn, user, category="", unread_only=False,
 
 def mark_notification_read(conn, user, source, notification_id,
                            now=None):
+    """Marque une notification de l'utilisateur comme lue."""
     _require(conn, user, "notifications.center.use", now)
     notification_id = _bounded_int(notification_id, 0, 0, 10 ** 9)
     stamp = iso(_moment(now))
@@ -864,6 +883,7 @@ def mark_notification_read(conn, user, source, notification_id,
 
 
 def mark_all_notifications_read(conn, user, ip="", now=None):
+    """Marque toutes les notifications de l'utilisateur comme lues."""
     _require(conn, user, "notifications.center.use", now)
     stamp = iso(_moment(now))
     count = conn.execute(
@@ -996,6 +1016,7 @@ def _accessible_document(conn, user, document_id):
 
 
 def list_versionable_documents(conn, user, limit=100, now=None):
+    """Documents versionnés visibles : les siens et les partagés."""
     _require(conn, user, "docversions.view", now)
     _rich_tables(conn)
     return _rows(conn,
@@ -1012,6 +1033,7 @@ def list_versionable_documents(conn, user, limit=100, now=None):
 
 
 def list_document_versions(conn, user, document_id, now=None):
+    """Versions d'un document visible, récentes d'abord, sans le corps."""
     _require(conn, user, "docversions.view", now)
     document = _accessible_document(conn, user, document_id)
     versions = _rows(conn,
@@ -1079,6 +1101,7 @@ def _version_row(conn, document_id, version):
 
 def diff_document_versions(conn, user, document_id, old_version,
                            new_version, now=None):
+    """Compare deux versions d'un document visible, ligne à ligne."""
     _require(conn, user, "docversions.view", now)
     document = _accessible_document(conn, user, document_id)
     old = _version_row(conn, document["id"], old_version)
@@ -1198,6 +1221,7 @@ def _validate_template(kind, name, body, visibility):
 
 def create_template(conn, user, kind, name, body,
                     visibility="privé", ip="", now=None):
+    """Crée un modèle validé pour l'utilisateur, puis le relit."""
     _require(conn, user, "templates.use", now)
     name, body, variables = _validate_template(kind, name, body,
                                                visibility)
@@ -1237,6 +1261,7 @@ def _template_dict(row, user):
 
 
 def list_templates(conn, user, kind="", limit=100, now=None):
+    """Modèles visibles : les siens et les partagés, filtrables par type."""
     _require(conn, user, "templates.use", now)
     if kind and kind not in TEMPLATE_KINDS:
         raise V75Error("Type de modèle inconnu.")
@@ -1255,6 +1280,7 @@ def list_templates(conn, user, kind="", limit=100, now=None):
 
 
 def get_template(conn, user, template_id, now=None):
+    """Relit un modèle visible ; introuvable et privé se confondent."""
     _require(conn, user, "templates.use", now)
     row = _row(conn,
                "SELECT t.*, u.display_name AS owner_name"
@@ -1270,6 +1296,7 @@ def get_template(conn, user, template_id, now=None):
 
 def update_template(conn, user, template_id, kind, name, body,
                     visibility="privé", ip="", now=None):
+    """Modifie un modèle (propriétaire ou gestion), puis le relit."""
     _require(conn, user, "templates.use", now)
     current = get_template(conn, user, template_id, now)
     if not current["is_owner"] and not can_effective(
@@ -1300,6 +1327,7 @@ def update_template(conn, user, template_id, kind, name, body,
 
 
 def delete_template(conn, user, template_id, ip="", now=None):
+    """Supprime un modèle (propriétaire ou gestion), journalisé."""
     _require(conn, user, "templates.use", now)
     current = get_template(conn, user, template_id, now)
     if not current["is_owner"] and not can_effective(
@@ -1393,6 +1421,7 @@ def _official_hash(row):
 
 
 def list_official_documents(conn, user, limit=100, now=None):
+    """Documents officiels récents, pour ouvrir un circuit de signature."""
     _require(conn, user, "signatures.view", now)
     if not _table_exists(conn, "official_documents"):
         return []
@@ -1430,9 +1459,17 @@ def create_signature_circuit(conn, user, official_document_id,
                                   10 ** 9),))
     if document is None:
         raise V75Error("Document officiel introuvable.")
+    # POURQUOI refuser chaîne et booléens : « 12 » itéré donnerait
+    # les signataires 1 et 2, True vaudrait le compte 1, et
+    # int(infini) lèverait OverflowError au lieu de l'erreur métier.
+    if isinstance(signer_ids, (str, bytes)):
+        raise V75Error("Liste de signataires invalide.")
+    raw_signers = list(signer_ids or ())
+    if any(isinstance(s, bool) for s in raw_signers):
+        raise V75Error("Liste de signataires invalide.")
     try:
-        signers = [int(s) for s in (signer_ids or ())]
-    except (TypeError, ValueError):
+        signers = [int(s) for s in raw_signers]
+    except (TypeError, ValueError, OverflowError):
         raise V75Error("Liste de signataires invalide.") from None
     signers = list(dict.fromkeys(signers))
     if not signers or len(signers) > MAX_SIGNERS:
@@ -1487,6 +1524,7 @@ def _circuit_visible(conn, user, circuit, now=None):
 
 
 def get_signature_circuit(conn, user, circuit_id, now=None):
+    """Relit un circuit visible, avec ses étapes dans l'ordre."""
     _require(conn, user, "signatures.view", now)
     circuit = _row(conn,
                    "SELECT c.*, d.title AS document_title,"
@@ -1555,6 +1593,7 @@ def _current_step_for(conn, user, circuit_id, now=None):
 
 
 def sign_circuit_step(conn, user, circuit_id, ip="", now=None):
+    """Signe l'étape en cours si le document n'a pas changé."""
     _require(conn, user, "signatures.sign", now)
     circuit, step = _current_step_for(conn, user, circuit_id, now)
     document = _row(conn, "SELECT * FROM official_documents"
@@ -1643,6 +1682,7 @@ def refuse_circuit_step(conn, user, circuit_id, reason, ip="",
 
 
 def cancel_signature_circuit(conn, user, circuit_id, ip="", now=None):
+    """Annule un circuit (créateur ou gestion des signatures)."""
     _require(conn, user, "signatures.view", now)
     circuit = get_signature_circuit(conn, user, circuit_id, now)
     if not circuit["can_cancel"]:
@@ -1681,9 +1721,14 @@ def create_delegation(conn, user, grantee_id, permission, hours,
         raise V75Error("Vous ne pouvez déléguer qu'une permission "
                        "que votre rôle détient déjà (aucune "
                        "élévation, aucune chaîne).")
+    # POURQUOI booléen/infini refusés : True vaudrait 1 heure et
+    # int(infini) lève OverflowError, pas l'erreur métier (même
+    # règle que create_delegation80).
+    if isinstance(hours, bool):
+        raise V75Error("Durée invalide (en heures).")
     try:
         hours = int(hours)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise V75Error("Durée invalide (en heures).") from None
     if not 1 <= hours <= MAX_DELEGATION_HOURS:
         raise V75Error(f"Durée bornée : de 1 heure à "
@@ -1766,6 +1811,7 @@ def list_delegations(conn, user, limit=100, now=None):
 
 
 def revoke_delegation(conn, user, delegation_id, ip="", now=None):
+    """Révoque une délégation active (délégant ou EMPEREUR)."""
     _require(conn, user, "delegations.view", now)
     row = _delegation_row(
         conn, _bounded_int(delegation_id, 0, 0, 10 ** 9), now)
@@ -1866,11 +1912,13 @@ def usage_statistics(conn, user, days=30, scope="own", now=None):
 
 
 def hub_summary(conn, user, now=None):
+    """Compteurs du centre V7.5 : non lues, résumés, signatures, journal."""
     _require(conn, user, "v75.view", now)
     release_deferred_notifications(conn, user.id, now)
     stamp = iso(_moment(now))
 
     def count(sql, params):
+        """Compte les lignes d'une requête de comptage bornée."""
         row = _row(conn, sql, params)
         return int(row["n"]) if row else 0
 
@@ -1929,146 +1977,184 @@ class V75Service:
 
     # notifications
     def preferences(self, user):
+        """Adaptateur : préférences de notification de l'utilisateur."""
         return self._read(get_notification_preferences, user)
 
     def set_preference(self, user, category, channel, enabled,
                        ip=""):
+        """Adaptateur : règle une préférence de notification."""
         return self._write(set_notification_preference, user,
                            category, channel, enabled, ip=ip)
 
     def set_preferences(self, user, matrix, ip=""):
+        """Adaptateur : enregistre la matrice complète des préférences."""
         return self._write(set_notification_preferences, user,
                            matrix, ip=ip)
 
     def set_quiet_hours(self, user, start, end, offset, hour, ip=""):
+        """Adaptateur : règle heures calmes, décalage UTC et heure du résumé."""
         return self._write(set_quiet_hours, user, start, end, offset,
                            hour, ip=ip)
 
     def notifications(self, user, category="", unread_only=False):
+        """Adaptateur : notifications de l'utilisateur, filtrables."""
         return self._write(list_notifications, user, category,
                            unread_only)
 
     def mark_read(self, user, source, notification_id):
+        """Adaptateur : marque une notification comme lue."""
         return self._write(mark_notification_read, user, source,
                            notification_id)
 
     def mark_all_read(self, user, ip=""):
+        """Adaptateur : marque toutes les notifications comme lues."""
         return self._write(mark_all_notifications_read, user, ip=ip)
 
     def generate_digest(self, user, ip=""):
+        """Adaptateur : génère le résumé quotidien (idempotent par jour)."""
         return self._write(generate_daily_digest, user, ip=ip)
 
     def notification_maintenance(self):
+        """Adaptateur : libère les notifications différées échues."""
         return self._write(run_notification_maintenance)
 
     def dispatch(self, recipient_id, category, title, body="",
                  link="", urgent=False):
+        """Adaptateur : envoie une notification selon les préférences du destinataire."""
         return self._write(dispatch_notification, recipient_id,
                            category, title, body, link,
                            urgent=urgent)
 
     # versions
     def documents(self, user):
+        """Adaptateur : documents versionnés visibles par l'utilisateur."""
         return self._read(list_versionable_documents, user)
 
     def versions(self, user, document_id):
+        """Adaptateur : versions d'un document visible."""
         return self._read(list_document_versions, user, document_id)
 
     def diff(self, user, document_id, old_version, new_version):
+        """Adaptateur : compare deux versions d'un document visible."""
         return self._read(diff_document_versions, user, document_id,
                           old_version, new_version)
 
     def restore(self, user, document_id, version, ip=""):
+        """Adaptateur : restaure une version en créant une nouvelle version."""
         return self._write(restore_document_version, user,
                            document_id, version, ip=ip)
 
     # modèles
     def templates(self, user, kind=""):
+        """Adaptateur : modèles visibles, filtrables par type."""
         return self._read(list_templates, user, kind)
 
     def template(self, user, template_id):
+        """Adaptateur : relit un modèle visible."""
         return self._read(get_template, user, template_id)
 
     def create_template(self, user, kind, name, body,
                         visibility="privé", ip=""):
+        """Adaptateur : crée un modèle pour l'utilisateur."""
         return self._write(create_template, user, kind, name, body,
                            visibility, ip=ip)
 
     def update_template(self, user, template_id, kind, name, body,
                         visibility="privé", ip=""):
+        """Adaptateur : modifie un modèle autorisé."""
         return self._write(update_template, user, template_id, kind,
                            name, body, visibility, ip=ip)
 
     def delete_template(self, user, template_id, ip=""):
+        """Adaptateur : supprime un modèle autorisé."""
         return self._write(delete_template, user, template_id, ip=ip)
 
     def preview_template(self, user, template_id, values):
+        """Adaptateur : aperçu d'un modèle rempli, sans écriture."""
         return self._read(preview_template, user, template_id, values)
 
     def generate(self, user, template_id, values, title="",
                  recipient="", ip=""):
+        """Adaptateur : génère un document depuis un modèle rempli."""
         return self._write(generate_from_template, user, template_id,
                            values, title=title, recipient=recipient,
                            ip=ip)
 
     # signatures
     def officials(self, user):
+        """Adaptateur : documents officiels récents."""
         return self._read(list_official_documents, user)
 
     def users(self, user):
+        """Adaptateur : annuaire minimal des comptes actifs."""
         return self._read(list_active_users, user)
 
     def circuits(self, user):
+        """Adaptateur : circuits de signature visibles."""
         return self._read(list_signature_circuits, user)
 
     def circuit(self, user, circuit_id):
+        """Adaptateur : relit un circuit de signature visible."""
         return self._read(get_signature_circuit, user, circuit_id)
 
     def create_circuit(self, user, document_id, signer_ids, ip=""):
+        """Adaptateur : ouvre un circuit de signature ordonné."""
         return self._write(create_signature_circuit, user,
                            document_id, signer_ids, ip=ip)
 
     def sign(self, user, circuit_id, ip=""):
+        """Adaptateur : signe l'étape en cours du circuit."""
         return self._write(sign_circuit_step, user, circuit_id,
                            ip=ip)
 
     def refuse(self, user, circuit_id, reason, ip=""):
+        """Adaptateur : refuse l'étape en cours, avec motif."""
         return self._write(refuse_circuit_step, user, circuit_id,
                            reason, ip=ip)
 
     def cancel_circuit(self, user, circuit_id, ip=""):
+        """Adaptateur : annule un circuit de signature."""
         return self._write(cancel_signature_circuit, user,
                            circuit_id, ip=ip)
 
     # délégations
     def delegations(self, user):
+        """Adaptateur : délégations concernant l'utilisateur."""
         return self._read(list_delegations, user)
 
     def delegable(self, user):
+        """Adaptateur : permissions que l'utilisateur peut déléguer."""
         return self._read(delegable_permissions, user)
 
     def create_delegation(self, user, grantee_id, permission, hours,
                           reason="", ip=""):
+        """Adaptateur : crée une délégation temporaire bornée."""
         return self._write(create_delegation, user, grantee_id,
                            permission, hours, reason=reason, ip=ip)
 
     def revoke_delegation(self, user, delegation_id, ip=""):
+        """Adaptateur : révoque une délégation active."""
         return self._write(revoke_delegation, user, delegation_id,
                            ip=ip)
 
     def can(self, user, permission):
+        """Adaptateur : permission effective (rôle ou délégation active)."""
         return self._read(can_effective, user, permission)
 
     # journal / statistiques / centre
     def object_history(self, user, object_type, object_id):
+        """Adaptateur : historique des changements d'un objet."""
         return self._read(object_history, user, object_type,
                           object_id)
 
     def recent_changes(self, user, object_type=""):
+        """Adaptateur : changements récents visibles."""
         return self._read(recent_changes, user, object_type)
 
     def usage(self, user, days=30, scope="own"):
+        """Adaptateur : statistiques d'usage agrégées, sans contenu."""
         return self._read(usage_statistics, user, days, scope)
 
     def hub(self, user):
+        """Adaptateur : compteurs du centre V7.5."""
         return self._write(hub_summary, user)

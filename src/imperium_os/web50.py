@@ -7,8 +7,6 @@ route est traitée. Permissions vérifiées côté serveur à chaque route.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from http import HTTPStatus
-from urllib.parse import quote
 
 from . import views50
 from .empire50 import V5Error
@@ -124,8 +122,9 @@ def _render(app, handler, user, csrf, path, notice="", error="",
 
 
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    """Routes GET V5 : True si traitée, False si ce n'est pas une route V5."""
     if path.startswith("/export/") and path.endswith(".csv"):
-        if not user.can("export.manage"):
+        if user is None or not user.can("export.manage"):
             handler.forbidden(user)
             return True
         module = path[len("/export/"):-len(".csv")]
@@ -138,7 +137,7 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
                            disposition=f'attachment; filename="imperium-{module}.csv"')
         return True
     if path == "/calendar.ics":
-        if not user.can("calendar.view"):
+        if user is None or not user.can("calendar.view"):
             handler.forbidden(user)
             return True
         handler.send_bytes(app.v5.export_ics().encode("utf-8"),
@@ -147,6 +146,7 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
         return True
     if path not in GET_ROUTES:
         return False
+    query = query if isinstance(query, dict) else {}
     permission = {"/v5": "v5.view", "/goals": "goals.view",
                   "/maintenance": "maintenance.view",
                   "/calendar": "calendar.view", "/stats": "stats.view",
@@ -154,14 +154,15 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
                   "/quality": "quality.manage", "/focus": "focus.view",
                   "/wall": "wall.view", "/fulltext": "search.view",
                   "/webhooks": "webhooks.manage"}[path]
-    if not user.can(permission):
+    if user is None or not user.can(permission):
         handler.forbidden(user)
         return True
     return _render(app, handler, user, csrf, path, query=query,
-                   notice=str(query.get("notice", ""))[:300])
+                   notice=str(query.get("notice") or "")[:300])
 
 
 def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
+    """Routes POST V5 (CSRF déjà vérifié) : True si traitée, False sinon."""
     if path not in POST_ROUTES:
         return False
     v5 = app.v5
@@ -188,7 +189,8 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
         "/webhooks/delete": ("/webhooks", "webhooks.manage"),
     }
     back, permission = routes[path]
-    if not user.can(permission):
+    form = form or {}
+    if user is None or not user.can(permission):
         handler.forbidden(user)
         return True
     produced, repair, new_secret = None, None, ""

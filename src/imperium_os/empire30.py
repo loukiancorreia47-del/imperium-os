@@ -10,6 +10,15 @@ Honnêteté : ce qui dépend d'Ollama, d'un modèle vision/image ou du
 navigateur le dit et retombe proprement ; les simulations sont étiquetées
 SIMULATION ; rien n'est inventé (départements, règnes, capitale).
 Bibliothèque standard uniquement.
+Guide de lecture (pour découvrir le fichier) : la classe
+``V3Service`` regroupe tout, par grandes sections repérées par des
+bandeaux de commentaires — A mémoire unifiée, A2 Pont Impérial,
+A3 journal, B Gardiens et Conseil, C actions préparées, D quotidien
+(tâches, notes, réception), E Empire gouverné, F machine et
+sauvegardes, F2 télécommande, G atelier, G2 sécurité d'État.
+Chaque méthode publique vérifie d'abord la permission de l'acteur
+(``_require``), puis lit ou écrit en base, puis journalise dans
+l'audit. Les erreurs affichables sont des ``V3Error`` en français.
 """
 from __future__ import annotations
 
@@ -27,7 +36,7 @@ import unicodedata
 import urllib.request
 import zipfile
 import zlib
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import __version__
@@ -38,9 +47,8 @@ from .hardening55 import (HardeningError, generate_update_key,
 from .hardening60 import Hardening60Error, loads_json_bounded
 from .identity import IdentityError, User
 from .modules import ARCHIVE_CATEGORIES, CONFIDENTIAL_CATEGORY, EmpireService
-from .security import (hash_token, is_sealed, new_token, seal_field,
-                       unseal_field, vault_decrypt, vault_encrypt,
-                       vault_setup, vault_unlock_keys)
+from .security import (is_sealed, seal_field, unseal_field,
+                       vault_encrypt, vault_setup, vault_unlock_keys)
 
 GUARDIANS = (
     ("G-001", "Gardien des Archives", "Service Mémoire Impériale",
@@ -85,6 +93,7 @@ def _validate_bridge_bounds(payload) -> None:
     nœuds : une structure DAG ne peut pas exploser à la sérialisation).
     """
     def refuse(reason):
+        """Aide locale : voir le contexte de la fonction englobante."""
         raise V3Error(f"Import refusé : payload du Pont {reason}.")
     nodes = 0
     string_chars = 0
@@ -153,6 +162,8 @@ class V3Error(IdentityError):
 
 
 def _clean(value, limit=500):
+    """Texte nettoyé : converti en chaîne, espaces de bord retirés,
+    longueur bornée."""
     if value is None:
         return ""
     if not isinstance(value, str):
@@ -161,11 +172,14 @@ def _clean(value, limit=500):
 
 
 def _norm(text: str) -> str:
+    """Texte en minuscules sans accents, pour comparer sans tenir compte
+    des accents."""
     text = unicodedata.normalize("NFKD", (text or "").lower())
     return "".join(c for c in text if not unicodedata.combining(c))
 
 
 def _tokens(text: str) -> set:
+    """Mots significatifs d'un texte (3 lettres et plus, sans mots vides)."""
     return {t for t in re.findall(r"[a-z0-9]{3,}", _norm(text))
             if t not in _STOP}
 
@@ -194,12 +208,21 @@ def extractive_summary(text: str, sentences: int = 3) -> str:
     parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", clean) if len(p) > 30]
     if not parts:
         return clean[:400] + "…"
+    # Fréquences réelles : chaque occurrence d'un mot compte, pas
+    # seulement sa présence (sinon toutes les phrases se valent).
     freq = {}
-    for tok in _tokens(clean):
-        freq[tok] = freq.get(tok, 0) + 1
-    scored = sorted(parts, key=lambda p: sum(freq.get(t, 0)
-                                             for t in _tokens(p)), reverse=True)
-    chosen = [p for p in parts if p in scored[:sentences]]
+    for tok in re.findall(r"[a-z0-9]{3,}", _norm(clean)):
+        if tok not in _STOP:
+            freq[tok] = freq.get(tok, 0) + 1
+    # Phrases identiques dédoublonnées avant le choix : une phrase
+    # répétée dans le texte ne doit pas remplir tout le résumé.
+    uniques = list(dict.fromkeys(parts))
+    scored = sorted(range(len(uniques)),
+                    key=lambda i: sum(freq.get(t, 0)
+                                      for t in _tokens(uniques[i])),
+                    reverse=True)
+    # Ordre de lecture d'origine conservé dans le résumé final.
+    chosen = [uniques[i] for i in sorted(scored[:max(1, sentences)])]
     return " ".join(chosen)[:900]
 
 
@@ -207,13 +230,12 @@ def detect_deadline(text: str) -> str | None:
     """Détecte une échéance explicite (JJ/MM/AAAA ou AAAA-MM-JJ)."""
     for pattern, order in ((r"\b(\d{4})-(\d{2})-(\d{2})\b", (0, 1, 2)),
                            (r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", (2, 1, 0))):
-        m = re.search(pattern, text or "")
-        if m:
+        for m in re.finditer(pattern, text or ""):
             parts = [int(m.group(i + 1)) for i in order]
             try:
                 return date(parts[0], parts[1], parts[2]).isoformat()
             except ValueError:
-                continue
+                continue  # date impossible : on cherche la suivante
     return None
 
 
@@ -224,7 +246,11 @@ def extract_pdf_text(data: bytes) -> tuple[str, str]:
     c'est dit, pas simulé.
     """
     texts = []
-    for m in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
+    if not isinstance(data, (bytes, bytearray)):
+        return "", ("Aucun texte extractible : PDF probablement scanné "
+                    "en image. OCR non disponible en bibliothèque "
+                    "standard.")
+    for m in re.finditer(rb"stream\r?\n(.*?)endstream", bytes(data), re.S):
         raw = m.group(1)[:2_000_000]
         try:
             # Décompression bornée : une bombe zlib ne sature pas la mémoire.
@@ -248,15 +274,19 @@ def extract_pdf_text(data: bytes) -> tuple[str, str]:
 
 def classify_document(title: str, content: str) -> str:
     """Classement automatique par règles transparentes (12 catégories)."""
-    text = _norm(title + " " + content[:2000])
+    text = _norm(str(title or "") + " " + str(content or "")[:2000])
     rules = [
         ("02 — Constitution", ("constitution", "article ", "amendement")),
         ("07 — Décisions impériales", ("decision", "decret", "ordre imperial", "arbitrage")),
-        ("03 — Institutions", ("chancelier", "conseil imperial", "conseil populaire", "departement", "institution")),
+        ("03 — Institutions", ("chancelier", "conseil imperial",
+                               "conseil populaire", "departement",
+                               "institution")),
         ("01 — Histoire impériale", ("empereur", "regne", "orgon", "histoire", "dynastie")),
         ("06 — Dynasties et succession", ("succession", "dynastie", "heritier")),
         ("05 — Personnalités", ("salazar", "chandelier", "personnalite", "biographie")),
-        ("08 — Projets informatiques", ("imperium os", "nova os", "ollama", "python", "code", "logiciel")),
+        ("08 — Projets informatiques", ("imperium os", "nova os",
+                                        "ollama", "python", "code",
+                                        "logiciel")),
         ("10 — Rapports", ("rapport", "compte rendu", "bilan")),
         ("11 — Documents confidentiels", ("confidentiel", "secret", "attestation", "tiers payant")),
         ("12 — Éléments à valider", ("a verifier", "a valider", "a retrouver")),
@@ -269,6 +299,8 @@ def classify_document(title: str, content: str) -> str:
 
 
 class V3Service:
+    """Tous les modules v3.0, regroupés par sections (voir le guide en tête
+    de fichier)."""
     def __init__(self, db: Database, empire: EmpireService, control=None,
                  assistant=None, project_root: str | Path | None = None):
         self.db = db
@@ -281,6 +313,7 @@ class V3Service:
     # -- utilitaires -----------------------------------------------------------
     @staticmethod
     def _require(actor: User, permission: str) -> None:
+        """Vérifie une permission ; lève V3Error si le rôle ne l'a pas."""
         if not actor.can(permission):
             raise V3Error("Votre rôle ne vous autorise pas cette action.")
 
@@ -306,10 +339,12 @@ class V3Service:
         return [dict(r) for r in result["items"]], result["total"]
 
     def setting(self, key: str, default: str = "") -> str:
+        """Lit un réglage en base ; renvoie le défaut si absent ou vide."""
         row = self.db.query_one("SELECT value FROM settings WHERE key = ?", (key,))
         return row["value"] if row and row["value"] else default
 
     def set_setting(self, actor: User, key: str, value: str) -> None:
+        """Écrit un réglage en base (création ou remplacement)."""
         now = iso(utcnow())
         self.db.execute(
             "INSERT INTO settings(key, value, updated_at, updated_by)"
@@ -319,6 +354,8 @@ class V3Service:
             (key, value, now, actor.username))
 
     def _notify(self, title, body="", kind="info", link=""):
+        """Envoie une notification si le module de contrôle est branché ;
+        jamais bloquant."""
         if self.control is not None:
             try:
                 self.control.notify(title, body, kind, link)
@@ -326,6 +363,7 @@ class V3Service:
                 pass
 
     def _log_action(self, actor, kind, title, inverse: dict):
+        """Consigne une action annulable (son inverse servira à undo_last)."""
         self.db.execute(
             "INSERT INTO action_log(kind, title, inverse, created_at, created_by)"
             " VALUES (?, ?, ?, ?, ?)",
@@ -573,6 +611,8 @@ class V3Service:
     # A2. PONT IMPÉRIAL (export / import synchronisé, conflits arbitrés)
     # =====================================================================
     def bridge_folder(self) -> str:
+        """Dossier d'échange du Pont (réglage, ou dossier « pont » à côté de la
+        base)."""
         default = str(Path(self.db.path).parent / "pont") \
             if str(self.db.path) != ":memory:" else ""
         return self.setting("bridge_folder", default)
@@ -606,13 +646,18 @@ class V3Service:
         return key
 
     def bridge_export_payload(self, actor: User) -> dict:
+        """Construit le paquet d'export du Pont, haché et signé ; le
+        confidentiel en est exclu."""
         self._require(actor, "bridge.manage")
         def rows(sql):
+            """Aide locale : voir le contexte de la fonction englobante."""
             return [dict(r) for r in self.db.query(sql)]
         payload = {
             "format": BRIDGE_FORMAT, "version": __version__,
             "exported_at": iso(utcnow()), "exported_by": actor.username,
-            "decisions": rows("SELECT title, decision_date, body, status, author FROM decisions WHERE deleted_at IS NULL"),
+            "decisions": rows(
+                "SELECT title, decision_date, body, status, author"
+                " FROM decisions WHERE deleted_at IS NULL"),
             # Documents confidentiels exclus de l'export (V5) : ils ne
             # quittent jamais la machine via le dossier synchronisé.
             "documents": rows(
@@ -620,8 +665,12 @@ class V3Service:
                 " WHERE deleted_at IS NULL AND category != '"
                 + CONFIDENTIAL_CATEGORY + "'"),
             "personnel": rows("SELECT name, function, rank, status, notes FROM personnel"),
-            "departments": rows("SELECT position, name, director, description, status FROM departments ORDER BY position"),
-            "tasks": rows("SELECT title, category, due_at, priority, status, notes FROM tasks WHERE deleted_at IS NULL"),
+            "departments": rows(
+                "SELECT position, name, director, description, status"
+                " FROM departments ORDER BY position"),
+            "tasks": rows(
+                "SELECT title, category, due_at, priority, status, notes"
+                " FROM tasks WHERE deleted_at IS NULL"),
             "notes": rows("SELECT title, body, category FROM notes WHERE deleted_at IS NULL"),
             "journal": rows("SELECT day, title, body FROM journal_entries ORDER BY day"),
             "reigns": rows("SELECT number, name, facts, status FROM reigns"),
@@ -638,6 +687,8 @@ class V3Service:
         return payload
 
     def bridge_export(self, actor: User, ip: str = "") -> dict:
+        """Exporte le Pont : paquet signé, fichier JSON dans le dossier si
+        configuré, audit."""
         payload = self.bridge_export_payload(actor)
         folder = self.bridge_folder()
         path = ""
@@ -719,13 +770,13 @@ class V3Service:
             for item in value:
                 if not isinstance(item, dict):
                     raise V3Error(
-                        f"Import refusé : élément invalide dans "
+                        "Import refusé : élément invalide dans "
                         f"« {section} ».")
                 for field_value in item.values():
                     if field_value is not None and not isinstance(
                             field_value, (str, int, float, bool)):
                         raise V3Error(
-                            f"Import refusé : valeur invalide dans "
+                            "Import refusé : valeur invalide dans "
                             f"« {section} ».")
         added = duplicates = conflicts = 0
         now = iso(utcnow())
@@ -754,11 +805,15 @@ class V3Service:
                 "SELECT day, body FROM journal_entries")}
 
             def conflict(subject, local, remote):
+                """Aide locale : voir le contexte de la fonction englobante."""
                 nonlocal conflicts
+                # str() : un payload signé peut contenir des nombres,
+                # le découpage ne doit pas planter l'import entier.
                 self.db.execute(
                     "INSERT INTO bridge_conflicts(subject, local_text,"
                     " remote_text, created_at) VALUES (?, ?, ?, ?)",
-                    (subject[:300], local[:2000], remote[:2000], now))
+                    (str(subject)[:300], str(local or "")[:2000],
+                     str(remote or "")[:2000], now))
                 conflicts += 1
 
             for item in payload.get("decisions", [])[:500]:
@@ -844,8 +899,8 @@ class V3Service:
                         " created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                         (day, _clean(item.get("title", ""), 200)
                          or f"Chronique du {day}",
-                         item.get("body", "")[:20000], now, now))
-                    local_journal[day] = item.get("body", "")
+                         str(item.get("body") or "")[:20000], now, now))
+                    local_journal[day] = str(item.get("body") or "")
                     added += 1
                 elif local_journal[day] == item.get("body", ""):
                     duplicates += 1
@@ -870,6 +925,8 @@ class V3Service:
                 "summary": summary}
 
     def bridge_import_folder(self, actor: User, ip: str = "") -> dict:
+        """Importe tous les JSON du dossier du Pont ; un fichier fautif est
+        refusé sans avorter le lot."""
         folder = self.bridge_folder()
         if not folder or not Path(folder).is_dir():
             raise V3Error("Dossier du Pont introuvable : configurez-le d'abord.")
@@ -900,6 +957,8 @@ class V3Service:
 
     def bridge_state(self, actor: User, limit: int = 20, offset: int = 0,
                      conflicts_limit: int = 200) -> dict:
+        """État du Pont pour la page : dossier, clé, échanges et conflits en
+        attente."""
         self._require(actor, "bridge.manage")
         exchanges, exchanges_total = self._paged_rows(
             "SELECT * FROM bridge_exchanges ORDER BY id DESC",
@@ -920,6 +979,8 @@ class V3Service:
 
     def resolve_conflict(self, actor: User, conflict_id: int, choice: str,
                          ip: str = "") -> None:
+        """Arbitre un conflit du Pont (local conservé ou distant retenu en note
+        tracée)."""
         self._require(actor, "bridge.manage")
         row = self.db.query_one(
             "SELECT * FROM bridge_conflicts WHERE id = ? AND status = 'En attente'",
@@ -948,8 +1009,14 @@ class V3Service:
     # =====================================================================
     def generate_journal(self, actor: User, day: str = "", ip: str = "") -> dict:
         # Écriture depuis l'audit complet : réservée aux gestionnaires (V5).
+        """Génère la chronique d'un jour depuis le journal d'audit et
+        l'enregistre."""
         self._require(actor, "journal.manage")
-        day = day or date.today().isoformat()
+        day = _clean(day, 10) or date.today().isoformat()
+        try:
+            day = date.fromisoformat(day).isoformat()
+        except ValueError:
+            raise V3Error("Jour invalide : format attendu AAAA-MM-JJ.")
         events = self.db.query(
             "SELECT created_at, actor_username, event, details FROM audit_log"
             " WHERE substr(created_at, 1, 10) = ? ORDER BY id", (day,))
@@ -973,6 +1040,8 @@ class V3Service:
         return {"day": day, "body": body, "events": len(events)}
 
     def list_journal(self, actor: User, limit: int = 60, offset: int = 0):
+        """Chroniques du règne, de la plus récente à la plus ancienne (page
+        bornée)."""
         self._require(actor, "journal.view")
         limit, offset = self._page(limit, offset, default_limit=60)
         return [dict(r) for r in self.db.query(
@@ -984,6 +1053,8 @@ class V3Service:
     # =====================================================================
     def guardians_state(self, actor: User, limit: int = 40,
                         offset: int = 0) -> dict:
+        """Les six Gardiens et leurs missions, avec le nombre de missions en
+        attente."""
         self._require(actor, "guardians.view")
         # Une requête GROUP BY au lieu d'un COUNT par Gardien (N+1).
         open_counts = {row["guardian"]: row["n"] for row in self.db.query(
@@ -1001,6 +1072,7 @@ class V3Service:
 
     def create_mission(self, actor: User, guardian: str, title: str,
                        detail: str = "", ip: str = "") -> int:
+        """Crée une mission pour un Gardien (G-001 à G-006) et la journalise."""
         self._require(actor, "guardians.manage")
         if guardian not in {g[0] for g in GUARDIANS}:
             raise V3Error("Gardien inconnu (G-001 à G-006).")
@@ -1055,6 +1127,8 @@ class V3Service:
         return {"status": status, "result": result, "source": source}
 
     def council_ask(self, actor: User, question: str, ip: str = "") -> int:
+        """Pose une question au Conseil : un avis par Gardien via Ollama, ou
+        attente honnête."""
         self._require(actor, "council.manage")
         question = _clean(question, 1000)
         if not question:
@@ -1095,6 +1169,7 @@ class V3Service:
 
     def council_state(self, actor: User, limit: int = 20,
                       offset: int = 0) -> dict:
+        """Sessions du Conseil récentes, avis décodés (page bornée)."""
         self._require(actor, "council.view")
         limit, offset = self._page(limit, offset, default_limit=20)
         sessions = []
@@ -1111,6 +1186,8 @@ class V3Service:
 
     def council_decide(self, actor: User, session_id: int, decision: str,
                        ip: str = "") -> None:
+        """Enregistre la décision impériale d'une session et l'inscrit au
+        registre (une seule fois)."""
         self._require(actor, "council.manage")
         decision = _clean(decision, 2000)
         if not decision:
@@ -1119,6 +1196,10 @@ class V3Service:
             "SELECT * FROM council_sessions WHERE id = ?", (session_id,))
         if row is None:
             raise V3Error("Session du Conseil introuvable.")
+        if row["decided_at"]:
+            # Sans ce garde, chaque nouvel appel inscrivait une
+            # décision VALIDÉE supplémentaire au registre.
+            raise V3Error("Session du Conseil déjà tranchée.")
         with self.db.transaction():
             self.db.execute(
                 "UPDATE council_sessions SET decision = ?, decided_at = ?"
@@ -1141,6 +1222,8 @@ class V3Service:
 
     def propose_action(self, actor: User, kind: str, title: str,
                        payload: dict, ip: str = "") -> int:
+        """Prépare une action de 7874 en attente de validation impériale ; rien
+        n'est exécuté."""
         self._require(actor, "actions.manage")
         if kind not in self.ACTION_KINDS:
             raise V3Error("Type d'action préparée inconnu.")
@@ -1167,9 +1250,10 @@ class V3Service:
         """
         if not actor.can("actions.manage"):
             return None
-        text = _norm(message)
         patterns = [
-            ("decision", r"(?:cr[eé]e|enregistre|ajoute)(?:-moi)? (?:une )?d[eé]cision\s*[:\-]?\s*(.+)"),
+            ("decision",
+             r"(?:cr[eé]e|enregistre|ajoute)(?:-moi)?"
+             r" (?:une )?d[eé]cision\s*[:\-]?\s*(.+)"),
             ("tache", r"(?:cr[eé]e|ajoute)(?:-moi)? (?:une )?t[aâ]che\s*[:\-]?\s*(.+)"),
             ("rappel", r"rappelle-moi (?:de |d')?(.+)"),
             ("note", r"(?:note|m[eé]morise)\s*[:\-]?\s*(.+)"),
@@ -1193,6 +1277,7 @@ class V3Service:
 
     def list_actions(self, actor: User, limit: int = 40,
                      offset: int = 0) -> dict:
+        """Actions préparées et leur état (page bornée)."""
         self._require(actor, "actions.manage")
         rows, total = self._paged_rows(
             "SELECT * FROM pending_actions ORDER BY id DESC",
@@ -1203,6 +1288,8 @@ class V3Service:
 
     def decide_action(self, actor: User, action_id: int, approve: bool,
                       ip: str = "") -> dict:
+        """Valide (exécute sous savepoint) ou rejette une action préparée ;
+        échec consigné, jamais masqué."""
         self._require(actor, "actions.manage")
         row = self.db.query_one(
             "SELECT * FROM pending_actions WHERE id = ? AND status = 'En attente'",
@@ -1218,7 +1305,12 @@ class V3Service:
                 self.db.audit("action.rejetee", actor.id, actor.username,
                               f"Action rejetée : {row['title']}", ip)
             return {"status": "Rejetée"}
-        payload = json.loads(row["payload"] or "{}")
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
         title = payload.get("title") or row["title"]
         body = payload.get("body", "")
         result = ""
@@ -1285,6 +1377,8 @@ class V3Service:
     # =====================================================================
     def create_task(self, actor, title, category="Empire", due_at="",
                     priority="Normale", notes="", ip="") -> int:
+        """Crée une tâche du Bureau de l'Empereur, échéance réelle vérifiée,
+        action annulable."""
         self._require(actor, "tasks.manage")
         title = _clean(title, 200)
         if not title:
@@ -1292,8 +1386,11 @@ class V3Service:
         if priority not in ("Basse", "Normale", "Haute", "Impériale"):
             priority = "Normale"
         due = _clean(due_at, 20) or None
-        if due and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
-            raise V3Error("Échéance invalide (AAAA-MM-JJ).")
+        if due:
+            try:
+                due = date.fromisoformat(due).isoformat()
+            except ValueError:
+                raise V3Error("Échéance invalide (AAAA-MM-JJ).")
         now = iso(utcnow())
         with self.db.transaction():
             tid = self.db.execute(
@@ -1310,6 +1407,8 @@ class V3Service:
             return tid
 
     def tasks_state(self, actor, limit: int = 500, offset: int = 0) -> dict:
+        """Tâches visibles (page bornée), catégories et nombre de retards
+        calculé en SQL."""
         self._require(actor, "tasks.view")
         self._remind_due_tasks(actor)
         tasks, total = self._paged_rows(
@@ -1344,10 +1443,11 @@ class V3Service:
                     chunk = ids[start:start + 500]
                     marks = ",".join("?" * len(chunk))
                     self.db.execute(
-                        f"UPDATE tasks SET reminded_at = ?"
+                        "UPDATE tasks SET reminded_at = ?"
                         f" WHERE id IN ({marks})", (now, *chunk))
 
     def complete_task(self, actor, task_id, ip="") -> None:
+        """Marque une tâche terminée ; annulable via undo_last."""
         self._require(actor, "tasks.manage")
         row = self.db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
         if row is None:
@@ -1362,10 +1462,12 @@ class V3Service:
                           f"Tâche terminée : {row['title']}", ip)
 
     def delete_task(self, actor, task_id, ip="") -> None:
+        """Met une tâche à la corbeille (suppression douce, restaurable)."""
         self._require(actor, "tasks.manage")
         self._trash(actor, "tache", task_id, ip)
 
     def create_note(self, actor, title, body="", category="Note", ip="") -> int:
+        """Crée une note ; titre déduit du début du texte s'il est absent."""
         self._require(actor, "notes.manage")
         title = _clean(title, 200) or _clean(body, 60) or "Note sans titre"
         now = iso(utcnow())
@@ -1382,6 +1484,7 @@ class V3Service:
             return nid
 
     def notes_state(self, actor, limit: int = 500, offset: int = 0) -> dict:
+        """Notes visibles, plus récentes d'abord (page bornée)."""
         self._require(actor, "notes.view")
         notes, total = self._paged_rows(
             "SELECT * FROM notes WHERE deleted_at IS NULL ORDER BY id DESC",
@@ -1405,6 +1508,8 @@ class V3Service:
 
     def inbox_add(self, actor, kind, title, content="", filename="",
                   data: bytes | None = None, ip="") -> int:
+        """Dépose un élément en boîte de réception : texte extrait, résumé et
+        échéance détectés."""
         self._require(actor, "inbox.manage")
         title = _clean(title, 200) or _clean(filename, 200) or "Dépôt sans titre"
         extract_note = ""
@@ -1447,6 +1552,8 @@ class V3Service:
         return iid
 
     def inbox_state(self, actor, limit: int = 500, offset: int = 0) -> dict:
+        """Dépôts de la boîte de réception (page bornée, sans le contenu
+        complet)."""
         self._require(actor, "inbox.view")
         items, total = self._paged_rows(
             "SELECT id, kind, title, summary, extract_note, deadline, status,"
@@ -1455,11 +1562,15 @@ class V3Service:
         return {"items": items, "total": total}
 
     def inbox_archive(self, actor, item_id, ip="") -> dict:
+        """Classe un dépôt dans les archives (catégorie déduite) ; une seule
+        fois par dépôt."""
         self._require(actor, "inbox.manage")
         row = self.db.query_one(
             "SELECT * FROM inbox_items WHERE id = ?", (item_id,))
         if row is None:
             raise V3Error("Dépôt introuvable.")
+        if row["status"] == "Classé" or row["document_id"]:
+            raise V3Error("Dépôt déjà classé dans les archives.")
         category = classify_document(row["title"], row["content"])
         with self.db.transaction():
             doc = self.empire.create_document(
@@ -1473,6 +1584,7 @@ class V3Service:
             return {"category": category, "document_id": doc["id"]}
 
     def inbox_reminder(self, actor, item_id, ip="") -> int:
+        """Crée une tâche de rappel à partir de l'échéance détectée d'un dépôt."""
         self._require(actor, "inbox.manage")
         row = self.db.query_one(
             "SELECT * FROM inbox_items WHERE id = ?", (item_id,))
@@ -1502,9 +1614,9 @@ class V3Service:
                     errors += 1
                     continue
                 title = _clean(item.get("title", ""), 200)
-                content = (item.get("content") or "")[:60000]
-                if not isinstance(content, str):
-                    content = str(content)
+                # Texte d'abord, découpage ensuite : un contenu
+                # numérique plantait tout le lot sur le [:60000].
+                content = str(item.get("content") or "")[:60000]
                 if not title and not content:
                     continue
                 title = title or _clean(content, 60) or "Document importé"
@@ -1536,6 +1648,8 @@ class V3Service:
         return report
 
     def import_folder(self, actor, folder: str, ip="") -> dict:
+        """Importe les fichiers .md/.txt d'un dossier local (liens symboliques
+        jamais suivis)."""
         self._require(actor, "import.manage")
         path = Path(folder or "")
         if not path.is_dir():
@@ -1564,6 +1678,8 @@ class V3Service:
                      "decision": "decisions", "document": "documents"}
 
     def _trash(self, actor, kind, ref_id, ip="") -> None:
+        """Suppression douce commune : entrée de corbeille + deleted_at, dans
+        une transaction."""
         table = self._TRASH_TABLES.get(kind)
         if table is None:
             raise V3Error("Type d'élément inconnu pour la corbeille.")
@@ -1588,10 +1704,13 @@ class V3Service:
                           f"À la corbeille ({kind}) : {title}", ip)
 
     def trash_document(self, actor, document_id, ip=""):
+        """Met un document d'archives à la corbeille (restaurable)."""
         self._require(actor, "trash.manage")
         self._trash(actor, "document", document_id, ip)
 
     def trash_state(self, actor, limit: int = 200, offset: int = 0) -> dict:
+        """Contenu de la corbeille et versions de documents récentes (pages
+        bornées)."""
         self._require(actor, "trash.manage")
         items, total = self._paged_rows(
             "SELECT * FROM trash_items WHERE restored_at IS NULL"
@@ -1604,13 +1723,16 @@ class V3Service:
                 "versions_total": versions_total}
 
     def restore_trash(self, actor, trash_id, ip="") -> None:
+        """Restaure un élément de la corbeille dans son registre d'origine."""
         self._require(actor, "trash.manage")
         row = self.db.query_one(
             "SELECT * FROM trash_items WHERE id = ? AND restored_at IS NULL",
             (trash_id,))
         if row is None:
             raise V3Error("Élément de corbeille introuvable.")
-        table = self._TRASH_TABLES[row["kind"]]
+        table = self._TRASH_TABLES.get(row["kind"])
+        if table is None:
+            raise V3Error("Type d'élément inconnu pour la restauration.")
         with self.db.transaction():
             self.db.execute(
                 f"UPDATE {table} SET deleted_at = NULL WHERE id = ?",
@@ -1646,6 +1768,8 @@ class V3Service:
             return doc
 
     def undo_last(self, actor, ip="") -> dict:
+        """Annule la dernière action annulable consignée (tâche, note,
+        corbeille…)."""
         self._require(actor, "trash.manage")
         with self.db.transaction():
             row = self.db.query_one(
@@ -1653,7 +1777,12 @@ class V3Service:
                 " ORDER BY id DESC LIMIT 1")
             if row is None:
                 raise V3Error("Aucune action à annuler.")
-            inverse = json.loads(row["inverse"] or "{}")
+            try:
+                inverse = json.loads(row["inverse"] or "{}")
+            except json.JSONDecodeError:
+                inverse = {}
+            if not isinstance(inverse, dict):
+                inverse = {}
             kind = inverse.get("undo", "")
             if kind == "delete_task":
                 self.db.execute(
@@ -1668,7 +1797,11 @@ class V3Service:
                     "UPDATE tasks SET status = 'À faire' WHERE id = ?",
                     (inverse["id"],))
             elif kind == "restore_trash":
-                table = self._TRASH_TABLES[inverse["kind"]]
+                table = self._TRASH_TABLES.get(inverse.get("kind"))
+                if table is None:
+                    raise V3Error(
+                        "Cette action ne peut pas être annulée "
+                        "automatiquement.")
                 self.db.execute(
                     f"UPDATE {table} SET deleted_at = NULL WHERE id = ?",
                     (inverse["id"],))
@@ -1687,6 +1820,8 @@ class V3Service:
     # =====================================================================
     def territories_state(self, actor, limit: int = 500,
                           offset: int = 0) -> dict:
+        """Territoires de l'Empire et capitale déclarée, ou mention honnête si
+        non définie."""
         self._require(actor, "territories.view")
         territories, total = self._paged_rows(
             "SELECT * FROM territories ORDER BY kind, name",
@@ -1699,6 +1834,7 @@ class V3Service:
 
     def create_territory(self, actor, name, kind, governor="", status="À définir",
                          alert="", notes="", ip="") -> int:
+        """Ajoute un territoire (gouvernement national, capitale…) au registre."""
         self._require(actor, "territories.manage")
         name = _clean(name, 160)
         if not name:
@@ -1717,6 +1853,7 @@ class V3Service:
             return tid
 
     def delete_territory(self, actor, territory_id, ip="") -> None:
+        """Retire un territoire du registre ; journalisé."""
         self._require(actor, "territories.manage")
         with self.db.transaction():
             self.db.execute("DELETE FROM territories WHERE id = ?",
@@ -1725,6 +1862,8 @@ class V3Service:
                           f"Territoire {territory_id} retiré.", ip)
 
     def economy_state(self, actor, limit: int = 40, offset: int = 0) -> dict:
+        """Comptes d'économie, soldes calculés en SQL, écritures récentes et
+        total."""
         self._require(actor, "economy.view")
         # Soldes en une requête LEFT JOIN/GROUP BY (avant : 1 SUM par
         # compte, N+1 avec connexion par requête).
@@ -1746,6 +1885,7 @@ class V3Service:
                           for a in accounts]}
 
     def economy_account(self, actor, name, kind="Budget", ip="") -> int:
+        """Crée un compte d'économie ; un nom déjà pris est refusé proprement."""
         self._require(actor, "economy.manage")
         name = _clean(name, 120)
         if not name:
@@ -1765,11 +1905,16 @@ class V3Service:
             raise V3Error("Un compte de ce nom existe déjà.") from exc
 
     def economy_entry(self, actor, account_id, label, amount, ip="") -> int:
+        """Ajoute une écriture (montant signé) à un compte ; montant fini
+        exigé."""
         self._require(actor, "economy.manage")
         try:
             value = round(float(str(amount).replace(",", ".")), 2)
-        except (TypeError, ValueError) as exc:
+            account_id = int(account_id)
+        except (TypeError, ValueError, OverflowError) as exc:
             raise V3Error("Montant invalide.") from exc
+        if not math.isfinite(value):
+            raise V3Error("Montant invalide.")
         label = _clean(label, 200)
         if not label:
             raise V3Error("Libellé d'écriture requis.")
@@ -1777,13 +1922,14 @@ class V3Service:
             eid = self.db.execute(
                 "INSERT INTO economy_entries(account_id, label, amount,"
                 " created_at, created_by) VALUES (?, ?, ?, ?, ?)",
-                (int(account_id), label, value, iso(utcnow()),
+                (account_id, label, value, iso(utcnow()),
                  actor.username))
             self.db.audit("economie.ecriture", actor.id, actor.username,
                           f"Écriture économie : {label} ({value:+.2f})", ip)
             return eid
 
     def units_state(self, actor, limit: int = 200, offset: int = 0) -> dict:
+        """Unités impériales et leurs ordres de mission récents."""
         self._require(actor, "units.view")
         units, units_total = self._paged_rows(
             "SELECT * FROM units ORDER BY id", (), 500, 0,
@@ -1796,35 +1942,46 @@ class V3Service:
                 "orders": orders, "orders_total": orders_total}
 
     def create_unit(self, actor, name, commander="", effectif=0, ip="") -> int:
+        """Crée une unité impériale (nom, commandant, effectif)."""
         self._require(actor, "units.manage")
         name = _clean(name, 160)
         if not name:
             raise V3Error("Nom d'unité requis.")
+        try:
+            effectif = max(0, int(effectif or 0))
+        except (TypeError, ValueError, OverflowError):
+            raise V3Error("Effectif invalide (nombre entier attendu).")
         now = iso(utcnow())
         with self.db.transaction():
             uid = self.db.execute(
                 "INSERT INTO units(name, commander, effectif, created_at,"
                 " updated_at) VALUES (?, ?, ?, ?, ?)",
-                (name, _clean(commander, 160), max(0, int(effectif or 0)),
+                (name, _clean(commander, 160), effectif,
                  now, now))
             self.db.audit("unite.creee", actor.id, actor.username,
                           f"Unité impériale : {name}", ip)
             return uid
 
     def unit_order(self, actor, unit_id, title, ip="") -> int:
+        """Donne un ordre de mission à une unité."""
         self._require(actor, "units.manage")
         title = _clean(title, 300)
         if not title:
             raise V3Error("Ordre de mission requis.")
+        try:
+            unit_id = int(unit_id)
+        except (TypeError, ValueError, OverflowError):
+            raise V3Error("Unité introuvable.")
         with self.db.transaction():
             oid = self.db.execute(
                 "INSERT INTO unit_orders(unit_id, title, created_at)"
-                " VALUES (?, ?, ?)", (int(unit_id), title, iso(utcnow())))
+                " VALUES (?, ?, ?)", (unit_id, title, iso(utcnow())))
             self.db.audit("unite.ordre", actor.id, actor.username,
                           f"Ordre de mission (unité {unit_id}) : {title}", ip)
             return oid
 
     def complete_order(self, actor, order_id, ip="") -> None:
+        """Marque un ordre de mission terminé."""
         self._require(actor, "units.manage")
         with self.db.transaction():
             self.db.execute(
@@ -1835,6 +1992,8 @@ class V3Service:
                           f"Ordre {order_id} terminé.", ip)
 
     def intel_state(self, actor, limit: int = 200, offset: int = 0) -> dict:
+        """Dossiers de renseignement, récemment modifiés d'abord (permission
+        dédiée)."""
         self._require(actor, "intel.view")
         dossiers, total = self._paged_rows(
             "SELECT * FROM intel_dossiers ORDER BY updated_at DESC",
@@ -1843,6 +2002,8 @@ class V3Service:
 
     def intel_upsert(self, actor, subject, threat="À évaluer", summary="",
                      evidence="", status="À VÉRIFIER", ip="") -> int:
+        """Crée ou met à jour le dossier de renseignement d'un sujet (rapproché
+        sans casse)."""
         self._require(actor, "intel.manage")
         subject = _clean(subject, 200)
         if not subject:
@@ -1874,6 +2035,7 @@ class V3Service:
 
     def constitution_state(self, actor, limit: int = 100,
                            offset: int = 0) -> dict:
+        """Articles de la Constitution reconstituée et amendements proposés."""
         self._require(actor, "constitution.view")
         amendments, amendments_total = self._paged_rows(
             "SELECT * FROM amendments ORDER BY id DESC",
@@ -1884,15 +2046,20 @@ class V3Service:
                 "amendments_total": amendments_total}
 
     def propose_amendment(self, actor, article, title, body, ip="") -> int:
+        """Propose un amendement à un article (1 à 22), en attente de décision."""
         self._require(actor, "constitution.manage")
         title = _clean(title, 200)
-        if not title or not (1 <= int(article) <= 22):
+        try:
+            article = int(article)
+        except (TypeError, ValueError, OverflowError):
+            article = 0
+        if not title or not (1 <= article <= 22):
             raise V3Error("Amendement : article 1-22 et titre requis.")
         with self.db.transaction():
             aid = self.db.execute(
                 "INSERT INTO amendments(article, title, body, created_at,"
                 " created_by) VALUES (?, ?, ?, ?, ?)",
-                (int(article), title, _clean(body, 8000), iso(utcnow()),
+                (article, title, _clean(body, 8000), iso(utcnow()),
                  actor.username))
             self.db.audit("constitution.amendement_propose", actor.id,
                           actor.username,
@@ -1900,6 +2067,8 @@ class V3Service:
             return aid
 
     def decide_amendment(self, actor, amendment_id, adopt: bool, ip="") -> None:
+        """Adopte (article complété + décision au registre) ou rejette un
+        amendement proposé."""
         self._require(actor, "constitution.manage")
         row = self.db.query_one(
             "SELECT * FROM amendments WHERE id = ? AND status = 'PROPOSÉ'",
@@ -1946,6 +2115,7 @@ class V3Service:
 
     def simulation_state(self, actor, crisis=None, limit: int = 20,
                          offset: int = 0) -> dict:
+        """État de la simulation étiquetée : événements et citoyens simulés."""
         self._require(actor, "simulation.view")
         events, events_total = self._paged_rows(
             "SELECT * FROM sim_events ORDER BY id DESC",
@@ -1956,6 +2126,8 @@ class V3Service:
                 "crisis": crisis}
 
     def simulation_event(self, actor, ip="") -> int:
+        """Ajoute le prochain événement de simulation (rotation, toujours
+        étiqueté SIMULATION)."""
         self._require(actor, "simulation.manage")
         count = self.db.query_one("SELECT COUNT(*) AS n FROM sim_events")["n"]
         title, body = self._SIM_EVENTS[count % len(self._SIM_EVENTS)]
@@ -1968,6 +2140,8 @@ class V3Service:
             return eid
 
     def simulation_decide(self, actor, event_id, decision, ip="") -> None:
+        """Tranche un événement de simulation ; les citoyens simulés prennent
+        acte."""
         self._require(actor, "simulation.manage")
         decision = _clean(decision, 1000)
         if not decision:
@@ -2031,6 +2205,8 @@ class V3Service:
 
     # -- météo / ciel / anniversaires -------------------------------------------
     def weather_state(self, actor) -> dict:
+        """Ciel de la capitale saisi manuellement et commémorations des règnes
+        validés."""
         self._require(actor, "weather.view")
         raw = self.setting("weather_manual", "")
         current = None
@@ -2050,6 +2226,8 @@ class V3Service:
         return {"current": current, "anniversaries": anniversaries}
 
     def weather_set(self, actor, condition, temperature, ip="") -> None:
+        """Enregistre le ciel saisi manuellement (aucune source météo externe
+        inventée)."""
         self._require(actor, "weather.manage")
         payload = {"condition": _clean(condition, 120),
                    "temperature": _clean(str(temperature), 20),
@@ -2094,6 +2272,8 @@ class V3Service:
         return stats
 
     def diagnostics(self, actor) -> list[dict]:
+        """Diagnostic machine honnête : Ollama, base, Pont, machine, version,
+        avec remèdes."""
         self._require(actor, "system30.manage")
         items = []
         probe = self.assistant.probe() if self.assistant else {"reachable": False}
@@ -2162,6 +2342,7 @@ class V3Service:
         return items
 
     def _backup_dir(self) -> Path:
+        """Dossier des sauvegardes, créé au besoin, à côté de la base."""
         base = Path(self.db.path).parent if str(self.db.path) != ":memory:" \
             else self.project_root / "data"
         folder = base / "sauvegardes"
@@ -2169,8 +2350,12 @@ class V3Service:
         return folder
 
     def backup_now(self, actor, kind="manuelle", ip="") -> dict:
+        """Sauvegarde immédiate de la base ; le type est assaini car il entre
+        dans le nom de fichier."""
         self._require(actor, "system30.manage")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        kind = re.sub(r"[^a-z0-9-]+", "-", _clean(kind, 40).lower())
+        kind = kind.strip("-") or "manuelle"
         name = f"imperium-{kind}-{stamp}.db"
         target = self._backup_dir() / name
         target.write_bytes(self.db.export_bytes())
@@ -2185,6 +2370,7 @@ class V3Service:
         return {"name": name, "size": target.stat().st_size}
 
     def _prune_backups(self, keep=30) -> None:
+        """Ne garde que les sauvegardes les plus récentes (rétention)."""
         files = sorted(self._backup_dir().glob("imperium-*.db"),
                        key=lambda p: p.stat().st_mtime, reverse=True)
         for old in files[keep:]:
@@ -2206,6 +2392,7 @@ class V3Service:
 
     def backups_state(self, actor, limit: int = 30,
                       offset: int = 0) -> list[dict]:
+        """Sauvegardes connues du journal des sauvegardes (page bornée)."""
         self._require(actor, "system30.manage")
         limit, offset = self._page(limit, offset, default_limit=30)
         return [dict(r) for r in self.db.query(
@@ -2274,6 +2461,8 @@ class V3Service:
     UPDATE_REPO = "loukiancorreia47-del/imperium-os"
 
     def update_check(self, actor, fetcher=None) -> dict:
+        """Interroge GitHub pour le dernier commit ; échec réseau = message
+        honnête, rien modifié."""
         self._require(actor, "system30.manage")
         url = f"https://api.github.com/repos/{self.UPDATE_REPO}/commits/main"
         try:
@@ -2338,7 +2527,7 @@ class V3Service:
             raise V3Error(str(exc)) from exc
         self.db.audit("systeme.cle_signature_generee", actor.id,
                       actor.username,
-                      f"Clé locale de signature de mise à jour générée "
+                      "Clé locale de signature de mise à jour générée "
                       f"(key_id {result['key_id']}). Clé non journalisée.",
                       ip)
         return {"key_id": result["key_id"],
@@ -2432,7 +2621,7 @@ class V3Service:
         except HardeningError as exc:
             self.db.audit(
                 "systeme.mise_a_jour_refusee", actor.id, actor.username,
-                f"Mise à jour refusée avant extraction (politique "
+                "Mise à jour refusée avant extraction (politique "
                 f"{policy}, manifeste {'fourni' if manifest is not None else 'absent'})"
                 f" : {exc}", ip)
             raise V3Error(f"{exc} Installation inchangée.") from exc
@@ -2549,6 +2738,7 @@ class V3Service:
                                "total_bytes": inspection.get("total_bytes")}}
 
     def system30_state(self, actor) -> dict:
+        """Tout l'état de la page Diagnostic et machine en un appel."""
         self._require(actor, "system30.manage")
         probe = self.assistant.probe() if self.assistant else {}
         return {"diagnostics": self.diagnostics(actor), "pc": self.pc_stats(),
@@ -2560,6 +2750,7 @@ class V3Service:
                 "models_available": list(PROPOSED_MODELS)}
 
     def nova_state(self, actor, limit: int = 100, offset: int = 0) -> dict:
+        """État de la liaison NOVA OS/Ollama et file des missions en attente."""
         self._require(actor, "nova.view")
         probe = self.assistant.probe() if self.assistant else {}
         queue, queue_total = self._paged_rows(
@@ -2574,22 +2765,35 @@ class V3Service:
     # F2. TÉLÉCOMMANDE + PRESSE-PAPIER / FICHIERS PARTAGÉS
     # =====================================================================
     def clipboard_set(self, actor, text, ip="") -> None:
+        """Presse-papier partagé, scellé au repos car il contient souvent des
+        secrets."""
         self._require(actor, "remote.manage")
         with self.db.transaction():
             # V6.5 : presse-papier scellé au repos (il contient
             # souvent des secrets copiés-collés).
+            text = str(text or "")[:20000]
             self.set_setting(actor, "shared_clipboard",
                              seal_field(self.db.path, "shared_clipboard",
-                                        (text or "")[:20000]))
+                                        text))
             self.db.audit("remote.presse_papier", actor.id, actor.username,
-                          f"Presse-papier partagé mis à jour"
-                          f" ({len(text or '')} car.).", ip)
+                          "Presse-papier partagé mis à jour"
+                          f" ({len(text)} car.).", ip)
 
     def shared_file_add(self, actor, name, data: bytes,
                         content_type="application/octet-stream", ip="") -> int:
+        """Dépose un fichier partagé (8 Mio max) ; type MIME assaini avant
+        stockage."""
         self._require(actor, "remote.manage")
+        if not isinstance(data, (bytes, bytearray)):
+            raise V3Error("Fichier illisible : contenu absent.")
+        data = bytes(data)
         if len(data) > 8 * 1024 * 1024:
             raise V3Error("Fichier trop volumineux (8 Mio maximum).")
+        # Le type est resservi en en-tête HTTP au téléchargement :
+        # aucun CR/LF ne doit pouvoir y injecter un en-tête.
+        content_type = re.sub(r"[^A-Za-z0-9!#$&^_.+\-/;= ]", "",
+                              str(content_type or ""))[:120] \
+            or "application/octet-stream"
         with self.db.transaction():
             fid = self.db.execute(
                 "INSERT INTO shared_files(name, content_type, data, size,"
@@ -2602,6 +2806,7 @@ class V3Service:
             return fid
 
     def shared_file_get(self, actor, file_id):
+        """Relit un fichier partagé par son identifiant."""
         self._require(actor, "remote.view")
         row = self.db.query_one(
             "SELECT * FROM shared_files WHERE id = ?", (file_id,))
@@ -2611,6 +2816,8 @@ class V3Service:
 
     def remote_state(self, actor, url="", qr_svg="",
                      limit: int = 100, offset: int = 0) -> dict:
+        """État de la télécommande : actions en attente, notifications,
+        presse-papier, fichiers."""
         self._require(actor, "remote.view")
         pending = []
         if actor.can("actions.manage"):
@@ -2634,7 +2841,10 @@ class V3Service:
     # G. ATELIER 7874 — vision, affiches SVG, traduction, signature
     # =====================================================================
     def vision_analyze(self, actor, filename, data: bytes, ip="") -> dict:
+        """Analyse d'image par modèle vision local si présent, sinon
+        indisponibilité étiquetée."""
         self._require(actor, "atelier.view")
+        data = bytes(data) if isinstance(data, (bytes, bytearray)) else b""
         width = height = None
         if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 24:
             width = int.from_bytes(data[16:20], "big")
@@ -2681,17 +2891,19 @@ class V3Service:
             'stroke="#d4af37" stroke-width="3"/>'
             '<polygon points="400,120 520,300 400,480 280,300" fill="none" '
             'stroke="#d4af37" stroke-width="4"/>'
-            f'<text x="400" y="330" text-anchor="middle" fill="#d4af37" '
+            '<text x="400" y="330" text-anchor="middle" fill="#d4af37" '
             f'font-family="Georgia,serif" font-size="72">{initials}</text>'
-            f'<text x="400" y="600" text-anchor="middle" fill="#f5ead0" '
+            '<text x="400" y="600" text-anchor="middle" fill="#f5ead0" '
             f'font-family="Georgia,serif" font-size="54">{title}</text>'
-            f'<text x="400" y="670" text-anchor="middle" fill="#c9b98a" '
+            '<text x="400" y="670" text-anchor="middle" fill="#c9b98a" '
             f'font-family="Georgia,serif" font-size="28">{subtitle}</text>'
             '<text x="400" y="880" text-anchor="middle" fill="#d4af37" '
             'font-family="Georgia,serif" font-size="30">'
             '« Vie, peuple ensemble »</text></svg>')
 
     def translate(self, actor, text, target="anglais", ip="") -> dict:
+        """Traduction par modèle local si présent, sinon indisponibilité
+        étiquetée (jamais simulée)."""
         self._require(actor, "atelier.view")
         text = (text or "")[:8000]
         if not text.strip():
@@ -2712,8 +2924,11 @@ class V3Service:
                 "source": "indisponible"}
 
     def signature_save(self, actor, data_url, ip="") -> None:
+        """Enregistre la signature dessinée (PNG borné et vérifié par
+        signature)."""
         self._require(actor, "atelier.view")
-        if not (data_url or "").startswith("data:image/png;base64,"):
+        if not isinstance(data_url, str) or not data_url.startswith(
+                "data:image/png;base64,"):
             raise V3Error("Signature invalide : dessin PNG attendu.")
         raw = data_url.split(",", 1)[1]
         try:
@@ -2728,6 +2943,8 @@ class V3Service:
                           "Signature impériale enregistrée.", ip)
 
     def atelier_state(self, actor, result="", poster_svg="") -> dict:
+        """État de l'Atelier 7874 : vision, images, signature enregistrée ou
+        non."""
         self._require(actor, "atelier.view")
         probe = self.assistant.probe() if self.assistant else {}
         vision = [m for m in probe.get("models", [])
@@ -2749,6 +2966,8 @@ class V3Service:
     # G2. SÉCURITÉ D'ÉTAT — intrusion, mode siège, double validation, WebAuthn
     # =====================================================================
     def intrusions(self, actor, limit: int = 30, offset: int = 0) -> list[dict]:
+        """Tentatives de connexion échouées regroupées par adresse IP (page
+        bornée)."""
         self._require(actor, "security30.manage")
         limit, offset = self._page(limit, offset, default_limit=30)
         return [dict(r) for r in self.db.query(
@@ -2759,9 +2978,12 @@ class V3Service:
             (limit, offset))]
 
     def siege_active(self) -> bool:
+        """Le mode siège est-il actif ? (réglage en base)."""
         return self.setting("siege_mode") == "1"
 
     def _double_validation(self, actor, confirm, phrase, totp_code=""):
+        """Confirmation renforcée : phrase exacte, plus code 2FA si activé sur
+        le compte."""
         if confirm not in (phrase, "CONFIRMER"):
             raise V3Error(f"Double validation : tapez {phrase} pour confirmer.")
         if actor.totp_enabled:
@@ -2784,6 +3006,8 @@ class V3Service:
                      actor.id, row["totp_secret"]))
 
     def siege_on(self, actor, confirm, totp_code="", ip="") -> None:
+        """Active le mode siège : sessions des autres coupées, coffre scellé,
+        audit."""
         self._require(actor, "security30.manage")
         self._double_validation(actor, confirm, "MODE SIÈGE", totp_code)
         with self.db.transaction():
@@ -2800,6 +3024,7 @@ class V3Service:
                      "/security30")
 
     def siege_off(self, actor, confirm, totp_code="", ip="") -> None:
+        """Lève le mode siège après double validation."""
         self._require(actor, "security30.manage")
         self._double_validation(actor, confirm, "LEVER LE SIÈGE", totp_code)
         with self.db.transaction():
@@ -2809,6 +3034,7 @@ class V3Service:
                           "Mode siège levé par Sa Majesté.", ip)
 
     def security30_state(self, actor) -> dict:
+        """État sécurité : intrusions, mode siège, clés WebAuthn du compte."""
         self._require(actor, "security30.manage")
         credentials = [dict(r) for r in self.db.query(
             "SELECT id, label, created_at, last_used_at"
@@ -2830,6 +3056,8 @@ class V3Service:
         # être « ré-enregistrée » en silence (l'ancien ON CONFLICT ne
         # mettait à jour que le compteur et auditait un succès trompeur),
         # et le nombre de clés par compte est borné.
+        """Enregistre une clé WebAuthn du compte (jamais celle d'un autre, 10
+        maximum)."""
         existing = self.webauthn_credential(credential_id)
         if existing is not None and existing["user_id"] != actor.id:
             raise V3Error(
@@ -2842,6 +3070,10 @@ class V3Service:
                 raise V3Error(
                     "Nombre maximal de clés WebAuthn atteint (10) : "
                     "révoquez-en une avant d'en enregistrer une autre.")
+        try:
+            sign_count = int(sign_count)
+        except (TypeError, ValueError, OverflowError):
+            raise V3Error("Compteur WebAuthn invalide.")
         with self.db.transaction():
             self.db.execute(
                 "INSERT INTO webauthn_credentials(user_id, credential_id,"
@@ -2849,23 +3081,27 @@ class V3Service:
                 " VALUES (?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(credential_id) DO UPDATE SET"
                 " sign_count = excluded.sign_count",
-                (actor.id, credential_id, str(x), str(y), int(sign_count),
+                (actor.id, credential_id, str(x), str(y), sign_count,
                  _clean(label, 80), iso(utcnow())))
             self.db.audit("securite.webauthn_enregistre", actor.id,
                           actor.username, "Clé WebAuthn enregistrée.", ip)
 
     def webauthn_credential(self, credential_id):
+        """Relit une clé WebAuthn par son identifiant de credential."""
         return self.db.query_one(
             "SELECT * FROM webauthn_credentials WHERE credential_id = ?",
             (credential_id,))
 
     def webauthn_touch(self, credential_id, sign_count) -> None:
+        """Met à jour compteur et dernière utilisation d'une clé WebAuthn."""
         self.db.execute(
             "UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ?"
             " WHERE credential_id = ?",
             (int(sign_count), iso(utcnow()), credential_id))
 
     def throne_state(self, actor) -> dict:
+        """Résumé du trône : alertes, actions en attente, statistiques de
+        l'Empire."""
         self._require(actor, "throne.view")
         pending = self.db.query_one(
             "SELECT COUNT(*) AS n FROM pending_actions WHERE status = 'En attente'")

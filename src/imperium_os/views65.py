@@ -13,6 +13,8 @@ via Web Speech API, en fragment JS inline (``experience_assets``),
 avec repli honnête affiché si le navigateur ne les prend pas en
 charge. Aucune donnée utilisateur n'est interpolée dans le JS : il ne
 lit que le DOM déjà échappé.
+
+En clair : les pages qui proposent, résument, cherchent et rappellent — 7874 propose, l'utilisateur décide.
 """
 from __future__ import annotations
 
@@ -182,8 +184,11 @@ def _safe_link(link):
 
 
 def _badge(text):
+    # Les appelants passent tantôt la clé ("critique"), tantôt le
+    # libellé affiché ("Critique") : comparer en minuscules, sinon
+    # tout badge de suggestion retombait en gris neutre.
     cls = {"critique": "err-b", "haute": "warn", "normale": "info",
-           "basse": "muted-b"}.get(str(text), "muted-b")
+           "basse": "muted-b"}.get(str(text).lower(), "muted-b")
     return f'<span class="badge {cls}">{esc(text)}</span>'
 
 
@@ -204,6 +209,7 @@ def _speech_buttons(speak_id="", dictate_id=""):
 
 # --------------------------------------------------------------------- hub
 def hub_page(user, csrf, summary, notice="", error=""):
+    """Page d'accueil V6.5 : cartes vers chaque outil, compteurs réels."""
     cards = [
         ("/v65/suggestions", "Suggestions de 7874",
          "Échéances, maintenance, objectifs stagnants, décisions en "
@@ -244,6 +250,7 @@ def hub_page(user, csrf, summary, notice="", error=""):
 
 # --------------------------------------------------------------- suggestions
 def suggestions_page(user, csrf, suggestions, notice="", error=""):
+    """Suggestions de 7874, chacune avec sa source et son lien sûr."""
     if suggestions:
         items = "".join(
             '<article class="card">'
@@ -274,6 +281,7 @@ def suggestions_page(user, csrf, suggestions, notice="", error=""):
 
 # ------------------------------------------------------------------- résumé
 def summary_page(user, csrf, result=None, text="", notice="", error=""):
+    """Formulaire de résumé extractif et résultat, lecture vocale incluse."""
     result_html = ""
     if result:
         title = result.get("title") or "Votre texte"
@@ -318,6 +326,7 @@ def summary_page(user, csrf, result=None, text="", notice="", error=""):
 # -------------------------------------------------------- recherche sémantique
 def semantic_page(user, csrf, search=None, query="", notice="",
                   error=""):
+    """Recherche par le sens (Ollama local) ou repli lexical étiqueté."""
     results_html = ""
     if search is not None:
         if search["mode"] == "semantique-ollama":
@@ -369,6 +378,7 @@ def _options(values, current="", labels=None):
 
 def recurrence_page(user, csrf, rules, equipment, can_manage,
                     generated=None, notice="", error=""):
+    """Règles récurrentes : liste, création et génération idempotente."""
     generated_html = ""
     if generated is not None:
         generated_html = (
@@ -491,6 +501,7 @@ def recurrence_page(user, csrf, rules, equipment, can_manage,
 # ------------------------------------------------------------------- rappels
 def reminders_page(user, csrf, groups, dispatched=None, notice="",
                    error=""):
+    """Rappels regroupés par urgence, envoi en notifications groupées."""
     dispatched_html = ""
     if dispatched is not None:
         dispatched_html = (
@@ -540,6 +551,7 @@ def _widgets_html(widgets):
 
 
 def dashboard_page(user, csrf, dashboard, notice="", error=""):
+    """Tableau de bord filtré selon le rôle et les permissions réelles."""
     top = dashboard.get("top_suggestions") or []
     top_html = ""
     if top:
@@ -561,6 +573,7 @@ def dashboard_page(user, csrf, dashboard, notice="", error=""):
 
 
 def emperor_desk_page(user, csrf, desk, notice="", error=""):
+    """Bureau de l'Empereur : synthèse complète, section par section."""
     suggestions = "".join(
         f'<li>{esc(s["title"])} — {esc(s["detail"])}</li>'
         for s in desk["suggestions"]) \
@@ -598,6 +611,7 @@ def emperor_desk_page(user, csrf, desk, notice="", error=""):
         or "<li>Aucune récurrence active.</li>"
 
     def section(title, lines, speak_id):
+        """Aide locale : voir le contexte de la fonction englobante."""
         return (f'<section class="card"><h2>{esc(title)}</h2>'
                 f'<ul id="{esc(speak_id)}">{lines}</ul>'
                 + _speech_buttons(speak_id=speak_id) + "</section>")
@@ -652,6 +666,7 @@ padding:0 .35rem;font-family:inherit}
 @media (max-width:700px){header,main,footer{padding-left:1.2rem;
 padding-right:1.2rem}h1{font-size:1.8rem}.slide h2{font-size:1.5rem}
 .slide li{font-size:1.05rem}}
+@media (prefers-reduced-motion:reduce){#progress-bar{transition:none}}
 """
 
 _PRESENTATION_JS = """

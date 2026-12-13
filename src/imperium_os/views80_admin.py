@@ -14,6 +14,8 @@ Direction artistique : noir profond, or, lumière — cartes ``card``,
 badges d'état, jauges dorées, sparklines SVG ``currentColor`` dans un
 conteneur ``gold`` ; chaque graphique porte un libellé textuel et les
 valeurs exactes, jamais la couleur seule (accessibilité).
+
+En clair : la salle des machines — santé du système, rétention, maintenance et transparence.
 """
 from __future__ import annotations
 
@@ -64,10 +66,21 @@ def _csrf(csrf):
     return f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
 
 
+# Titre de page -> libellé de navigation (voir views80_core :
+# sans cette table, aria-current manquait sur la moitié des pages).
+_NAV_CURRENT = {
+    "Alertes proactives de 7874": "Alertes 7874",
+    "Métriques de santé historisées": "Métriques de santé",
+    "Politiques de rétention des données": "Rétention des données",
+    "Tour guidé d'IMPERIUM OS": "Tour guidé",
+}
+
+
 def _head(title, sub, notice="", error=""):
+    current = _NAV_CURRENT.get(title, title)
     links = "".join(
         f'<a class="v80-sousnav-lien" href="{esc(path)}"'
-        f'{" aria-current=\"page\"" if label == title else ""}>'
+        f'{" aria-current=\"page\"" if label == current else ""}>'
         f'{esc(label)}</a>'
         for path, label in NAV80)
     return (f'<div class="kicker">IMPERIUM OS V8.0 — MATURITÉ</div>'
@@ -119,6 +132,8 @@ def _gauge(pct, label):
             f'<p class="muted small">{esc(label)} : {pct} %</p>')
 
 
+# detail = HTML de confiance déjà échappé par l'appelant (lien,
+# _when) ; titre et valeur, eux, sont échappés ici.
 def _card(title, value, detail=""):
     return (f'<section class="card"><h2>{esc(title)}</h2>'
             f'<p class="big">{esc(value)}</p>'
@@ -126,6 +141,9 @@ def _card(title, value, detail=""):
             + "</section>")
 
 
+# Contrat : les cellules arrivent DÉJÀ échappées (ou en HTML
+# de confiance : badge, formulaire). Échapper ici doublerait
+# l'échappement et casserait ces fragments volontaires.
 def _table(headers, rows, empty, caption="Tableau de données"):
     if not rows:
         return f'<p class="empty">{esc(empty)}</p>'
@@ -197,6 +215,7 @@ def sparkline_svg(values, label, unit=""):
 
 # ------------------------------------------------- centre d'administration
 def overview_page(user, csrf, overview, notice="", error=""):
+    """Centre d'administration : état système agrégé, aucun secret affiché."""
     comptes, sessions = overview["comptes"], overview["sessions"]
     sauvegardes, integrite = overview["sauvegardes"], overview["integrite"]
     maintenance = overview["maintenance"]
@@ -264,6 +283,7 @@ def overview_page(user, csrf, overview, notice="", error=""):
 
 # ------------------------------------------------------------ statut
 def status_page(user, csrf, status, notice="", error=""):
+    """Statut honnête des services, inconnu quand non testé en direct."""
     cards = []
     for service in status["services"]:
         cards.append(
@@ -274,7 +294,11 @@ def status_page(user, csrf, status, notice="", error=""):
         _head("Statut interne",
               "États honnêtes des services : « inconnu » signifie non "
               "testé en direct, jamais un faux « en ligne ». "
-              f"Relevé le {_when(status['genere_at'])}.",
+              # Texte brut ici : _head échappe le sous-titre,
+              # _when() (déjà échappé) y serait doublé.
+              f"Relevé le "
+              f"{str(status['genere_at'] or '')[:16].replace('T', ' ')}"
+              f"{' (UTC)' if status['genere_at'] else '—'}.",
               notice, error)
         + f'<div class="grid">{"".join(cards)}</div>')
 
@@ -292,6 +316,7 @@ def maintenance_blocked_page(message):
 
 # ------------------------------------------------------------ alertes
 def alerts_page(user, csrf, alerts, notice="", error=""):
+    """Alertes proactives de 7874, fondées sur des faits mesurés."""
     if not alerts:
         body = ('<section class="card"><h2>Tout est en ordre</h2>'
                 '<p class="empty">Aucune alerte : 7874 ne signale que '
@@ -310,6 +335,7 @@ def alerts_page(user, csrf, alerts, notice="", error=""):
 
 # ------------------------------------------------------------ métriques
 def metrics_page(user, csrf, history, notice="", error=""):
+    """Métriques de santé historisées, graphiques et derniers relevés."""
     samples = history["echantillons"]
     charts = [
         ("Taille de la base (octets)", [s["db_bytes"] for s in samples],
@@ -337,9 +363,9 @@ def metrics_page(user, csrf, history, notice="", error=""):
     return (
         _head("Métriques de santé historisées",
               f"Échantillons bornés : rétention "
-              f"{esc(history['retention_jours'])} jours, plafond "
-              f"{esc(history['plafond'])} relevés. "
-              f"{esc(history['total'])} échantillon(s) affiché(s).",
+              f"{history['retention_jours']} jours, plafond "
+              f"{history['plafond']} relevés. "
+              f"{history['total']} échantillon(s) affiché(s).",
               notice, error)
         + record
         + f'<div class="grid">{cards}</div>'
@@ -352,6 +378,7 @@ def metrics_page(user, csrf, history, notice="", error=""):
 
 # ------------------------------------------------------------ rétention
 def retention_page(user, csrf, data, previews=None, notice="", error=""):
+    """Politiques de rétention par catégorie, purge jamais sans confirmation."""
     previews = previews or {}
     is_emperor = getattr(user, "role", "") == "EMPEREUR"
     rows = []
@@ -434,6 +461,7 @@ def retention_page(user, csrf, data, previews=None, notice="", error=""):
 
 # ------------------------------------------------------------ confidentialité
 def privacy_page(user, csrf, report=None, notice="", error=""):
+    """Données personnelles : export JSON et rapport d'effacement préparé."""
     is_emperor = getattr(user, "role", "") == "EMPEREUR"
     target_field = (
         '<label>Identifiant de compte (vide = vous-même) '
@@ -484,6 +512,7 @@ def privacy_page(user, csrf, report=None, notice="", error=""):
 
 # ------------------------------------------------------------ maintenance
 def maintenance_page(user, csrf, windows, notice="", error=""):
+    """Fenêtres de maintenance planifiées, levée automatique à la fin."""
     is_emperor = getattr(user, "role", "") == "EMPEREUR"
     form = ""
     if is_emperor:
@@ -531,6 +560,7 @@ def maintenance_page(user, csrf, windows, notice="", error=""):
 
 # ------------------------------------------------------------ onboarding
 def onboarding_page(user, csrf, state, notice="", error=""):
+    """Tour guidé d'IMPERIUM OS, progression enregistrée et reprenable."""
     step = state["etape"]
     items = []
     for index, item in enumerate(ONBOARDING_STEPS):
@@ -591,6 +621,7 @@ def onboarding_page(user, csrf, state, notice="", error=""):
 
 # ------------------------------------------------------------ mentions
 def legal_page(user, csrf, mentions, notice="", error=""):
+    """Licences et mentions : transparence sur les composants utilisés."""
     rows = [[f"<strong>{esc(c['nom'])}</strong>", esc(c["detail"])]
             for c in mentions["composants"]]
     return (

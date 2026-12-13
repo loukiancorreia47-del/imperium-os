@@ -37,6 +37,20 @@ MAX_JOBS = 64
 DEFAULT_STALE_SECONDS = 900
 
 
+def _parse_stamp(value: str) -> datetime:
+    """Analyse un horodatage stocké, toujours conscient du fuseau.
+
+    Nos écritures sont en UTC avec fuseau (``db.iso``), mais une
+    valeur héritée ou altérée sans fuseau ne doit pas planter la
+    soustraction avec un instant conscient : on l'interprète en UTC,
+    comme le reste des dates de la base.
+    """
+    moment = datetime.fromisoformat(value)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
 class SchedulerError(ValueError):
     """Erreur d'ordonnanceur, message affichable en français."""
 
@@ -54,6 +68,11 @@ class Job:
     last_result: dict = field(default_factory=dict, repr=False)
 
     def slot_for(self, now: datetime) -> str:
+        """Clé d'idempotence du créneau courant pour l'instant ``now``.
+
+        Par défaut une fenêtre alignée sur l'intervalle ; ``slot_fn``
+        permet par exemple « un rapport par jour » (clé = la date).
+        """
         if self.slot_fn is not None:
             return str(self.slot_fn(now))[:120]
         window = int(now.timestamp() // max(1.0, self.interval_seconds))
@@ -87,6 +106,10 @@ class Scheduler:
         name = str(name or "").strip()[:80]
         if not name or not callable(func):
             raise SchedulerError("Job invalide : nom et fonction requis.")
+        if slot_fn is not None and not callable(slot_fn):
+            # Refusé ici plutôt qu'au premier tick, où l'erreur
+            # interromprait run_once pour tous les jobs.
+            raise SchedulerError("Job invalide : slot_fn doit être appelable.")
         try:
             interval = float(interval_seconds)
         except (TypeError, ValueError):
@@ -102,10 +125,12 @@ class Scheduler:
             return job
 
     def unregister_job(self, name) -> bool:
+        """Retire un job enregistré ; vrai s'il existait."""
         with self._lock:
             return self._jobs.pop(str(name), None) is not None
 
     def jobs(self) -> list[dict]:
+        """Liste publique des jobs : nom, intervalle, dernier résultat."""
         with self._lock:
             return [{"name": j.name,
                      "interval_seconds": j.interval_seconds,
@@ -142,8 +167,7 @@ class Scheduler:
         retentable = status == "echoue"
         if status == "en_cours" and started:
             try:
-                age = (now - datetime.fromisoformat(started)
-                       ).total_seconds()
+                age = (now - _parse_stamp(started)).total_seconds()
                 retentable = age >= self.stale_seconds
             except ValueError:
                 retentable = True
@@ -196,6 +220,11 @@ class Scheduler:
             pass
 
     def persisted_state(self) -> dict:
+        """État persisté de l'ordonnanceur en base (dict vide sans base).
+
+        Contient le jeton propriétaire : à ne jamais afficher tel quel,
+        utiliser ``status()`` pour l'affichage.
+        """
         if self.db is None:
             return {}
         try:
@@ -300,8 +329,7 @@ class Scheduler:
                     and (not stopped or stopped < heartbeat):
                 try:
                     age = (self._clock()
-                           - datetime.fromisoformat(heartbeat)
-                           ).total_seconds()
+                           - _parse_stamp(heartbeat)).total_seconds()
                 except ValueError:
                     age = self.stale_seconds + 1
                 if age < self.stale_seconds:

@@ -90,8 +90,15 @@ def safe_href80(value, allow_external_https=False):
         return href
     if allow_external_https:
         parts = urlsplit(href)
+        try:
+            # Lire .port lève ValueError hors bornes (ex. :99999) :
+            # un href que le navigateur refusera n'a pas à passer.
+            port = parts.port
+        except ValueError:
+            return None
         if (parts.scheme == "https" and parts.hostname
                 and not parts.username and not parts.password
+                and (port is None or 1 <= port <= 65535)
                 and re.fullmatch(r"[A-Za-z0-9.-]+", parts.hostname)):
             return href
     return None
@@ -193,6 +200,10 @@ class _AuditParser(HTMLParser):
         self.data_blocks = 0
 
     def handle_starttag(self, tag, attrs):
+        """Examine une balise ouvrante et note ce que la CSP bloquerait :
+        attributs style, gestionnaires ``on*``, href dangereux ou
+        externes, script/style sans nonce. Ne modifie rien.
+        """
         attr = {k.lower(): (v or "") for k, v in attrs}
         if "style" in attr:
             self.inline_style_attrs.append((tag, attr["style"][:80]))

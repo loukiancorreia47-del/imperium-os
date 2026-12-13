@@ -834,10 +834,18 @@ def page_dict(items: list, total: int, limit: int, offset: int) -> dict:
 
 
 def utcnow() -> datetime:
+    """Retourne l'instant actuel en UTC (datetime conscient du fuseau)."""
     return datetime.now(timezone.utc)
 
 
 def iso(dt: datetime) -> str:
+    """Formate un datetime en texte ISO 8601 UTC, à la seconde.
+
+    Entrée : datetime (conscient du fuseau de préférence).
+    Sortie : chaîne triable lexicographiquement, format unique de
+    toutes les dates stockées en base — les comparaisons de chaînes
+    en SQL restent donc des comparaisons chronologiques.
+    """
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
@@ -891,6 +899,13 @@ class Database:
         return conn
 
     def initialize(self) -> None:
+        """Crée ou migre le schéma SQLite jusqu'à la version courante.
+
+        Effets : exécute les migrations additives manquantes (sans perte),
+        purge bornée des sessions/défis expirés et anciens échecs de
+        connexion, index de performance, permissions du fichier (0600).
+        Idempotent : relancer sur une base à jour ne change rien.
+        """
         with self._lock:
             conn = self._memory or self._connect()
             try:
@@ -1176,6 +1191,7 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
             pass  # FTS5 absent : la recherche retombe sur LIKE (honnête).
 
     def schema_version(self) -> int:
+        """Retourne la version de schéma lue en base (PRAGMA user_version)."""
         row = self.query_one("PRAGMA user_version")
         return int(row[0]) if row else 0
 
@@ -1249,9 +1265,16 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
             yield
 
     def in_transaction(self) -> bool:
+        """Vrai si le fil courant est dans une transaction ``transaction()``."""
         return bool(getattr(self._local, "depth", 0))
 
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        """Exécute un SELECT et retourne toutes les lignes (sqlite3.Row).
+
+        Entrées : SQL avec paramètres liés (``?``), jamais de valeurs
+        interpolées dans le texte SQL. Participe à la transaction du fil
+        courant si elle existe, sinon connexion éphémère fermée ensuite.
+        """
         with self._lock:
             active = self._tx_conn()
             if active is not None:
@@ -1264,10 +1287,17 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
                     conn.close()
 
     def query_one(self, sql: str, params: tuple = ()) -> sqlite3.Row | None:
+        """Comme ``query``, mais retourne la première ligne ou ``None``."""
         rows = self.query(sql, params)
         return rows[0] if rows else None
 
     def execute(self, sql: str, params: tuple = ()) -> int:
+        """Exécute une écriture et retourne l'id de la ligne insérée.
+
+        Hors transaction : commit immédiat, rollback sur erreur.
+        Dans une transaction : aucun commit, c'est le bloc englobant
+        qui décide (tout ou rien).
+        """
         with self._lock:
             active = self._tx_conn()
             if active is not None:
@@ -1346,6 +1376,7 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
         return page_dict(items, total, limit, offset)
 
     def count(self, sql: str, params: tuple = ()) -> int:
+        """Exécute un SELECT de comptage et retourne le premier nombre (0 si aucune ligne)."""
         row = self.query_one(sql, params)
         return int(row[0]) if row else 0
 
@@ -1353,6 +1384,12 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
               details: str = "", ip: str = "") -> None:
         # Bornes V6 : une entrée d'audit ne doit jamais gonfler la base
         # (identifiant de connexion géant, titre, erreur réseau…).
+        """Ajoute une entrée au journal d'audit (table ``audit_log``).
+
+        Entrées : événement, acteur (id + nom), détail, IP. Tous les
+        champs texte sont tronqués : une entrée d'audit ne doit jamais
+        gonfler la base, même avec une entrée utilisateur géante.
+        """
         self.execute(
             "INSERT INTO audit_log(created_at, actor_id, actor_username, event, details, ip)"
             " VALUES (?, ?, ?, ?, ?, ?)",
@@ -1363,6 +1400,11 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
 
     # -- mémoire unifiée indexée (V5.5) -----------------------------------------
     def memory_fts_available(self) -> bool:
+        """Vrai si l'index plein texte FTS5 de la mémoire unifiée existe.
+
+        Le résultat est mis en cache ; l'absence de FTS5 n'est pas une
+        erreur, la recherche retombe alors sur un LIKE borné.
+        """
         if self._fts_cache is None:
             try:
                 row = self.query_one(
@@ -1374,6 +1416,9 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
         return self._fts_cache
 
     def memory_index_state(self) -> dict:
+        """État de l'index mémoire : à resynchroniser ou non, nombre
+        d'entrées, date de construction, moteur (FTS5 ou LIKE).
+        """
         try:
             row = self.query_one(
                 "SELECT dirty, entries, built_at FROM memory_index_state"
@@ -1565,10 +1610,18 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
                 "limit": limit, "offset": offset}
 
     def memory_counts(self, visibilities=("public",)) -> dict:
+        """Nombre d'entrées de l'index mémoire par type, filtré par
+        visibilité (``public``/``confidential``/``intel`` selon les
+        droits de l'acteur — le filtrage est fait en SQL).
+        """
         cached = self._cached_aggregates()
-        if cached is not None:
-            return dict(cached[0].get(
-                self._visibility_key(visibilities), {}))
+        # Le cache ne précalcule que les combinaisons contenant
+        # « public » (celles des rôles réels). Toute autre combinaison
+        # (ex. intel seul) doit retomber sur le calcul SQL, sinon elle
+        # répondrait {} à tort alors que des entrées existent.
+        key = self._visibility_key(visibilities)
+        if cached is not None and key in cached[0]:
+            return dict(cached[0][key])
         clause, params = self._visibility_clause(visibilities)
         return {row["kind"]: int(row["n"]) for row in self.query(
             f"SELECT m.kind, COUNT(*) AS n FROM memory_index m"
@@ -1640,9 +1693,9 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
                                        max_limit=100)
         if limit <= 20:
             cached = self._cached_aggregates()
-            if cached is not None:
-                return cached[1].get(
-                    self._visibility_key(visibilities), [])[:limit]
+            key = self._visibility_key(visibilities)
+            if cached is not None and key in cached[1]:
+                return cached[1][key][:limit]
         return self._contradictions_sql(visibilities, limit)
 
     def _contradictions_sql(self, visibilities, limit: int) -> list[dict]:
@@ -1691,6 +1744,7 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
         jamais.
         """
         def run_checks() -> tuple[list[dict], dict]:
+            """Aide locale : voir le contexte de la fonction englobante."""
             checks: list[dict] = []
             info: dict = {}
             pragma = "quick_check" if quick else "integrity_check"
@@ -1766,6 +1820,7 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
         repairs: list[dict] = []
         if repair:
             def attempt(action: str, fn) -> None:
+                """Aide locale : voir le contexte de la fonction englobante."""
                 try:
                     detail = fn() or "Fait."
                     repairs.append({"action": action, "ok": True,
@@ -1839,6 +1894,7 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
         }
 
     def size_bytes(self) -> int:
+        """Taille de la base en octets (0 si le fichier est illisible)."""
         if str(self.path) == ":memory:":
             row = self.query_one(
                 "SELECT page_count * page_size AS n FROM pragma_page_count(),"

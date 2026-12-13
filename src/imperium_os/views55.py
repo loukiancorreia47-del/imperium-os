@@ -2,14 +2,18 @@
 disposition, thèmes, règles visuelles, rapports, transfert, activité,
 aide, file des Gardiens.
 
-Même contrat que views50 : corps de page HTML, layout par web.py,
-échappement systématique via esc(), aucune ressource externe.
+Même contrat que views50 : corps de page HTML retourné en chaîne,
+layout par web.py, données fournies par l'appelant, échappement
+systématique via esc(), aucune ressource externe. Le paramètre csrf
+est présent partout pour une signature uniforme, même sans formulaire.
 Tous les champs de formulaire ont un label associé (for/id) côté
 serveur, les listes sont paginées, les états vides sont explicites.
+Seule exception à l'échappement : document['html'], rendu Markdown
+déjà échappé en amont (voir document_detail_page).
 """
 from __future__ import annotations
 
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from .empire30 import GUARDIANS
 from .empire55 import (EXPORT_MODULES, FILE_TYPES, PRIORITIES, RULE_ACTIONS,
@@ -19,6 +23,7 @@ from .views import esc, pct_class, theme_style_element
 
 
 def _alerts(notice="", error=""):
+    """Alertes erreur/notice avec rôle ARIA adapté."""
     html = ""
     if error:
         html += f'<div class="alert err" role="alert">{esc(error)}</div>'
@@ -28,21 +33,25 @@ def _alerts(notice="", error=""):
 
 
 def _csrf(csrf):
+    """Champ caché portant le jeton CSRF du formulaire."""
     return f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
 
 
 def _head(kicker, title, sub, notice="", error=""):
+    """En-tête de page : surtitre, titre, sous-titre échappés, puis alertes."""
     return (f'<div class="kicker">{esc(kicker)}</div><h1>{esc(title)}</h1>'
             f'<p class="sub">{esc(sub)}</p>' + _alerts(notice, error))
 
 
 def _options(values, current=""):
+    """Options d'un select, valeur courante marquée selected."""
     return "".join(
         f'<option value="{esc(v)}"{" selected" if v == current else ""}>'
         f'{esc(v)}</option>' for v in values)
 
 
 def _badge(text):
+    """Badge coloré selon le texte du statut ; texte échappé."""
     cls = {"non lu": "warn", "lu": "muted-b", "privé": "muted-b",
            "partagé": "info", "Active": "on", "Inactive": "muted-b",
            "En file": "info", "Prête": "warn", "En cours": "info",
@@ -52,6 +61,7 @@ def _badge(text):
 
 
 def _pagination(base_path, paging, params=None):
+    """Liens de pagination d'une liste ; paging porte page, pages et total."""
     if paging["pages"] <= 1:
         return (f'<p class="muted">{paging["total"]} élément(s).</p>'
                 if paging["total"] else "")
@@ -70,10 +80,12 @@ def _pagination(base_path, paging, params=None):
 
 
 def _empty(text):
+    """État vide simple, texte échappé."""
     return f'<p class="empty">{esc(text)}</p>'
 
 
 def _human_size(size):
+    """Taille lisible en octets, Kio ou Mio, virgule française."""
     size = int(size or 0)
     if size < 1024:
         return f"{size} o"
@@ -85,6 +97,8 @@ def _human_size(size):
 # --------------------------------------------------------------------- hub
 def hub_page(user, csrf, summary, layout, theme, theme_css, notice="",
              error=""):
+    """Corps du Centre V5.5 : widgets visibles du compte, thème courant et compteurs
+    (summary). Retourne du HTML."""
     cards = {
         "messages": ("/v55/messages", "Messagerie interne",
                      f"{summary['unread']} message(s) non lu(s)"),
@@ -139,6 +153,8 @@ def hub_page(user, csrf, summary, layout, theme, theme_css, notice="",
 # -------------------------------------------------------------- messagerie
 def messages_page(user, csrf, listing, recipients, notice="", error="",
                   prefill=None):
+    """Corps de la messagerie interne : boîte reçue/envoyée paginée et formulaire
+    d'envoi ; prefill pré-remplit une réponse. Retourne du HTML."""
     prefill = prefill or {}
     box = listing["box"]
     body = _head("V5.5 · Messagerie", "Messagerie interne",
@@ -203,6 +219,8 @@ def messages_page(user, csrf, listing, recipients, notice="", error="",
 
 
 def message_detail_page(user, csrf, message, notice="", error=""):
+    """Corps d'un message interne, avec lien de réponse si le lecteur est le
+    destinataire. Retourne du HTML."""
     body = _head("V5.5 · Messagerie", message["subject"],
                  f"De {message['sender_name']} à "
                  f"{message['recipient_name']} — "
@@ -214,10 +232,15 @@ def message_detail_page(user, csrf, message, notice="", error=""):
         subject = message["subject"]
         if not subject.lower().startswith("re :"):
             subject = "Re : " + subject
+        # quote() et pas seulement esc() : dans une URL, un objet
+        # contenant & ou # casserait les paramètres (objet tronqué,
+        # voire paramètre injecté). esc() protège l'attribut HTML,
+        # quote() protège la structure de l'URL.
         body += (f'<p class="actions"><a class="btn ghost small" '
                  f'href="/v55/messages?reply_to={message["id"]}'
                  f'&amp;recipient_id={message["sender_id"]}'
-                 f'&amp;subject={esc(subject)}">Répondre</a></p>')
+                 f'&amp;subject={esc(quote(subject, safe=""))}">'
+                 f'Répondre</a></p>')
     body += ('<p class="actions"><a class="btn ghost small" '
              'href="/v55/messages">Retour à la boîte</a></p></section>')
     return body
@@ -225,8 +248,11 @@ def message_detail_page(user, csrf, message, notice="", error=""):
 
 # ---------------------------------------------------------------- fichiers
 def files_page(user, csrf, listing, notice="", error=""):
+    """Corps des fichiers gérés : quota, liste paginée et envoi ; listing porte
+    fichiers et quota. Retourne du HTML."""
     quota = listing["quota"]
-    percent = min(100, quota["percent"])
+    # Borné des deux côtés : aria-valuenow ne doit jamais être négatif.
+    percent = max(0, min(100, quota["percent"]))
     body = _head("V5.5 · Fichiers", "Fichiers gérés",
                  "Contenu borné en base, empreinte SHA-256, types "
                  "vérifiés. Privé = vous seul ; partagé = téléchargeable "
@@ -349,6 +375,8 @@ def files_page(user, csrf, listing, notice="", error=""):
 
 # ---------------------------------------------------------- documents riches
 def documents_page(user, csrf, listing, notice="", error=""):
+    """Corps des documents riches : liste paginée et création ; listing porte les
+    documents. Retourne du HTML."""
     body = _head("V5.5 · Documents", "Documents riches",
                  "Markdown sûr : le HTML brut est échappé, jamais "
                  "interprété. Chaque modification crée une version.",
@@ -387,6 +415,9 @@ def documents_page(user, csrf, listing, notice="", error=""):
 
 def document_detail_page(user, csrf, document, versions, notice="",
                          error=""):
+    """Corps d'un document riche : contenu rendu en amont (document['html'], déjà
+    échappé par le rendu Markdown sûr), édition si propriétaire, versions. Retourne
+    du HTML."""
     body = _head("V5.5 · Documents", document["title"],
                  f"Version {document['version']} — {document['owner_name']}"
                  f" — {document['visibility']}", notice, error)
@@ -513,6 +544,8 @@ _DASHBOARD_JS = """
 
 
 def dashboard_page(user, csrf, layout, notice="", error=""):
+    """Corps de la disposition du tableau de bord : ordre et visibilité des widgets du
+    compte. Retourne du HTML."""
     body = _head("V5.5 · Disposition", "Votre tableau de bord",
                  "Glissez-déposez la poignée d'un widget, ou utilisez "
                  "les boutons Monter / Descendre au clavier : l'ordre "
@@ -528,7 +561,9 @@ def dashboard_page(user, csrf, layout, notice="", error=""):
     <tbody id="dash-rows">'''
     total = len(layout)
     for position, widget in enumerate(layout, start=1):
-        widget_id = widget["id"]
+        # Échappé comme le libellé : l'id finit dans des attributs
+        # (data-widget, id, name), même s'il vient d'une liste interne.
+        widget_id = esc(widget["id"])
         label = esc(widget["label"])
         checked = " checked" if widget["visible"] else ""
         up_disabled = " disabled" if position == 1 else ""
@@ -574,6 +609,7 @@ AAA_MINIMUM = 7.0
 
 
 def _ratio_fr(ratio) -> str:
+    """Ratio de contraste formaté avec virgule française."""
     return f"{ratio:.2f}".replace(".", ",")
 
 
@@ -619,6 +655,8 @@ def validate_theme_contrast(background, text_color, strict_aaa=False,
 
 def theme_page(user, csrf, theme, theme_css, notice="", error="",
                strict_aaa=False):
+    """Corps du thème personnalisé : aperçu, couleurs et contraste mesuré ; strict_aaa
+    exige 7:1. Retourne du HTML."""
     body = _head("V5.5 · Thème", "Votre thème personnalisé",
                  "Couleurs #rrggbb, contraste texte/fond calculé et "
                  "imposé à 4,5 minimum (AA) ou 7 en option stricte "
@@ -670,6 +708,8 @@ def theme_page(user, csrf, theme, theme_css, notice="", error="",
 
 # --------------------------------------------------------- règles visuelles
 def _condition_row(index):
+    """Ligne de condition du formulaire de règle visuelle (mesure, comparaison,
+    valeur)."""
     fields = "".join(f'<option value="{esc(k)}">{esc(v)}</option>'
                      for k, v in RULE_FIELDS.items())
     ops = "".join(f'<option value="{esc(op)}">{esc(op)}</option>'
@@ -686,6 +726,7 @@ def _condition_row(index):
 
 
 def _action_row(index):
+    """Ligne d'action du formulaire de règle visuelle."""
     kinds = "".join(f'<option value="{esc(k)}">{esc(v)}</option>'
                     for k, v in RULE_ACTIONS.items())
     return f'''<fieldset><legend>Action {index}</legend>
@@ -699,6 +740,8 @@ def _action_row(index):
 
 def rules_page(user, csrf, rules, metrics, produced=None, notice="",
                error=""):
+    """Corps des règles visuelles : mesures courantes, création et liste des règles ;
+    produced liste les déclenchements récents. Retourne du HTML."""
     body = _head("V5.5 · Règles visuelles", "Automatisations visuelles",
                  "Conditions mesurées sur vos données réelles, actions "
                  "structurées, aucun code libre, anti-doublon journalier.",
@@ -760,6 +803,8 @@ def rules_page(user, csrf, rules, metrics, produced=None, notice="",
 
 # ------------------------------------------------------ rapports / transfert
 def reports_page(user, csrf, series, sections, notice="", error=""):
+    """Corps des rapports et graphiques : courbes SVG produites par le serveur et
+    sections de chiffres. Retourne du HTML."""
     body = _head("V5.5 · Rapports", "Rapports PDF et graphiques",
                  "Chiffres réels de votre base locale. Graphiques SVG "
                  "interactifs : survolez ou tabulez pour les valeurs.",
@@ -781,6 +826,7 @@ def reports_page(user, csrf, series, sections, notice="", error=""):
 
 
 def transfer_page(user, csrf, notice="", error=""):
+    """Corps de l'import/export universels JSON et CSV. Retourne du HTML."""
     body = _head("V5.5 · Transfert", "Import et export universels",
                  "JSON (format imperium-v55/1) et CSV, validés et bornés. "
                  "Vos données vous appartiennent.", notice, error)
@@ -824,6 +870,8 @@ def transfer_page(user, csrf, notice="", error=""):
 
 # ------------------------------------------------------------------ activité
 def activity_page(user, csrf, listing, filters, notice="", error=""):
+    """Corps du journal d'activité filtrable et paginé ; filters porte les filtres
+    courants. Retourne du HTML."""
     scope = ("tout l'Empire" if listing["scope"] == "tout"
              else "votre activité uniquement")
     body = _head("V5.5 · Activité", "Journal d'activité",
@@ -863,6 +911,7 @@ def activity_page(user, csrf, listing, filters, notice="", error=""):
 
 # ---------------------------------------------------------------------- aide
 def help_page(user, csrf, topics, query="", notice="", error=""):
+    """Corps du centre d'aide : sujets, recherche et favoris. Retourne du HTML."""
     body = _head("V5.5 · Aide", "Centre d'aide impérial",
                  "Cherchez un module, marquez vos favoris. Contenu réel "
                  "sur le fonctionnement d'IMPERIUM OS.", notice, error)
@@ -891,6 +940,7 @@ def help_page(user, csrf, topics, query="", notice="", error=""):
 
 
 def help_topic_page(user, csrf, topic, notice="", error=""):
+    """Corps d'un sujet d'aide, avec bouton favori. Retourne du HTML."""
     star = "★ Retirer des favoris" if topic["favorite"] else "☆ Marquer favori"
     body = _head(f"Aide · {topic['category']}", topic["title"],
                  f"Consulté {topic['views']} fois par votre compte.",
@@ -908,6 +958,8 @@ def help_topic_page(user, csrf, topic, notice="", error=""):
 # ------------------------------------------------------------ file Gardiens
 def guardians_queue_page(user, csrf, listing, can_manage, status="",
                          outcomes=None, notice="", error="", liaison=None):
+    """Corps de la file des Gardiens : missions planifiées, planification si
+    can_manage, liaison Ollama éventuelle. Retourne du HTML."""
     body = _head("V5.5 · Gardiens", "File des Gardiens",
                  "Missions planifiées en arrière-plan pour les six "
                  "Gardiens. Si le modèle local Ollama est joignable, le "

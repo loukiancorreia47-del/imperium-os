@@ -27,7 +27,7 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .db import iso, utcnow
@@ -130,8 +130,18 @@ def record_security_event(db, kind: str, severity: str, username: str = "",
 
 
 def recent_security_events(db, limit: int = 50) -> list[dict]:
+    """Derniers événements de sécurité structurés (limite bornée).
+
+    Lecture seule ; les détails stockés ne contiennent pas de
+    secrets (filtrés à l'écriture par ``_sanitize``).
+    """
     ensure_security_schema(db)
-    bounded = max(1, min(500, int(limit)))
+    # Limite tolérante comme identity.audit_events : une valeur venue
+    # d'un paramètre d'URL ne doit pas planter la page d'audit.
+    try:
+        bounded = max(1, min(500, int(limit)))
+    except (TypeError, ValueError):
+        bounded = 50
     return [dict(r) for r in db.query(
         "SELECT * FROM security_events ORDER BY id DESC LIMIT ?",
         (bounded,))]
@@ -160,6 +170,7 @@ def detect_anomalies(db, now: datetime | None = None,
     since24h = iso(now - timedelta(hours=24))
 
     def signal(kind, severity, username, ip, details, dedupe):
+        """Aide locale : voir le contexte de la fonction englobante."""
         if record_security_event(db, kind, severity, username, ip,
                                  details, dedupe, notify_emperor):
             created.append(kind)
@@ -281,6 +292,7 @@ def maybe_detect_anomalies(db, min_interval_seconds: float = 30.0) -> list:
 def _totp_state(db) -> str:
     """État réel des secrets TOTP : scellés / hérités en clair."""
     def count(sql):
+        """Aide locale : voir le contexte de la fonction englobante."""
         try:
             row = db.query_one(sql)
             return int(row["n"]) if row else 0
@@ -303,6 +315,7 @@ def at_rest_evaluation(db) -> list[dict]:
     """Ce qui est chiffré, ce qui ne l'est pas, et pourquoi. Comptages
     réels, aucun contenu lu ni exposé."""
     def count(sql):
+        """Aide locale : voir le contexte de la fonction englobante."""
         try:
             row = db.query_one(sql)
             return int(row["n"]) if row else 0

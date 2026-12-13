@@ -1,11 +1,24 @@
-"""Vues HTML d'IMPERIUM OS v2.0 : refonte graphique impériale noir/or.
+"""Vues HTML d'IMPERIUM OS : le socle graphique noir/or et les pages de base.
 
-CSS et JavaScript intégrés, aucune ressource externe (ni CDN, ni police
-web, ni image distante) : icônes et blason en SVG inline, favicon en
-data URI. L'intro cinématique et le chat utilisent du JS inline — le
-CSP est ajusté en conséquence dans web.py (voir
-docs/ARCHITECTURE_V2_0.md). Tout contenu dynamique est échappé côté
-serveur ; côté client, le chat n'insère que du textContent.
+Comment lire ce module : chaque fonction publique fabrique du HTML et
+le retourne en chaîne ; elle ne lit ni base ni réseau. layout() produit
+la page complète (entête, navigation), les fonctions *_page produisent
+le corps de page que web.py insère dans layout(). Les données viennent
+des services (dictionnaires, objets utilisateur) déjà chargés par
+l'appelant.
+
+Règles de sécurité, valables dans tout le domaine vues :
+- toute donnée dynamique passe par esc() avant d'entrer dans le HTML ;
+- seuls les fragments déjà produits par le serveur (body, actions_html,
+  SVG internes) sont insérés tels quels, et c'est dit dans la docstring
+  de la fonction concernée ;
+- aucun attribut de style inline, aucun script sans marqueur de nonce CSP
+  __IMPERIUM_CSP_NONCE__ (remplacé par web.py au moment de servir) ;
+- côté client, le JavaScript n'insère que du textContent.
+
+CSS et JavaScript sont intégrés, aucune ressource externe (ni CDN, ni
+police web, ni image distante) : icônes et blason en SVG inline,
+favicon en data URI.
 """
 from __future__ import annotations
 
@@ -63,12 +76,8 @@ _ICONS = {
     "overdrive": '<path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/>',
     "logout": '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/>',
 }
-
-
-def _icon(name: str) -> str:
-    return (f'<svg class="ico" viewBox="0 0 24 24" fill="none" '
-            f'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" '
-            f'stroke-linejoin="round" aria-hidden="true">{_ICONS[name]}</svg>')
+# _ICONS ne sert plus que de repli à _icon() (définie plus bas, après
+# l'import du sprite V8) pour les noms absents du sprite.
 
 
 CSS = """
@@ -760,6 +769,8 @@ CONFIRM_HTML = """
 </div>"""
 
 def esc(value) -> str:
+    """Échappe une valeur pour l'insérer sans risque dans du HTML (texte ou attribut
+    entre guillemets). None devient une chaîne vide. Retourne du texte échappé."""
     return html.escape("" if value is None else str(value), quote=True)
 
 # -- V7.5 CSP : plus aucun attribut style dans les vues ---------------------
@@ -771,6 +782,8 @@ def esc(value) -> str:
 # indentation par pas), jamais interpolées dans un attribut style.
 
 def _pct_borne(value) -> int:
+    """Pourcentage entier borné 0-100 ; valeur illisible = 0. Sert à quantifier les
+    largeurs en classes CSS (CSP sans style inline)."""
     try:
         return max(0, min(100, round(float(value))))
     except (TypeError, ValueError):
@@ -809,6 +822,19 @@ from . import views80_design as _design80
 FAVICON = _art80.crest_favicon_data_uri()
 CREST_SVG = _art80.crest("complet", 92, title="Blason impérial",
                          css_class="crest-svg")
+
+
+def crest_svg() -> str:
+    """Blason impérial frais à chaque appel.
+
+    Pourquoi pas la constante ``CREST_SVG`` dans les pages : le SVG
+    contient des identifiants de dégradés uniques (``crest-N-or``) ;
+    réutiliser la même chaîne deux fois dans une page duplique ces
+    ``id`` (HTML invalide, dégradés ambigus). La constante reste
+    pour compatibilité (tests, usages isolés).
+    """
+    return _art80.crest("complet", 92, title="Blason impérial",
+                        css_class="crest-svg")
 
 # Icônes réellement utilisées par la navigation et les boutons du
 # layout (sous-ensemble du sprite : pas les 75 à chaque page).
@@ -1722,7 +1748,12 @@ def etat_vide(message: str, action_html: str = "") -> str:
 def paginer(items, page: int = 1, par_page: int = 25):
     """Découpe une liste : (tranche, page bornée, pages totales, total)."""
     items = list(items or [])
-    par_page = max(1, int(par_page or 25))
+    try:
+        par_page = max(1, int(par_page or 25))
+    except (TypeError, ValueError):
+        # Même tolérance que pour page : une valeur illisible retombe
+        # sur le défaut au lieu de faire échouer la page entière.
+        par_page = 25
     total_pages = max(1, -(-len(items) // par_page))
     try:
         page = int(page)
@@ -1742,13 +1773,22 @@ def pagination_html(page: int, total_pages: int, base_url: str,
     la page courante est marquée aria-current, les bornes désactivées
     sont des <span aria-disabled> non focalisables.
     """
+    try:
+        total_pages = int(total_pages)
+    except (TypeError, ValueError):
+        return ""
     if total_pages <= 1:
         return ""
-    page = min(max(1, int(page)), total_pages)
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    page = min(max(1, page), total_pages)
     params = {k: v for k, v in (params or {}).items()
               if v not in (None, "")}
 
     def url(n: int) -> str:
+        """Aide locale : voir le contexte de la fonction englobante."""
         q = urlencode({**params, "page": n})
         sep = "&" if "?" in base_url else "?"
         return esc(f"{base_url}{sep}{q}")
@@ -1800,6 +1840,7 @@ _ATTR_RE = lambda nom: re.compile(
 
 
 def _attr(attrs: str, nom: str) -> str:
+    """Valeur d'un attribut HTML dans une balise, ou chaîne vide."""
     m = _ATTR_RE(nom).search(attrs or "")
     return (m.group(1) or m.group(2) or "") if m else ""
 
@@ -1823,11 +1864,14 @@ def associer_labels(fragment: str) -> str:
 
 
 def _associer_labels_html(s: str) -> str:
+    """Associe chaque champ sans label visible à un libellé accessible, hors blocs
+    script/style."""
     ids_existants = set(re.findall(r'\bid="([^"]+)"', s))
     ids_existants |= set(re.findall(r"\bid='([^']+)'", s))
     compteur = [0]
 
     def nouvel_id(nom: str) -> str:
+        """Aide locale : voir le contexte de la fonction englobante."""
         base = re.sub(r"[^a-zA-Z0-9_-]+", "-",
                       (nom or "champ").strip()) or "champ"
         while True:
@@ -1842,6 +1886,7 @@ def _associer_labels_html(s: str) -> str:
     ids_etiquetes: set[str] = set()
 
     def champ_visible(m) -> bool:
+        """Aide locale : voir le contexte de la fonction englobante."""
         return _attr(m.group(2), "type").lower() != "hidden"
 
     for lab in re.finditer(r"<label\b([^>]*)>(.*?)</label>", s,
@@ -1933,6 +1978,8 @@ def _alert(message: str, kind: str = "err", conseil: str = "") -> str:
 
 
 def _head(title: str) -> str:
+    """Entête du document : titre échappé, favicon, feuille de style unique avec
+    marqueur de nonce CSP."""
     return f"""<!DOCTYPE html>
 <html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1946,9 +1993,13 @@ def _head(title: str) -> str:
 
 def layout(title: str, body: str, user=None, csrf: str = "",
            active: str = "", unread: int = 0, theme_css: str = "") -> str:
+    """Page complète : entête HTML, barre latérale de navigation selon les permissions
+    de user, puis body (HTML déjà produit par une vue, inséré tel quel). Retourne le
+    document HTML entier."""
     sidebar = ""
     if user is not None:
         def link(path, icon, label, permission=None):
+            """Aide locale : voir le contexte de la fonction englobante."""
             if permission and not user.can(permission):
                 return ""
             cls = "navlink active" if active == path else "navlink"
@@ -1958,7 +2009,7 @@ def layout(title: str, body: str, user=None, csrf: str = "",
 
         sidebar = f"""
         <aside class="sidebar"><nav aria-label="Navigation impériale">
-          <div class="brand">{CREST_SVG}
+          <div class="brand">{crest_svg()}
             <div><div class="brand-name">IMPERIUM <span class="gold">OS</span></div>
             <div class="brand-sub">ORDINATEUR 7874</div></div>
           </div>
@@ -2117,6 +2168,9 @@ Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver.</footer>
 
 
 def intro_overlay(setup: bool = False) -> str:
+    """Fragment d'intro cinématique (blason, lignes de démarrage, bouton Passer)
+    affiché avant la connexion. setup=True adapte la dernière ligne à la fondation.
+    Retourne du HTML."""
     lines = [
         ("Ordinateur Impérial 7874 — démarrage des systèmes…", "", "055"),
         ("IMPERIAL IDENTITY ............ <span class='ok'>EN LIGNE</span>", "", "115"),
@@ -2130,7 +2184,7 @@ def intro_overlay(setup: bool = False) -> str:
         for text, _cls, delay in lines)
     return f"""
     <div id="intro" role="presentation">
-      {CREST_SVG}
+      {crest_svg()}
       <div>
         <div class="intro-title">IMPERIUM <span class="gold">OS</span></div>
         <div class="intro-sub">Vie, peuple ensemble</div>
@@ -2145,6 +2199,9 @@ def intro_overlay(setup: bool = False) -> str:
 def auth_page(title: str, heading: str, intro: str, action: str,
               csrf: str, error: str = "", setup: bool = False,
               intro_enabled: bool = True) -> str:
+    """Page de connexion (ou de fondation si setup) : titre, introduction, formulaire
+    posté vers action avec le jeton csrf, erreur éventuelle. Retourne le document
+    HTML entier."""
     display_field = """
       <label for="display_name">Nom affiché</label>
       <input id="display_name" name="display_name" autocomplete="name"
@@ -2159,7 +2216,7 @@ def auth_page(title: str, heading: str, intro: str, action: str,
     {overlay}
     <section class="hero">
       <div class="hero-left">
-        {CREST_SVG}
+        {crest_svg()}
         <div class="kicker">Ordinateur Impérial 7874 · Accès restreint</div>
         <h1>IMPERIUM <span class="gold">OS</span></h1>
         <p>L'environnement informatique de l'Empire : identité, départements,
@@ -2239,8 +2296,10 @@ def auth_page(title: str, heading: str, intro: str, action: str,
 
 
 def error_page(heading: str, message: str) -> str:
+    """Corps de page d'erreur : heading est un libellé HTML littéral du serveur (jamais
+    une donnée utilisateur), message est échappé. Retourne du HTML."""
     return f"""
-    <div class="empty u-mt-3rem">{CREST_SVG}
+    <div class="empty u-mt-3rem">{crest_svg()}
       <h1>{heading}</h1>
       <p class="sub u-m-1rem-auto">{esc(message)}</p>
       <p><a class="btn" href="/dashboard">Retour au tableau de bord</a></p>
@@ -2248,6 +2307,7 @@ def error_page(heading: str, message: str) -> str:
 
 
 def _status_badge(status: str) -> str:
+    """Badge coloré selon le statut ; le texte reste échappé."""
     kind = {"VALIDÉ": "on", "Actif": "on", "ARCHIVÉ": "muted-b",
             "Archivé": "muted-b", "Suspendu": "off", "À VÉRIFIER": "warn",
             "EN COURS": "info", "PROPOSÉ": "violet", "À retrouver": "warn",
@@ -2256,6 +2316,7 @@ def _status_badge(status: str) -> str:
 
 
 def _events_table(events, with_ip: bool = False) -> str:
+    """Tableau des événements d'audit ; with_ip ajoute la colonne IP."""
     rows = ""
     for e in events:
         ip_cell = f"<td>{esc(e['ip'] or '—')}</td>" if with_ip else ""
@@ -2273,12 +2334,36 @@ def _events_table(events, with_ip: bool = False) -> str:
 
 
 def _gauge(part: int, total: int) -> str:
+    """Jauge de progression part/total, largeur quantifiée en classe CSS."""
     pct = round(100 * part / total) if total else 0
     return f'<div class="gauge"><i class="{pct_class(pct)}"></i></div>'
 
 
+def _lien_interne(lien) -> str:
+    """Lien d'alerte sûr, ou chaîne vide s'il ne faut pas le rendre cliquable.
+
+    Pourquoi pas safe_href80 ici : un lien réel du tableau de bord est
+    « /decisions?status=À VÉRIFIER » (espace et accent), que la liste
+    blanche stricte refuse. On garde donc les chemins internes tels
+    quels, mais on refuse tout le reste : schéma javascript:/data:,
+    protocole-relatif (//, /\\), antislash, contrôles et guillemets.
+    L'échappement esc() à l'insertion reste nécessaire en plus.
+    """
+    lien = str(lien or "")
+    if not lien.startswith("/") or lien.startswith(("//", "/\\")):
+        return ""
+    if "\\" in lien or any(ord(c) <= 0x20 and c != " " or ord(c) == 0x7F
+                           for c in lien):
+        return ""
+    if any(c in lien for c in "\"'<>`"):
+        return ""
+    return lien
+
+
 def dashboard(user, stats: dict, module_stats: dict, departments, events,
               briefing: dict | None = None, alerts=None) -> str:
+    """Corps de la salle de contrôle : statistiques, départements, événements, briefing
+    et alertes éventuels. Retourne du HTML."""
     chancellor = module_stats.get("grand_chancelier")
     chancellor_text = (esc(chancellor) if chancellor
                        else "Poste vacant — aucune nomination à ce jour")
@@ -2323,12 +2408,16 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events,
     </section>"""
     alerts_html = ""
     if alerts:
+        # Le lien n'est cliquable que s'il est interne et sûr : un
+        # schéma javascript:/data: ne doit jamais survivre à esc().
         rows = "".join(
             f'<div class="alert-row"><span class="badge '
             f'{"warn" if a["niveau"] == "warn" else "info"}">'
             f'{"ALERTE" if a["niveau"] == "warn" else "INFO"}</span>'
             f'<span>{esc(a["texte"])}</span>'
-            f'<a href="{esc(a["lien"])}" class="u-ml-auto">Ouvrir</a></div>'
+            + (f'<a href="{esc(lien)}" class="u-ml-auto">Ouvrir</a>'
+               if (lien := _lien_interne(a["lien"])) else "")
+            + '</div>'
             for a in alerts)
         alerts_html = f'<div class="alert-list" id="control-alerts">{rows}</div>'
     return f"""
@@ -2383,6 +2472,9 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events,
 
 
 def users_page(user, users, csrf: str, error: str = "", notice: str = "") -> str:
+    """Corps de la page des comptes : liste des utilisateurs et actions permises
+    (révocation, réinitialisations), formulaire de création si permis. Retourne du
+    HTML."""
     rows = []
     for u in users:
         badge = ('<span class="badge on">Actif</span>' if u.is_active
@@ -2447,6 +2539,8 @@ def users_page(user, users, csrf: str, error: str = "", notice: str = "") -> str
 
 
 def audit_page(events, page: int = 1, par_page: int = 50) -> str:
+    """Corps du journal d'audit : événements paginés avec adresses IP. Retourne du
+    HTML."""
     events, page, total_pages, total = paginer(events, page, par_page)
     return f"""
     <div class="kicker">Traçabilité</div>
@@ -2463,6 +2557,8 @@ def audit_page(events, page: int = 1, par_page: int = 50) -> str:
 def system_page(stats: dict, module_stats: dict, events, version: str,
                 db_path: str, db_size: int, schema_version: int,
                 csrf: str, can_backup: bool, liaison: dict | None = None) -> str:
+    """Corps de la page NOVA CORE : état du système, modules, base de données et
+    sauvegarde si can_backup. Retourne du HTML."""
     size_kb = f"{db_size / 1024:.1f} Ko" if db_size else "—"
     backup = ""
     if can_backup:
@@ -2531,6 +2627,8 @@ def system_page(stats: dict, module_stats: dict, events, version: str,
 def account_page(user, csrf: str, error: str = "", notice: str = "",
                  recovery_remaining: int = 0, totp_setup: dict | None = None,
                  recovery_codes: list | None = None) -> str:
+    """Corps de la page Mon compte : mot de passe, double authentification
+    (totp_setup), codes de récupération et préférences. Retourne du HTML."""
     forced = ""
     if user.must_change_password:
         forced = ('<div class="alert err" role="alert">Votre mot de passe '
@@ -2642,10 +2740,12 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
 
 
 def totp_login_page(csrf: str, error: str = "") -> str:
+    """Corps de la page de saisie du code de double authentification après le mot de
+    passe. Retourne du HTML."""
     body = f"""
     <section class="hero">
       <div class="hero-left">
-        {CREST_SVG}
+        {crest_svg()}
         <div class="kicker">Ordinateur Impérial 7874 · Vérification</div>
         <h1>Double <span class="gold">authentification</span></h1>
         <p>Mot de passe accepté. Saisissez le code à 6 chiffres de votre
@@ -2669,6 +2769,7 @@ def totp_login_page(csrf: str, error: str = "") -> str:
 
 
 def _options(values, current: str) -> str:
+    """Options d'un select, valeur courante marquée selected."""
     return "".join(
         f'<option value="{esc(v)}"{" selected" if v == current else ""}>{esc(v)}</option>'
         for v in values)
@@ -2677,6 +2778,8 @@ def _options(values, current: str) -> str:
 def departments_page(user, departments, csrf: str, error: str = "",
                      notice: str = "", statuses=(),
                      actions_by_id=None) -> str:
+    """Corps de la page des six départements : cartes, statuts et formulaires de mise à
+    jour si permis. Retourne du HTML."""
     roman = ("I", "II", "III", "IV", "V", "VI")
     cards = []
     for d in departments:
@@ -2720,6 +2823,8 @@ def departments_page(user, departments, csrf: str, error: str = "",
 def decisions_page(user, decisions, csrf: str, status_filter: str = "",
                    error: str = "", notice: str = "", statuses=(),
                    page: int = 1, par_page: int = 50) -> str:
+    """Corps du registre des décisions : liste paginée et filtrable par statut.
+    Retourne du HTML."""
     decisions, page, total_pages, _total = paginer(decisions, page, par_page)
     if decisions:
         rows = "".join(
@@ -2755,6 +2860,8 @@ def decisions_page(user, decisions, csrf: str, status_filter: str = "",
 
 
 def decision_form(user, csrf: str, decision=None, error: str = "", statuses=()) -> str:
+    """Corps du formulaire de décision : création si decision est None, modification
+    sinon. Retourne du HTML."""
     d = decision
     action = f"/decisions/{d['id']}/edit" if d else "/decisions/new"
     title = d["title"] if d else ""
@@ -2790,6 +2897,8 @@ def decision_form(user, csrf: str, decision=None, error: str = "", statuses=()) 
 
 def decision_detail(user, decision, csrf: str,
                     actions_html: str = "") -> str:
+    """Corps de la fiche d'une décision ; actions_html est un fragment déjà produit par
+    le serveur, inséré tel quel. Retourne du HTML."""
     d = decision
     edit = (f'<p class="u-mb-1-2rem"><a class="btn" '
             f'href="/decisions/{d["id"]}/edit">Modifier</a></p>'
@@ -2808,6 +2917,8 @@ def decision_detail(user, decision, csrf: str,
 def archives_page(user, documents, csrf: str, category: str = "", query: str = "",
                   error: str = "", notice: str = "", categories=(),
                   page: int = 1, par_page: int = 50) -> str:
+    """Corps des archives documentaires : liste paginée, filtrable par catégorie et
+    recherche. Retourne du HTML."""
     documents, page, total_pages, _total = paginer(documents, page, par_page)
     if documents:
         rows = "".join(
@@ -2847,6 +2958,8 @@ def archives_page(user, documents, csrf: str, category: str = "", query: str = "
 
 def document_form(user, csrf: str, document=None, error: str = "",
                   categories=(), statuses=()) -> str:
+    """Corps du formulaire de document d'archive : création si document est None,
+    modification sinon. Retourne du HTML."""
     d = document
     action = f"/archives/{d['id']}/edit" if d else "/archives/new"
     delete = ""
@@ -2878,6 +2991,8 @@ def document_form(user, csrf: str, document=None, error: str = "",
 
 def document_detail(user, document, csrf: str,
                     actions_html: str = "") -> str:
+    """Corps de la fiche d'un document d'archive ; actions_html est un fragment déjà
+    produit par le serveur, inséré tel quel. Retourne du HTML."""
     d = document
     edit = (f'<p class="u-mb-1-2rem"><a class="btn" '
             f'href="/archives/{d["id"]}/edit">Modifier</a></p>'
@@ -2895,6 +3010,8 @@ def document_detail(user, document, csrf: str,
 def personnel_page(user, people, chancellor, csrf: str, error: str = "",
                    notice: str = "", page: int = 1,
                    par_page: int = 50, actions_by_id=None) -> str:
+    """Corps de la page du personnel impérial : fiches paginées et Grand Chancelier.
+    Retourne du HTML."""
     people, page, total_pages, _total = paginer(people, page, par_page)
     if people:
         rows = "".join(
@@ -2938,6 +3055,8 @@ def personnel_page(user, people, chancellor, csrf: str, error: str = "",
 
 def person_form(user, csrf: str, departments, person=None, error: str = "",
                 ranks=(), statuses=()) -> str:
+    """Corps du formulaire de fiche personnel : création si person est None,
+    modification sinon, départements proposés en liste. Retourne du HTML."""
     p = person
     action = f"/personnel/{p['id']}/edit" if p else "/personnel/new"
     dept_options = '<option value="">— Aucun département —</option>' + "".join(
@@ -2975,7 +3094,10 @@ def person_form(user, csrf: str, departments, person=None, error: str = "",
 
 
 def search_page(query: str, results: dict) -> str:
+    """Corps des résultats de recherche globale, regroupés par type (décisions,
+    archives, personnel, départements). Retourne du HTML."""
     def section(title, rows_html, empty):
+        """Aide locale : voir le contexte de la fonction englobante."""
         return (f'<h2 class="section">{esc(title)}</h2>'
                 + (f'<div class="table-wrap"><table><tbody>{rows_html}'
                    f'</tbody></table></div>' if rows_html
@@ -3020,6 +3142,8 @@ def search_page(query: str, results: dict) -> str:
 
 def chat_page(user, csrf: str, history, liaison: dict,
               error: str = "", notice: str = "") -> str:
+    """Corps de la conversation avec 7874 : historique, état de la liaison NOVA OS,
+    formulaire d'envoi. Retourne du HTML."""
     if liaison.get("reachable") and liaison.get("model_present"):
         liaison_html = (f'<span class="dot on"></span>'
                         f'<span>Liaison NOVA OS établie · modèle local '
@@ -3066,7 +3190,7 @@ def chat_page(user, csrf: str, history, liaison: dict,
     else:
         address = "Votre Majesté" if user.role == "EMPEREUR" else esc(user.display_name)
         log_html = f"""
-        <div class="chat-empty">{CREST_SVG}
+        <div class="chat-empty">{crest_svg()}
           <h2>Ordinateur Impérial 7874 en ligne.</h2>
           <p class="u-mt-0-6rem">À votre service, {address}. Posez votre
           question : état de l'Empire, départements, décisions, archives,
@@ -3098,7 +3222,7 @@ def chat_page(user, csrf: str, history, liaison: dict,
     <p class="sub" id="voice-status"></p>
     {_alert(error)}{_alert(notice, 'ok')}
     <div class="chat-shell">
-      <div class="chat-head">{CREST_SVG}
+      <div class="chat-head">{crest_svg()}
         <div><b>Ordinateur Impérial 7874</b><br>
         <span class="muted">Comprendre. Analyser. Organiser. Exécuter.
         Vérifier. Archiver.</span></div>
@@ -3123,6 +3247,8 @@ def chat_page(user, csrf: str, history, liaison: dict,
 
 def settings_page(user, csrf: str, settings: dict, liaison: dict,
                   error: str = "", notice: str = "") -> str:
+    """Corps des paramètres : réglages courants et état de la liaison Ollama/NOVA OS.
+    Retourne du HTML."""
     if liaison.get("reachable"):
         models = liaison.get("models") or []
         models_html = (", ".join(esc(m) for m in models)

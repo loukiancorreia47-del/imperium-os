@@ -35,6 +35,13 @@ idempotente (appelée par le constructeur du service, donc le module
 fonctionne avant même l'intégration) ; ``migrate_v7(db)`` fait la même
 chose et porte ``PRAGMA user_version`` à 7. Le coordinateur branche la
 migration dans db.py (SCHEMA_VERSION = 7) — voir le rapport de mission.
+Guide de lecture : d'abord des fonctions pures sans base de données
+(Markdown sûr, couleurs et contraste, PDF, graphiques SVG, aide,
+runner Ollama des Gardiens), puis ``V55Service`` par sections
+(messagerie, fichiers, documents riches, disposition et thème,
+règles visuelles, rapports, import/export, journal d'activité,
+centre d'aide, file des Gardiens). Chaque écriture est auditée sans
+contenu sensible. Erreurs affichables : ``V55Error`` en français.
 """
 from __future__ import annotations
 
@@ -56,8 +63,8 @@ from .empire30 import GUARDIANS
 from .files_crypto75 import (FileCryptoError, decrypt_bytes,
                              encrypt_bytes, rotate_stream)
 from .security import validate_password_strength
-from .hardening60 import (Hardening60Error, loads_json_bounded,
-                          strip_bidi_controls)
+from .hardening60 import (Hardening60Error, csv_cell_safe,
+                          loads_json_bounded, strip_bidi_controls)
 
 SCHEMA_VERSION_55 = 7
 
@@ -260,23 +267,29 @@ class V55Error(ValueError):
 
 
 def _clean(value, limit=500):
+    """Texte nettoyé : chaîne, espaces de bord retirés, longueur bornée."""
     return str(value or "").strip()[:limit]
 
 
 def _bounded_int(value, default, low, high):
+    """Entier borné entre low et high ; valeur illisible = défaut, jamais
+    de plantage."""
     try:
         return max(low, min(high, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _page_params(page, per_page):
+    """Page et taille de page validées et bornées."""
     page = _bounded_int(page, 1, 1, 100000)
     per_page = _bounded_int(per_page, PAGE_SIZE_DEFAULT, 1, PAGE_SIZE_MAX)
     return page, per_page
 
 
 def _paginate(total, page, per_page):
+    """Métadonnées de pagination : total, pages, page ramenée dans les
+    bornes, offset."""
     pages = max(1, math.ceil(total / per_page)) if total else 1
     page = min(page, pages)
     return {"total": total, "page": page, "pages": pages,
@@ -323,6 +336,7 @@ def _inline_md(text):
     stash = []
 
     def keep(fragment):
+        """Aide locale : voir le contexte de la fonction englobante."""
         stash.append(fragment)
         return f"\x00{len(stash) - 1}\x00"
 
@@ -347,12 +361,14 @@ def render_markdown_safe(source):
     in_code, code_lines = False, []
 
     def flush_paragraph():
+        """Aide locale : voir le contexte de la fonction englobante."""
         if paragraph:
             out.append("<p>" + "<br>".join(
                 _inline_md(line) for line in paragraph) + "</p>")
             paragraph.clear()
 
     def flush_list():
+        """Aide locale : voir le contexte de la fonction englobante."""
         nonlocal list_tag
         if list_items:
             out.append(f"<{list_tag}>" + "".join(
@@ -413,6 +429,7 @@ _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 def validate_hex_color(value, label="Couleur"):
+    """Couleur #rrggbb validée et rendue en minuscules ; sinon V55Error."""
     value = _clean(value, 7)
     if not _HEX_COLOR.match(value):
         raise V55Error(f"{label} invalide : format attendu #rrggbb.")
@@ -420,6 +437,7 @@ def validate_hex_color(value, label="Couleur"):
 
 
 def _luminance(hex_color):
+    """Luminance relative WCAG d'une couleur #rrggbb (0 noir, 1 blanc)."""
     channels = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
     linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
               for c in channels]
@@ -541,6 +559,7 @@ def theme_css_global(theme):
 
 # ------------------------------------------------------------------------ PDF
 def _pdf_escape(text):
+    """Texte échappé pour une chaîne PDF (parenthèses, antislash, latin-1)."""
     raw = str(text).encode("latin-1", "replace").decode("latin-1")
     return raw.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
@@ -556,8 +575,14 @@ def generate_pdf(title, sections):
                                10, 16),
             (datetime.now(timezone.utc).strftime("Généré le %Y-%m-%d %H:%M UTC"),
              10, 22)]
-    for heading, lines in (sections or [])[:50]:
+    for section in list(sections or [])[:50]:
+        try:
+            heading, lines = section
+        except (TypeError, ValueError):
+            continue  # section mal formée : ignorée, PDF quand même
         flow.append((_clean(heading, 200), 13, 22))
+        if isinstance(lines, str):
+            lines = [lines]  # un texte simple = une ligne, pas des lettres
         for line in list(lines or [])[:2000]:
             for wrapped in textwrap.wrap(str(line), width=88) or [""]:
                 flow.append((wrapped, 11, 15))
@@ -592,11 +617,11 @@ def generate_pdf(title, sections):
                 f"({_pdf_escape(text)}) Tj ET")
         stream_lines.append(
             f"BT /F1 9 Tf 50 36 Td (Page {index + 1} / {len(pages)}"
-            f" - IMPERIUM OS V5.5) Tj ET")
+            " - IMPERIUM OS V5.5) Tj ET")
         stream = "\n".join(stream_lines).encode("latin-1", "replace")
         objects.append((page_ids[index],
-                        f"<< /Type /Page /Parent 2 0 R "
-                        f"/MediaBox [0 0 595 842] "
+                        "<< /Type /Page /Parent 2 0 R "
+                        "/MediaBox [0 0 595 842] "
                         f"/Resources << /Font << /F1 {font_id} 0 R >> >> "
                         f"/Contents {content_id} 0 R >>".encode()))
         objects.append((content_id,
@@ -620,6 +645,8 @@ def generate_pdf(title, sections):
 
 # ------------------------------------------------------------------ SVG charts
 def _chart_points(data):
+    """Points de graphique propres : nombres finis positifs, étiquettes
+    bornées, 60 max."""
     points = []
     for label, value in list(data or [])[:60]:
         try:
@@ -638,7 +665,7 @@ def svg_bar_chart(data, title="Graphique"):
     points = _chart_points(data)
     title = _clean(title, 120)
     if not points:
-        return (f'<p class="empty">Aucune donnée à représenter pour '
+        return ('<p class="empty">Aucune donnée à représenter pour '
                 f'« {html.escape(title)} » pour le moment.</p>')
     width, height, base, top = 640, 320, 272, 36
     peak = max(value for _, value in points) or 1
@@ -646,11 +673,11 @@ def svg_bar_chart(data, title="Graphique"):
     bar_w = max(6, slot * 0.62)
     parts = [f'<svg viewBox="0 0 {width} {height}" role="img" '
              f'aria-label="{html.escape(title, quote=True)}" '
-             f'class="u-maxw-100pct u-h-auto">',
-             f'<text x="10" y="22" fill="currentColor" '
+             'class="u-maxw-100pct u-h-auto">',
+             '<text x="10" y="22" fill="currentColor" '
              f'font-size="15" font-weight="bold">{html.escape(title)}</text>',
              f'<line x1="50" y1="{base}" x2="{width - 10}" y2="{base}" '
-             f'stroke="currentColor" stroke-opacity=".35"/>']
+             'stroke="currentColor" stroke-opacity=".35"/>']
     for index, (label, value) in enumerate(points):
         bar_h = (base - top) * value / peak
         x = 55 + index * slot
@@ -661,10 +688,10 @@ def svg_bar_chart(data, title="Graphique"):
             f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" '
             f'height="{max(bar_h, 1):.1f}" rx="3" fill="#d4af37"/>'
             f'<text x="{x + bar_w / 2:.1f}" y="{y - 5:.1f}" '
-            f'text-anchor="middle" fill="currentColor" '
+            'text-anchor="middle" fill="currentColor" '
             f'font-size="11">{shown}</text>'
             f'<text x="{x + bar_w / 2:.1f}" y="{base + 16}" '
-            f'text-anchor="middle" fill="currentColor" font-size="10">'
+            'text-anchor="middle" fill="currentColor" font-size="10">'
             f'{html.escape(label[:14])}</text></g>')
     parts.append("</svg>")
     return "".join(parts)
@@ -684,20 +711,20 @@ def svg_line_chart(data, title="Courbe"):
     polyline = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
     parts = [f'<svg viewBox="0 0 {width} {height}" role="img" '
              f'aria-label="{html.escape(title, quote=True)}" '
-             f'class="u-maxw-100pct u-h-auto">',
-             f'<text x="10" y="22" fill="currentColor" font-size="15" '
+             'class="u-maxw-100pct u-h-auto">',
+             '<text x="10" y="22" fill="currentColor" font-size="15" '
              f'font-weight="bold">{html.escape(title)}</text>',
              f'<line x1="50" y1="{base}" x2="{width - 10}" y2="{base}" '
-             f'stroke="currentColor" stroke-opacity=".35"/>',
+             'stroke="currentColor" stroke-opacity=".35"/>',
              f'<polyline points="{polyline}" fill="none" stroke="#d4af37" '
-             f'stroke-width="2.5"/>']
+             'stroke-width="2.5"/>']
     for (label, value), (x, y) in zip(points, coords):
         shown = int(value) if value == int(value) else round(value, 2)
         parts.append(
             f'<g tabindex="0"><title>{html.escape(label)} : {shown}</title>'
             f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#d4af37"/>'
             f'<text x="{x:.1f}" y="{base + 16}" text-anchor="middle" '
-            f'fill="currentColor" font-size="10">'
+            'fill="currentColor" font-size="10">'
             f'{html.escape(label[:12])}</text></g>')
     parts.append("</svg>")
     return "".join(parts)
@@ -893,6 +920,8 @@ HELP_BY_ID = {topic["id"]: topic for topic in HELP_TOPICS}
 
 
 def _normalize(text):
+    """Texte minuscule sans accents, pour chercher sans tenir compte des
+    accents."""
     decomposed = unicodedata.normalize("NFKD", str(text or ""))
     return "".join(c for c in decomposed
                    if not unicodedata.combining(c)).lower()
@@ -960,7 +989,7 @@ def ollama_runner_status(assistant):
     try:
         settings = assistant.settings() or {}
     except Exception as exc:  # réglages illisibles : attente honnête
-        status["reason"] = (f"Réglages Ollama illisibles "
+        status["reason"] = ("Réglages Ollama illisibles "
                             f"({type(exc).__name__}).")
         return status
     model = _clean(settings.get("ollama_model"), 120)
@@ -973,7 +1002,7 @@ def ollama_runner_status(assistant):
     try:
         probe = assistant.probe() or {}
     except Exception as exc:
-        status["reason"] = (f"Sonde Ollama en échec "
+        status["reason"] = ("Sonde Ollama en échec "
                             f"({type(exc).__name__}) : en attente.")
         return status
     status["url"] = _clean(probe.get("url"), 200) or status["url"]
@@ -1009,6 +1038,7 @@ def build_ollama_runner(assistant, user=None, status=None):
     model = status.get("model") or "?"
 
     def runner(mission):
+        """Aide locale : voir le contexte de la fonction englobante."""
         system, prompt = guardian_prompt(mission)
         complete = getattr(assistant, "complete", None)
         if callable(complete):
@@ -1050,6 +1080,8 @@ class V55Service:
             return 0
 
     def hub_summary(self, user):
+        """Compteurs du centre V5.5 pour ce compte : messages, fichiers,
+        documents, règles…"""
         return {
             "unread": self.unread_count(user),
             "files": self._count(
@@ -1074,6 +1106,7 @@ class V55Service:
 
     # ------------------------------------------------------------ messagerie
     def list_recipients(self, user):
+        """Comptes actifs à qui l'on peut écrire (soi-même exclu)."""
         return [dict(r) for r in self.db.query(
             "SELECT id, username, display_name, role FROM users"
             " WHERE is_active = 1 AND id != ? ORDER BY display_name",
@@ -1081,6 +1114,8 @@ class V55Service:
 
     def send_message(self, user, recipient_id, subject, body="",
                      reply_to_id=None, ip=""):
+        """Envoie un message interne ; destinataire actif exigé, audit sans le
+        contenu."""
         subject = _clean(subject, MAX_MESSAGE_SUBJECT)
         body = str(body or "")[:MAX_MESSAGE_BODY]
         if not subject:
@@ -1117,11 +1152,14 @@ class V55Service:
         return message_id
 
     def unread_count(self, user):
+        """Nombre de messages non lus du compte."""
         return self._count(
             "SELECT COUNT(*) FROM v55_messages WHERE recipient_id = ?"
             " AND recipient_deleted = 0 AND read_at IS NULL", (user.id,))
 
     def inbox(self, user, box="recu", page=1, per_page=PAGE_SIZE_DEFAULT):
+        """Boîte reçue ou envoyée, paginée, avec noms d'expéditeur et de
+        destinataire."""
         if box not in ("recu", "envoye"):
             raise V55Error("Boîte inconnue (recu ou envoye).")
         page, per_page = _page_params(page, per_page)
@@ -1146,6 +1184,8 @@ class V55Service:
                 "unread": self.unread_count(user)}
 
     def get_message(self, user, message_id, mark_read=True):
+        """Lit un message du compte (expéditeur ou destinataire) et le marque
+        lu si reçu."""
         row = self.db.query_one(
             "SELECT m.*, s.display_name AS sender_name,"
             " s.username AS sender_username,"
@@ -1161,19 +1201,23 @@ class V55Service:
         message = dict(row)
         if (mark_read and message["recipient_id"] == user.id
                 and not message["read_at"]):
+            read_at = iso(utcnow())
             self.db.execute(
                 "UPDATE v55_messages SET read_at = ? WHERE id = ?",
-                (iso(utcnow()), message["id"]))
-            message["read_at"] = iso(utcnow())
+                (read_at, message["id"]))
+            message["read_at"] = read_at
         return message
 
     def mark_message_read(self, user, message_id, ip=""):
+        """Marque un message reçu comme lu ; seul le destinataire le peut."""
         message = self.get_message(user, message_id, mark_read=True)
         if message["recipient_id"] != user.id:
             raise V55Error("Seul le destinataire peut marquer ce message lu.")
         return message
 
     def delete_message(self, user, message_id, ip=""):
+        """Supprime un message de son propre côté seulement ; l'autre côté le
+        garde."""
         message = self.get_message(user, message_id, mark_read=False)
         column = ("recipient_deleted" if message["recipient_id"] == user.id
                   else "sender_deleted")
@@ -1186,11 +1230,14 @@ class V55Service:
     # --------------------------------------------------------------- fichiers
     @staticmethod
     def sanitize_filename(name):
+        """Nom de fichier sûr : chemin retiré, contrôles et caractères bidi
+        neutralisés."""
         name = strip_bidi_controls(name).replace("\\", "/").split("/")[-1]
         name = re.sub(r"[\x00-\x1f\x7f\"']", "", name).strip(" .")
         return name[:180]
 
     def quota_usage(self, user):
+        """Quota fichiers du compte : octets utilisés, nombre, pourcentage."""
         used = self._count(
             "SELECT COALESCE(SUM(size), 0) FROM v55_files WHERE owner_id = ?",
             (user.id,))
@@ -1234,12 +1281,16 @@ class V55Service:
                     passphrase=None):
         # V6 : quota vérifié et insertion sérialisés — des dépôts
         # parallèles ne dépassent plus le quota ni le nombre de fichiers.
+        """Dépose un fichier sous verrou : quota et doublons vérifiés sans
+        course parallèle."""
         with self.db.serialized():
             return self._upload_file(user, filename, data, visibility, ip,
                                      passphrase=passphrase or None)
 
     def _upload_file(self, user, filename, data, visibility="privé", ip="",
                      passphrase=None):
+        """Dépôt réel : type et signature vérifiés, quota, doublon rapproché,
+        chiffrement optionnel."""
         name = self.sanitize_filename(filename)
         if not name or "." not in name:
             raise V55Error("Nom de fichier invalide (extension requise).")
@@ -1292,8 +1343,9 @@ class V55Service:
             if existing["encrypted"]:
                 self._decrypt_row(existing, passphrase)  # vérifie
                 self.db.execute(
-                    "UPDATE v55_files SET name = ?, visibility = 'privé'"
-                    " WHERE id = ?", (name, existing["id"]))
+                    "UPDATE v55_files SET name = ?, content_type = ?,"
+                    " visibility = 'privé' WHERE id = ?",
+                    (name, FILE_TYPES[extension], existing["id"]))
                 return existing["id"]
             if passphrase:
                 if self.quota_usage(user)["used_bytes"] + 100 \
@@ -1306,9 +1358,11 @@ class V55Service:
                     context=self._file_context(user.id, existing["id"]),
                     max_bytes=MAX_FILE_BYTES)
                 self.db.execute(
-                    "UPDATE v55_files SET name = ?, visibility = 'privé',"
-                    " data = ?, size = ?, encrypted = 1 WHERE id = ?",
-                    (name, sqlite3.Binary(cipher), len(cipher),
+                    "UPDATE v55_files SET name = ?, content_type = ?,"
+                    " visibility = 'privé', data = ?, size = ?,"
+                    " encrypted = 1 WHERE id = ?",
+                    (name, FILE_TYPES[extension],
+                     sqlite3.Binary(cipher), len(cipher),
                      existing["id"]))
                 self.db.audit("v55.fichier.chiffre", user.id,
                               user.username,
@@ -1318,13 +1372,17 @@ class V55Service:
             # Le nom et la visibilité demandés sont appliqués (V6 :
             # avant, un dépôt « partagé » d'un contenu déjà privé
             # restait privé en silence), sans quota supplémentaire.
+            # content_type suit l'extension du nouveau nom, sinon un
+            # « note.md » restait servi en text/plain.
             self.db.execute(
-                "UPDATE v55_files SET name = ?, visibility = ? WHERE id = ?",
-                (name, visibility, existing["id"]))
+                "UPDATE v55_files SET name = ?, content_type = ?,"
+                " visibility = ? WHERE id = ?",
+                (name, FILE_TYPES[extension], visibility,
+                 existing["id"]))
             return existing["id"]
         usage = self.quota_usage(user)
         if usage["files"] >= MAX_FILES_PER_USER:
-            raise V55Error(f"Nombre maximal de fichiers atteint "
+            raise V55Error("Nombre maximal de fichiers atteint "
                            f"({MAX_FILES_PER_USER}).")
         if usage["used_bytes"] + stored_size > QUOTA_BYTES_PER_USER:
             raise V55Error(
@@ -1364,6 +1422,7 @@ class V55Service:
 
     def list_files(self, user, page=1, per_page=PAGE_SIZE_DEFAULT,
                    scope="tous"):
+        """Fichiers visibles (miens, partagés ou tous), paginés, avec le quota."""
         page, per_page = _page_params(page, per_page)
         if scope == "miens":
             where, params = "f.owner_id = ?", (user.id,)
@@ -1387,6 +1446,8 @@ class V55Service:
         return {"items": rows, **paging, "quota": self.quota_usage(user)}
 
     def download_file(self, user, file_id, ip="", passphrase=None):
+        """Télécharge un fichier visible ; un chiffré exige son propriétaire et
+        sa phrase."""
         row = self.db.query_one(
             "SELECT * FROM v55_files WHERE id = ?"
             " AND (owner_id = ? OR visibility = 'partagé')",
@@ -1483,6 +1544,7 @@ class V55Service:
             return row["id"]
 
     def delete_file(self, user, file_id, ip=""):
+        """Supprime un fichier du compte ; journalisé."""
         row = self.db.query_one(
             "SELECT id, name FROM v55_files WHERE id = ? AND owner_id = ?",
             (_bounded_int(file_id, 0, 0, 10 ** 9), user.id))
@@ -1495,6 +1557,7 @@ class V55Service:
     # -------------------------------------------------------- documents riches
     def create_rich_document(self, user, title, body_md="",
                              visibility="privé", ip=""):
+        """Crée un document riche Markdown et sa première version."""
         title = _clean(title, MAX_DOC_TITLE)
         if not title:
             raise V55Error("Le titre du document est obligatoire.")
@@ -1519,6 +1582,7 @@ class V55Service:
         return doc_id
 
     def list_rich_documents(self, user, page=1, per_page=PAGE_SIZE_DEFAULT):
+        """Documents riches visibles, récemment modifiés d'abord, paginés."""
         page, per_page = _page_params(page, per_page)
         where = "(d.owner_id = ? OR d.visibility = 'partagé')"
         total = self._count(
@@ -1536,6 +1600,7 @@ class V55Service:
         return {"items": rows, **paging}
 
     def get_rich_document(self, user, document_id):
+        """Lit un document visible et rend son Markdown en HTML sûr."""
         row = self.db.query_one(
             "SELECT d.*, u.display_name AS owner_name"
             " FROM v55_rich_documents d JOIN users u ON u.id = d.owner_id"
@@ -1558,6 +1623,8 @@ class V55Service:
 
     def update_rich_document(self, user, document_id, title, body_md,
                              visibility=None, ip=""):
+        """Modifie un document du compte, version incrémentée atomiquement,
+        historique borné."""
         document = self._owned_document(user, document_id)
         title = _clean(title, MAX_DOC_TITLE)
         if not title:
@@ -1595,6 +1662,7 @@ class V55Service:
         return new_version
 
     def list_document_versions(self, user, document_id):
+        """Versions conservées d'un document visible, récentes d'abord."""
         document = self.get_rich_document(user, document_id)
         return [dict(r) for r in self.db.query(
             "SELECT id, version, title, created_at, created_by,"
@@ -1603,6 +1671,8 @@ class V55Service:
             " ORDER BY version DESC LIMIT 100", (document["id"],))]
 
     def restore_document_version(self, user, document_id, version, ip=""):
+        """Restaure une ancienne version comme nouvelle version (rien n'est
+        perdu)."""
         document = self._owned_document(user, document_id)
         row = self.db.query_one(
             "SELECT * FROM v55_rich_document_versions"
@@ -1615,6 +1685,7 @@ class V55Service:
             document["visibility"], ip)
 
     def delete_rich_document(self, user, document_id, ip=""):
+        """Supprime un document du compte et ses versions."""
         document = self._owned_document(user, document_id)
         self.db.execute("DELETE FROM v55_rich_documents WHERE id = ?",
                         (document["id"],))
@@ -1624,11 +1695,15 @@ class V55Service:
     # ---------------------------------------------- disposition et thème perso
     @staticmethod
     def default_layout():
+        """Disposition par défaut du tableau de bord : tous les widgets
+        visibles."""
         return [{"id": widget_id, "label": label, "visible": True}
                 for widget_id, label in WIDGETS.items()]
 
     @classmethod
     def validate_layout(cls, items):
+        """Valide une disposition : widgets connus, sans doublon, absents
+        ajoutés masqués."""
         if not isinstance(items, list) or not items:
             raise V55Error("Disposition invalide : liste de widgets attendue.")
         seen, layout = set(), []
@@ -1650,6 +1725,7 @@ class V55Service:
         return layout
 
     def get_layout(self, user):
+        """Disposition du compte, ou celle par défaut si absente ou corrompue."""
         row = self.db.query_one(
             "SELECT layout_json FROM v55_dashboard_layouts WHERE user_id = ?",
             (user.id,))
@@ -1661,6 +1737,7 @@ class V55Service:
             return self.default_layout()
 
     def save_layout(self, user, items, ip=""):
+        """Enregistre la disposition validée du compte ; journalisé."""
         layout = self.validate_layout(items)
         self.db.execute(
             "INSERT INTO v55_dashboard_layouts(user_id, layout_json, updated_at)"
@@ -1687,6 +1764,8 @@ class V55Service:
                 for _, widget_id, visible in items]
 
     def get_theme(self, user):
+        """Thème du compte ; thème stocké corrompu = repli sur le thème par
+        défaut."""
         row = self.db.query_one(
             "SELECT * FROM v55_user_themes WHERE user_id = ?", (user.id,))
         if not row:
@@ -1696,12 +1775,24 @@ class V55Service:
         theme = {"name": row["name"], "background": row["background"],
                  "surface": row["surface"], "text_color": row["text_color"],
                  "accent": row["accent"], "custom": True}
-        theme["contrast"] = contrast_ratio(theme["text_color"],
-                                           theme["background"])
+        try:
+            theme["contrast"] = contrast_ratio(theme["text_color"],
+                                               theme["background"])
+            for key in ("background", "surface", "accent"):
+                validate_hex_color(theme[key])
+        except V55Error:
+            # Couleur stockée illisible : thème par défaut, la page
+            # ne doit pas casser pour une ligne corrompue.
+            return {**DEFAULT_THEME, "custom": False,
+                    "contrast": contrast_ratio(
+                        DEFAULT_THEME["text_color"],
+                        DEFAULT_THEME["background"])}
         return theme
 
     def save_theme(self, user, name, background, surface, text_color,
                    accent, ip=""):
+        """Enregistre un thème personnalisé si le contraste texte/fond atteint
+        4,5 (WCAG AA)."""
         theme = {
             "name": _clean(name, 80) or "Personnalisé",
             "background": validate_hex_color(background, "Fond"),
@@ -1729,6 +1820,7 @@ class V55Service:
         return {**theme, "custom": True, "contrast": ratio}
 
     def reset_theme(self, user, ip=""):
+        """Retire le thème personnalisé du compte ; journalisé."""
         self.db.execute("DELETE FROM v55_user_themes WHERE user_id = ?",
                         (user.id,))
         self.db.audit("v55.theme.reinitialise", user.id, user.username,
@@ -1809,9 +1901,15 @@ class V55Service:
                 raise V55Error(f"Champ de condition inconnu : {field}.")
             if op not in RULE_OPS:
                 raise V55Error(f"Opérateur inconnu : {op}.")
+            raw_value = condition.get("value")
+            # bool est un int en Python et 1.9 se tronquerait en 1 :
+            # les deux sont refusés, seul un vrai entier passe.
+            if isinstance(raw_value, bool) or \
+                    isinstance(raw_value, float):
+                raise V55Error("Valeur de condition : nombre entier attendu.")
             try:
-                value = int(condition.get("value"))
-            except (TypeError, ValueError):
+                value = int(raw_value)
+            except (TypeError, ValueError, OverflowError):
                 raise V55Error("Valeur de condition : nombre entier attendu.")
             if not -1000000 <= value <= 1000000:
                 raise V55Error("Valeur de condition hors bornes.")
@@ -1834,18 +1932,32 @@ class V55Service:
     @staticmethod
     def evaluate_conditions(spec, metrics):
         """Évaluation pure et sûre (comparaisons entières uniquement)."""
+        if not isinstance(spec, dict) or \
+                not isinstance(spec.get("conditions"), list):
+            raise V55Error("Règle illisible : conditions mal formées.")
         results = []
         for condition in spec["conditions"]:
-            actual = int(metrics.get(condition["field"], 0))
-            value, op = condition["value"], condition["op"]
+            if not isinstance(condition, dict) or \
+                    condition.get("field") not in RULE_FIELDS or \
+                    condition.get("op") not in RULE_OPS:
+                raise V55Error("Règle illisible : condition mal formée.")
+            try:
+                actual = int(metrics.get(condition["field"], 0))
+                value = int(condition["value"])
+            except (TypeError, ValueError, OverflowError):
+                raise V55Error("Règle illisible : valeur non entière.")
+            op = condition["op"]
             results.append({
                 ">": actual > value, ">=": actual >= value,
                 "<": actual < value, "<=": actual <= value,
                 "==": actual == value, "!=": actual != value,
             }[op])
-        return all(results) if spec["logic"] == "all" else any(results)
+        return all(results) if spec.get("logic") == "all" \
+            else any(results)
 
     def rule_metrics(self, user):
+        """Mesures réelles évaluées par les règles visuelles (tâches, messages,
+        heure…)."""
         today = datetime.now(timezone.utc).date().isoformat()
         return {
             "taches_ouvertes": self._count(
@@ -1874,6 +1986,8 @@ class V55Service:
 
     def create_visual_rule(self, user, name, conditions, actions,
                            logic="all", ip=""):
+        """Crée une règle visuelle validée (conditions et actions en listes
+        fermées)."""
         name = _clean(name, 200)
         if not name:
             raise V55Error("Le nom de la règle est obligatoire.")
@@ -1893,14 +2007,23 @@ class V55Service:
     def _rule_dict(self, row):
         rule = dict(row)
         try:
-            rule["spec"] = json.loads(rule["conditions_json"])
-            rule["actions"] = json.loads(rule["actions_json"])
-        except ValueError:
+            spec = json.loads(rule["conditions_json"])
+            actions = json.loads(rule["actions_json"])
+            # Revalidation complète : un JSON valide mais mal
+            # structuré (édition manuelle, ancienne version) ne doit
+            # ni planter l'exécution ni déclencher d'action inconnue.
+            rule["spec"], rule["actions"] = self.validate_rule(
+                spec.get("conditions") if isinstance(spec, dict) else None,
+                actions,
+                spec.get("logic", "all") if isinstance(spec, dict)
+                else "all")
+        except (ValueError, V55Error):
             rule["spec"] = {"logic": "all", "conditions": []}
             rule["actions"] = []
         return rule
 
     def list_visual_rules(self, user):
+        """Règles visuelles du compte, relues et revalidées depuis la base."""
         return [self._rule_dict(r) for r in self.db.query(
             "SELECT * FROM v55_visual_rules WHERE owner_id = ?"
             " ORDER BY id DESC LIMIT 100", (user.id,))]
@@ -1914,6 +2037,7 @@ class V55Service:
         return self._rule_dict(row)
 
     def toggle_visual_rule(self, user, rule_id, ip=""):
+        """Active ou désactive une règle du compte ; renvoie le nouvel état."""
         rule = self._owned_rule(user, rule_id)
         self.db.execute(
             "UPDATE v55_visual_rules SET enabled = ? WHERE id = ?",
@@ -1923,6 +2047,7 @@ class V55Service:
         return not rule["enabled"]
 
     def delete_visual_rule(self, user, rule_id, ip=""):
+        """Supprime une règle du compte ; journalisé."""
         rule = self._owned_rule(user, rule_id)
         self.db.execute("DELETE FROM v55_visual_rules WHERE id = ?",
                         (rule["id"],))
@@ -1930,6 +2055,7 @@ class V55Service:
                       rule["name"], ip)
 
     def _apply_rule_action(self, user, action, rule_name):
+        """Applique une action de règle (notification, tâche, note, journal)."""
         text = action["text"] or f"Règle « {rule_name} » déclenchée."
         now = iso(utcnow())
         try:
@@ -2012,6 +2138,8 @@ class V55Service:
 
     # ------------------------------------------------ rapports et graphiques
     def activity_by_day(self, days=14, user=None):
+        """Événements d'audit par jour ; sans audit.view, seuls les siens
+        comptent."""
         days = _bounded_int(days, 14, 1, 90)
         # V6 : sans audit.view, seuls vos propres événements comptent.
         scope, params = "", (f"-{days - 1} days",)
@@ -2025,6 +2153,8 @@ class V55Service:
         return [(row["day"][5:], row["n"]) for row in rows]
 
     def chart_series(self, user):
+        """Séries des graphiques du centre : activité par jour et compteurs par
+        module."""
         summary = self.hub_summary(user)
         return {
             "activite": self.activity_by_day(14, user=user),
@@ -2039,6 +2169,7 @@ class V55Service:
         }
 
     def report_sections(self, user):
+        """Sections du rapport V5.5 ; audit global réservé au droit audit.view."""
         summary = self.hub_summary(user)
         quota = self.quota_usage(user)
         # V6 : l'audit global est réservé à audit.view (fuite corrigée :
@@ -2063,16 +2194,16 @@ class V55Service:
                 f"Missions Gardiens en file : {summary['queue_pending']}",
             ]),
             ("Compteurs réels de la base", [
-                f"Décisions au registre : "
+                "Décisions au registre : "
                 f"{self._count('SELECT COUNT(*) FROM decisions')}",
                 f"Archives : {self._count('SELECT COUNT(*) FROM documents')}",
                 "Tâches ouvertes : " + str(self._count(
                     "SELECT COUNT(*) FROM tasks WHERE status != ?",
                     ("Terminée",))),
                 f"Objectifs : {self._count('SELECT COUNT(*) FROM goals')}",
-                f"Équipements de maintenance : "
+                "Équipements de maintenance : "
                 f"{self._count('SELECT COUNT(*) FROM equipment')}",
-                f"Événements d'audit au total : "
+                "Événements d'audit au total : "
                 f"{self._count('SELECT COUNT(*) FROM audit_log')}",
             ]),
             ("Activité récente (30 derniers événements)", [
@@ -2082,6 +2213,7 @@ class V55Service:
         ]
 
     def report_pdf(self, user, ip=""):
+        """Génère le rapport impérial V5.5 en PDF et journalise sa taille."""
         data = generate_pdf("Rapport impérial V5.5",
                             self.report_sections(user))
         self.db.audit("v55.rapport.pdf", user.id, user.username,
@@ -2137,6 +2269,7 @@ class V55Service:
         raise V55Error(f"Module non exportable en liste : {module}.")
 
     def export_json(self, user, module, include_data=False, ip=""):
+        """Exporte un module du compte en JSON au format imperium-v55/1."""
         if module not in EXPORT_MODULES:
             raise V55Error("Module d'export inconnu.")
         payload = {"format": "imperium-v55/1", "module": module,
@@ -2157,12 +2290,12 @@ class V55Service:
 
     @staticmethod
     def _csv_cell(value):
-        text = "" if value is None else str(value)
-        if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
-            text = "'" + text  # anti-injection de formule tableur
-        return text
+        # Délégation à hardening60 : la copie locale laissait passer
+        # «   =formule » (les tableurs ignorent les espaces de tête).
+        return csv_cell_safe(value)
 
     def export_csv(self, user, module, ip=""):
+        """Exporte un module du compte en CSV, cellules anti-formule."""
         if module not in EXPORT_MODULES:
             raise V55Error("Module d'export inconnu.")
         if module in ("disposition", "theme"):
@@ -2190,6 +2323,8 @@ class V55Service:
         return buffer.getvalue()
 
     def import_json(self, user, module, payload, ip=""):
+        """Importe un export imperium-v55/1 du même module ; éléments fautifs
+        comptés, pas bloquants."""
         if module not in EXPORT_MODULES:
             raise V55Error("Module d'import inconnu.")
         if not isinstance(payload, str) or len(payload) > MAX_IMPORT_CHARS:
@@ -2219,7 +2354,7 @@ class V55Service:
         else:
             items = parsed.get("items")
             if not isinstance(items, list) or len(items) > MAX_IMPORT_ITEMS:
-                raise V55Error(f"Liste d'éléments invalide "
+                raise V55Error("Liste d'éléments invalide "
                                f"(max {MAX_IMPORT_ITEMS}).")
             for item in items:
                 try:
@@ -2233,6 +2368,8 @@ class V55Service:
         return {"imported": imported, "ignored": ignored}
 
     def _import_item(self, user, module, item, ip):
+        """Importe un élément selon son module ; lève V55Error s'il doit être
+        ignoré."""
         if not isinstance(item, dict):
             raise V55Error("Élément mal formé.")
         if module == "documents":
@@ -2269,6 +2406,8 @@ class V55Service:
                            "(export de consultation uniquement).")
 
     def import_csv_documents(self, user, payload, ip=""):
+        """Importe des documents riches depuis un CSV title;body_md;visibility,
+        lecture bornée."""
         if not isinstance(payload, str) or len(payload) > MAX_IMPORT_CHARS:
             raise V55Error("Charge d'import trop volumineuse (2 Mio max).")
         if "\x00" in payload:
@@ -2304,6 +2443,8 @@ class V55Service:
     # ------------------------------------------------------ journal d'activité
     def activity_log(self, user, event="", actor="", since="", until="",
                      page=1, per_page=PAGE_SIZE_DEFAULT):
+        """Journal d'activité filtrable et paginé ; périmètre selon le droit
+        audit.view."""
         page, per_page = _page_params(page, per_page)
         clauses, params = [], []
         if not user.can("audit.view"):
@@ -2331,7 +2472,7 @@ class V55Service:
                             tuple(params))
         paging = _paginate(total, page, per_page)
         rows = [dict(r) for r in self.db.query(
-            f"SELECT id, created_at, actor_username, event, details, ip"
+            "SELECT id, created_at, actor_username, event, details, ip"
             f" FROM audit_log{where} ORDER BY id DESC LIMIT ? OFFSET ?",
             (*params, paging["per_page"], paging["offset"]))]
         return {"items": rows, **paging,
@@ -2339,6 +2480,8 @@ class V55Service:
 
     # ------------------------------------------------------------ centre d'aide
     def search_help(self, user, query=""):
+        """Cherche dans le centre d'aide (sans accents), favoris et vues du
+        compte inclus."""
         needle = _normalize(_clean(query, 120))
         states = {row["topic_id"]: dict(row) for row in self.db.query(
             "SELECT * FROM v55_help_state WHERE user_id = ?", (user.id,))}
@@ -2363,6 +2506,7 @@ class V55Service:
         return results
 
     def get_help_topic(self, user, topic_id, record_view=True):
+        """Lit un sujet d'aide et compte la vue, sauf demande contraire."""
         topic = HELP_BY_ID.get(_clean(topic_id, 60))
         if not topic:
             raise V55Error("Sujet d'aide introuvable.")
@@ -2381,6 +2525,7 @@ class V55Service:
                 "views": state["views"] if state else 0}
 
     def set_help_favorite(self, user, topic_id, favorite, ip=""):
+        """Marque ou retire un sujet d'aide des favoris du compte."""
         topic = HELP_BY_ID.get(_clean(topic_id, 60))
         if not topic:
             raise V55Error("Sujet d'aide introuvable.")
@@ -2396,6 +2541,7 @@ class V55Service:
         return bool(favorite)
 
     def toggle_help_favorite(self, user, topic_id, ip=""):
+        """Bascule le favori d'un sujet d'aide ; renvoie le nouvel état."""
         current = self.get_help_topic(user, topic_id, record_view=False)
         return self.set_help_favorite(user, topic_id,
                                       not current["favorite"], ip)
@@ -2403,6 +2549,7 @@ class V55Service:
     # ------------------------------------------------------- file des Gardiens
     @staticmethod
     def _require_queue_manager(user):
+        """File des Gardiens réservée à l'EMPEREUR et aux ADMINISTRATEUR."""
         if user.role not in ("EMPEREUR", "ADMINISTRATEUR"):
             raise V55Error("La file des Gardiens est réservée à l'EMPEREUR "
                            "et aux ADMINISTRATEUR.")
@@ -2410,6 +2557,7 @@ class V55Service:
     def enqueue_guardian_mission(self, user, guardian, title, detail="",
                                  priority="Normale", scheduled_for="",
                                  ip=""):
+        """Met une mission de Gardien en file, échéance et priorité validées."""
         self._require_queue_manager(user)
         guardian = _clean(guardian, 10)
         if guardian not in {g[0] for g in GUARDIANS}:
@@ -2450,6 +2598,7 @@ class V55Service:
 
     def list_guardian_queue(self, user, status="", page=1,
                             per_page=PAGE_SIZE_DEFAULT):
+        """File des missions des Gardiens, filtrable par statut, paginée."""
         page, per_page = _page_params(page, per_page)
         clauses, params = [], []
         if status:
@@ -2488,6 +2637,7 @@ class V55Service:
         return dict(row)
 
     def cancel_guardian_mission(self, user, mission_id, ip=""):
+        """Annule une mission en file ou prête ; déjà prise en charge = refus."""
         self._require_queue_manager(user)
         mission = self._queue_mission(mission_id)
         if mission["status"] not in ("En file", "Prête"):
@@ -2504,6 +2654,7 @@ class V55Service:
                       mission["title"], ip)
 
     def retry_guardian_mission(self, user, mission_id, ip=""):
+        """Remet une mission échouée ou annulée en file."""
         self._require_queue_manager(user)
         mission = self._queue_mission(mission_id)
         if mission["status"] not in ("Échouée", "Annulée"):

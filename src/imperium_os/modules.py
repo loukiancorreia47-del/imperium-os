@@ -35,11 +35,12 @@ ARCHIVE_CATEGORIES = (
 CONFIDENTIAL_CATEGORY = "11 — Documents confidentiels"
 
 
-
 def _like(query: str) -> str:
-    """Motif LIKE littéral : %, _ et antislash de la requête ne sont pas des jokers."""
+    """Motif LIKE littéral : %, _ et antislash de la requête ne sont pas des
+    jokers."""
     escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
+
 
 def _clean(value, limit: int) -> str:
     """Texte borné ; un type inattendu (JSON API) est converti, pas planté."""
@@ -55,6 +56,7 @@ class ModuleError(IdentityError):
 
 
 class EmpireService:
+    """Modules métier V1.0 : départements, décisions, archives, personnel."""
     def __init__(self, db: Database):
         self.db = db
 
@@ -95,6 +97,7 @@ class EmpireService:
 
     # -- départements ----------------------------------------------------------
     def list_departments(self, actor: User):
+        """Les six départements avec leur effectif actif."""
         self._require(actor, "departments.view")
         return self.db.query(
             "SELECT d.*, (SELECT COUNT(*) FROM personnel p"
@@ -102,6 +105,7 @@ class EmpireService:
             " FROM departments d ORDER BY d.position")
 
     def get_department(self, actor: User, department_id: int):
+        """Un département par identifiant, ou None."""
         self._require(actor, "departments.view")
         return self.db.query_one("SELECT * FROM departments WHERE id = ?",
                                  (department_id,))
@@ -109,7 +113,8 @@ class EmpireService:
     def update_department(self, actor: User, department_id: int, name: str,
                           director: str, description: str, status: str,
                           ip: str = ""):
-        """Renommage réservé à l'EMPEREUR (les noms historiques sont à retrouver)."""
+        """Renommage réservé à l'EMPEREUR (les noms historiques sont à
+        retrouver)."""
         self._require(actor, "departments.manage")
         name = _clean(name, 120)
         if not name:
@@ -154,6 +159,7 @@ class EmpireService:
         return self._page_result(sql, params, limit, offset)
 
     def get_decision(self, actor: User, decision_id: int):
+        """Une décision du registre par identifiant, ou None."""
         self._require(actor, "decisions.view")
         return self.db.query_one(
             "SELECT * FROM decisions WHERE id = ? AND deleted_at IS NULL",
@@ -175,6 +181,7 @@ class EmpireService:
 
     def create_decision(self, actor: User, title: str, decision_date: str,
                         body: str, status: str, author: str, ip: str = ""):
+        """Crée une décision au registre (champs validés, écriture auditée)."""
         self._require(actor, "decisions.manage")
         fields = self._decision_fields(title, decision_date, body, status, author)
         now = iso(utcnow())
@@ -191,6 +198,7 @@ class EmpireService:
     def update_decision(self, actor: User, decision_id: int, title: str,
                         decision_date: str, body: str, status: str,
                         author: str, ip: str = ""):
+        """Modifie une décision existante (introuvable = erreur affichable)."""
         self._require(actor, "decisions.manage")
         fields = self._decision_fields(title, decision_date, body, status, author)
         with self.db.transaction():
@@ -206,6 +214,7 @@ class EmpireService:
             return self.get_decision(actor, decision_id)
 
     def delete_decision(self, actor: User, decision_id: int, ip: str = ""):
+        """Supprime une décision du registre (écriture auditée)."""
         self._require(actor, "decisions.manage")
         with self.db.transaction():
             current = self.get_decision(actor, decision_id)
@@ -229,7 +238,7 @@ class EmpireService:
         if category in ARCHIVE_CATEGORIES:
             sql += " AND category = ?"
             args.append(category)
-        if query.strip():
+        if isinstance(query, str) and query.strip():
             sql += " AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')"
             like = _like(query.strip())
             args.extend([like, like])
@@ -250,6 +259,7 @@ class EmpireService:
         return self._page_result(sql, params, limit, offset)
 
     def get_document(self, actor: User, document_id: int):
+        """Un document d'archives visible par le compte, ou None."""
         self._require(actor, "archives.view")
         clause, params = self._visible_category_clause(actor)
         return self.db.query_one(
@@ -270,6 +280,7 @@ class EmpireService:
 
     def create_document(self, actor: User, title: str, category: str,
                         status: str, content: str, ip: str = ""):
+        """Archive un document (catégorie et statut validés, audit)."""
         self._require(actor, "archives.manage")
         fields = self._document_fields(actor, title, category, status, content)
         now = iso(utcnow())
@@ -284,6 +295,7 @@ class EmpireService:
 
     def update_document(self, actor: User, document_id: int, title: str,
                         category: str, status: str, content: str, ip: str = ""):
+        """Modifie un document d'archives visible par le compte."""
         self._require(actor, "archives.manage")
         fields = self._document_fields(actor, title, category, status, content)
         with self.db.transaction():
@@ -298,6 +310,7 @@ class EmpireService:
             return self.get_document(actor, document_id)
 
     def delete_document(self, actor: User, document_id: int, ip: str = ""):
+        """Supprime un document d'archives (écriture auditée)."""
         self._require(actor, "archives.manage")
         with self.db.transaction():
             current = self.get_document(actor, document_id)
@@ -327,6 +340,7 @@ class EmpireService:
         return self._page_result(self._PERSONNEL_SQL, (), limit, offset)
 
     def get_person(self, actor: User, person_id: int):
+        """Une fiche personnel avec son département, ou None."""
         self._require(actor, "personnel.view")
         return self.db.query_one(
             "SELECT p.*, d.name AS department_name FROM personnel p"
@@ -351,6 +365,12 @@ class EmpireService:
             raise ModuleError("Statut de personnel inconnu.")
         dept_id = None
         if department_id not in (None, "", 0, "0"):
+            # Booléen/flottant/entier géant refusés : int() les
+            # convertirait en silence vers un autre département.
+            if isinstance(department_id, bool) or \
+                    not isinstance(department_id, (int, str)) or \
+                    len(str(department_id).strip()) > 12:
+                raise ModuleError("Département invalide.")
             try:
                 dept_id = int(department_id)
             except (TypeError, ValueError) as exc:
@@ -369,6 +389,7 @@ class EmpireService:
     def create_person(self, actor: User, name: str, function: str,
                       department_id, rank: str, status: str, notes: str,
                       ip: str = ""):
+        """Crée une fiche personnel (Grand Chancelier unique si actif)."""
         self._require(actor, "personnel.manage")
         now = iso(utcnow())
         with self.db.transaction():
@@ -388,6 +409,7 @@ class EmpireService:
     def update_person(self, actor: User, person_id: int, name: str,
                       function: str, department_id, rank: str, status: str,
                       notes: str, ip: str = ""):
+        """Modifie une fiche personnel (mêmes contrôles qu'à la création)."""
         self._require(actor, "personnel.manage")
         with self.db.transaction():
             if self.get_person(actor, person_id) is None:
@@ -404,6 +426,7 @@ class EmpireService:
             return self.get_person(actor, person_id)
 
     def delete_person(self, actor: User, person_id: int, ip: str = ""):
+        """Supprime une fiche personnel (écriture auditée)."""
         self._require(actor, "personnel.manage")
         with self.db.transaction():
             current = self.get_person(actor, person_id)
@@ -416,8 +439,10 @@ class EmpireService:
 
     # -- recherche globale ---------------------------------------------------------
     def search(self, actor: User, query: str, limit: int = 25) -> dict:
+        """Recherche globale bornée : décisions, archives visibles, personnel,
+        départements."""
         self._require(actor, "search.view")
-        query = (query or "").strip()
+        query = query.strip() if isinstance(query, str) else ""
         empty = {"decisions": [], "documents": [], "personnel": [],
                  "departments": []}
         if len(query) < 2:

@@ -7,7 +7,7 @@ sans unsafe-inline, permissions serveur par rôle, gate maintenance
 (503 non-EMPEREUR, liste blanche statut/mentions), POST PRG
 (mural persisté, onboarding, délégation, rétention simulée),
 téléchargements (export personnel, archive froide chiffrée),
-migration schéma v11 -> v12 sans perte, version 8.0.1.
+migration schéma v11 -> v12 sans perte, version 8.0.2.
 """
 import http.client
 import json
@@ -336,7 +336,7 @@ class WebV8Test(unittest.TestCase):
     def test_version_et_schema(self):
         status, _h, body = self.req("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "8.0.1")
+        self.assertEqual(json.loads(body)["version"], "8.0.2")
         self.assertEqual(self.app.db.schema_version(), 12)
 
 

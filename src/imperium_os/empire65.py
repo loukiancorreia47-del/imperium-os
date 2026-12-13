@@ -1,5 +1,11 @@
 """IMPERIUM OS V6.5 « expérience et intelligence » — Gardien des Systèmes.
 
+En résumé, pour un lecteur non technique : ce fichier aide
+7874 à proposer des actions utiles (suggestions, rappels),
+à résumer des textes, à chercher dans les archives et à
+répéter des tâches à dates régulières. Il ne fait qu'utiliser
+les données réelles déjà enregistrées dans la base locale.
+
 Bibliothèque standard uniquement, SQLite locale, aucune ressource
 externe, aucun fait inventé : chaque suggestion, rappel et widget cite
 sa source réelle (table + identifiant + dates lues en base).
@@ -225,9 +231,18 @@ def _clean(value, limit=500):
 
 
 def _bounded_int(value, default, low, high):
+    """Entier borné sans lever : valeur illisible -> ``default``.
+
+    POURQUOI booléen et infini rejetés : ``True`` vaudrait 1 et
+    ``int(float("inf"))`` lève OverflowError ; ni l'un ni l'autre
+    n'est un nombre saisi par l'utilisateur (même règle que
+    empire80_core et empire3d._safe_int).
+    """
+    if isinstance(value, bool):
+        return default
     try:
         return max(low, min(high, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -347,6 +362,16 @@ def cosine_similarity(a, b):
         return 0.0
     if not all(math.isfinite(x) for x in va + vb):
         return 0.0
+    # POURQUOI mettre à l'échelle : avec des composantes proches de
+    # 1e308, les carrés débordent en infini et inf/inf donne NaN,
+    # que le bornage final transformait en 1.0 même pour des
+    # vecteurs opposés. Diviser par le maximum ne change pas
+    # l'angle, donc pas la similarité.
+    scale = max(max(abs(x) for x in va), max(abs(y) for y in vb))
+    if scale == 0.0:
+        return 0.0
+    va = [x / scale for x in va]
+    vb = [y / scale for y in vb]
     dot = sum(x * y for x, y in zip(va, vb))
     norm_a = math.sqrt(sum(x * x for x in va))
     norm_b = math.sqrt(sum(y * y for y in vb))
@@ -384,7 +409,9 @@ def _is_base_url(url):
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse toute redirection HTTP (anti-SSRF, voir redirect_request)."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Bloque la redirection : retourner None fait échouer l'appel."""
         return None  # une redirection locale ne doit pas devenir un SSRF
 
 
@@ -443,9 +470,16 @@ class OllamaEmbedder:
                 "des archives ne quitte pas cette machine.")
         self.base_url = url.rstrip("/")
         self.model = model
+        # POURQUOI fini exigé : NaN/infini/booléen ne sont pas un
+        # délai ; sans ce garde, NaN aboutissait au plafond par
+        # accident des comparaisons, pas par décision.
+        if isinstance(timeout, bool):
+            timeout = EMBED_TIMEOUT_DEFAULT
         try:
             timeout = float(timeout)
         except (TypeError, ValueError):
+            timeout = EMBED_TIMEOUT_DEFAULT
+        if not math.isfinite(timeout):
             timeout = EMBED_TIMEOUT_DEFAULT
         self.timeout = max(0.5, min(EMBED_TIMEOUT_MAX, timeout))
         self.transport = transport or _default_transport
@@ -456,6 +490,10 @@ class OllamaEmbedder:
         Lève V65Error avec une cause lisible si Ollama est injoignable
         ou répond mal : l'appelant décide du repli, rien n'est inventé.
         """
+        # POURQUOI refuser une chaîne : itérer « texte » donnerait
+        # un vecteur par caractère, silencieusement faux.
+        if isinstance(texts, (str, bytes)):
+            raise V65Error("Embeddings : liste de textes attendue.")
         texts = [_clean(t, MAX_EMBED_TEXT_CHARS) or " " for t in texts]
         if not texts:
             return []
@@ -760,6 +798,7 @@ class V65Service:
         found = []
 
         def add(kind, score, title, detail, table, ref, due, action):
+            """Ajoute une suggestion sourcée, avec sa gravité déduite du score."""
             found.append({
                 "kind": kind, "score": int(score),
                 "severity": ("critique" if score >= 85 else
@@ -967,6 +1006,7 @@ class V65Service:
 
     # ------------------------------------------------ 2. résumés de fiches
     def summarize_text(self, user, text, max_sentences=3):
+        """Résumé extractif d'un texte libre (permission v65.view)."""
         self._require(user, "v65.view")
         return extractive_summary(text, max_sentences=max_sentences)
 
@@ -1107,6 +1147,7 @@ class V65Service:
         corpus = self._corpus(user)
 
         def lexical_fallback(reason):
+            """Repli lexical étiqueté quand la recherche sémantique est indisponible."""
             tokens = [t for t in _WORD_RE.findall(normalize_text(query))
                       if len(t) > 2]
             scored = []
@@ -1194,6 +1235,7 @@ class V65Service:
 
     # ------------------------------------------------ 4. récurrences (DB)
     def create_rule(self, user, rule, ip=""):
+        """Crée une règle de récurrence validée, puis la retourne relue."""
         self._require(user, "recurrence.manage")
         clean = validate_rule(rule)
         if clean["target_kind"] == "maintenance":
@@ -1221,6 +1263,7 @@ class V65Service:
         return self.get_rule(user, rule_id)
 
     def get_rule(self, user, rule_id, today=None):
+        """Relit une règle de récurrence avec ses prochaines occurrences."""
         self._require(user, "recurrence.use")
         rows = self._rows(
             "SELECT * FROM v65_recurrence_rules WHERE id = ?",
@@ -1242,12 +1285,14 @@ class V65Service:
         return view
 
     def list_rules(self, user, today=None):
+        """Liste les règles de récurrence, actives d'abord."""
         self._require(user, "recurrence.use")
         return [self._rule_view(row, today) for row in self._rows(
             "SELECT * FROM v65_recurrence_rules"
             " ORDER BY enabled DESC, title, id")]
 
     def toggle_rule(self, user, rule_id, ip=""):
+        """Active ou désactive une règle de récurrence (journalisé)."""
         self._require(user, "recurrence.manage")
         rule = self.get_rule(user, rule_id)
         enabled = 0 if rule["enabled"] else 1
@@ -1505,6 +1550,7 @@ class V65Service:
         widgets = []
 
         def widget(key, label, value, detail, link):
+            """Ajoute un widget au tableau de bord en cours de construction."""
             widgets.append({"key": key, "label": label, "value": value,
                             "detail": detail, "link": link})
 
@@ -1636,6 +1682,7 @@ class V65Service:
         }
 
     def hub_summary(self, user, today=None):
+        """Compteurs du centre V6.5 : suggestions, rappels, récurrences."""
         self._require(user, "v65.view")
         day = _today(today)
         return {

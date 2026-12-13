@@ -1,5 +1,10 @@
 """Données et logique pure des scènes 3D d'IMPERIUM OS (module 3D).
 
+En résumé, pour un lecteur non technique : ce fichier
+prépare les chiffres et les formes des scènes 3D (globe,
+hiérarchie, règnes, relief) à partir des tables réelles.
+Il ne dessine rien lui-même et n'invente aucun lieu ni fait.
+
 Aucun rendu ici : ce module lit les tables réelles (``departments``,
 ``territories``, ``reigns``, ``personnel``, ``users``) et produit des
 structures JSON-sérialisables, bornées, que ``views3d`` injecte dans le
@@ -130,12 +135,27 @@ def _unique_ids(items):
     """Suffixe les id dupliqués (positions/id répétés en base) pour
     que sélection clavier/clic et liste texte restent sans ambiguïté.
     Les id déjà uniques sont inchangés."""
-    seen = {}
-    for item in items:
-        base = str(item.get("id", "element"))[:120] or "element"
-        count = seen.get(base, 0)
-        seen[base] = count + 1
-        item["id"] = base if count == 0 else f"{base}-{count + 1}"
+    # POURQUOI réserver tous les id d'origine d'abord : avec
+    # [« a », « a », « a-2 »], suffixer le deuxième « a » en
+    # « a-2 » recréait un doublon avec le troisième. Un suffixe
+    # n'est donc choisi que s'il ne collisionne ni avec un id
+    # d'origine ni avec un id déjà attribué ; les id uniques
+    # d'origine restent inchangés.
+    bases = [str(item.get("id", "element"))[:120] or "element"
+             for item in items]
+    taken = set(bases)
+    seen = set()
+    for item, base in zip(items, bases):
+        if base not in seen:
+            seen.add(base)
+            item["id"] = base
+            continue
+        suffix = 2
+        while f"{base}-{suffix}" in taken:
+            suffix += 1
+        item["id"] = f"{base}-{suffix}"
+        taken.add(item["id"])
+        seen.add(item["id"])
     return items
 
 
@@ -970,11 +990,16 @@ class Empire3DService:
             (MAX_TERRITORIES + MAX_MARKERS,))
 
     def _count_rows(self, table, where="", params=()):
+        # POURQUOI interpolation : un nom de table ne peut pas être
+        # un paramètre SQL « ? ». Appelants internes uniquement,
+        # avec des noms de tables écrits en dur dans ce fichier ;
+        # les valeurs, elles, passent toujours par ``params``.
         rows = self._rows(
             table, f"SELECT COUNT(*) AS n FROM {table}{where}", params)
         return _safe_int(_row_get(rows[0], "n", 0), 0, 0) if rows else 0
 
     def hub_summary(self, user):
+        """Compteurs réels du centre 3D, sans aucune écriture."""
         self._require(user, "territories.view")
         return {
             "departments": self._count_rows("departments"),
@@ -986,6 +1011,7 @@ class Empire3DService:
         }
 
     def globe_data(self, user):
+        """Marqueurs symboliques du globe, depuis départements et territoires."""
         self._require(user, "territories.view")
         started = time.perf_counter()
         return self._with_perf(
@@ -999,6 +1025,7 @@ class Empire3DService:
         return rows[0] if rows else None
 
     def hierarchy_data(self, user):
+        """Graphe de la hiérarchie impériale, depuis les tables réelles."""
         self._require(user, "guardians.view")
         started = time.perf_counter()
         emperor_label = ""
@@ -1014,6 +1041,7 @@ class Empire3DService:
                             emperor_label), started)
 
     def reigns_data(self, user):
+        """Hélice des règnes documentés, statuts réels seulement."""
         self._require(user, "chronology.view")
         started = time.perf_counter()
         rows = self._rows(
@@ -1080,6 +1108,7 @@ class Empire3DService:
         return self._with_perf(data, started)
 
     def tour_data(self, user):
+        """Visite guidée 3D, composée des seules données réelles visibles."""
         self._require(user, "territories.view")
         self._require(user, "chronology.view")
         self._require(user, "guardians.view")

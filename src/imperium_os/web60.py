@@ -97,6 +97,7 @@ def register(app):
 
 
 def get_service(app):
+    """Service V6.0 de l'application, créé au premier accès si besoin."""
     return register(app)
 
 
@@ -111,8 +112,11 @@ def can60(user, permission):
 
 
 def _int(form, key, default=0):
+    raw = str(form.get(key) or default)
+    if len(raw) > 12:  # comme V5/V5.5 : pas d'entier géant vers SQLite
+        raise V60Error(f"Valeur numérique invalide : {key}.")
     try:
-        return int(form.get(key) or default)
+        return int(raw)
     except (TypeError, ValueError):
         raise V60Error(f"Valeur numérique invalide : {key}.")
 
@@ -147,12 +151,13 @@ def _redirect(handler, path, notice="", error=""):
 
 def _notice_error(query):
     query = query or {}
-    return (str(query.get("notice", ""))[:300],
-            str(query.get("erreur", ""))[:300])
+    return (str(query.get("notice") or "")[:300],
+            str(query.get("erreur") or "")[:300])
 
 
 # --------------------------------------------------------------------- GET
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    """Routes GET /v60/* et flux SSE : True si traitée, False sinon."""
     query = query or {}
     service = get_service(app)
     notice, error = _notice_error(query)
@@ -349,6 +354,8 @@ def _stream_events(app, handler, user, query):
 
 # -------------------------------------------------------------------- POST
 def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
+    """Routes POST /v60/* (CSRF déjà vérifié) : True si traitée, False sinon.
+    Routes POST /v60/* (CSRF déjà vérifié) : True si traitée, False sinon."""
     form = form or {}
     files = files or {}
     service = get_service(app)

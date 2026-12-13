@@ -413,6 +413,16 @@ class FederatedSearch75:
                date_from="", date_to="", limit=DEFAULT_PAGE_SIZE,
                cursor=None, deadline_seconds=DEFAULT_DEADLINE_SECONDS,
                include_facets=True, include_total=True) -> dict:
+        """Recherche fédérée paginée par curseur, facettes exactes.
+
+        Entrées : utilisateur (droits filtrés en SQL), requête texte
+        (≤ 300 car., ≤ 8 termes), filtres types/statut/dates, taille de
+        page, curseur de la page précédente, délai maximal.
+        Sortie : dict avec résultats classés, total, facettes,
+        ``next_cursor`` (None si dernière page) et sources cherchées.
+        Lève ``Search75Error`` (message affichable) ou
+        ``Search75Timeout`` si le délai est dépassé. Lecture seule.
+        """
         started = time.monotonic()
         if user is None or not getattr(user, "is_active", False):
             raise Search75Error(
@@ -472,6 +482,7 @@ class FederatedSearch75:
         conn, close_conn, own_tx, old_factory = self._connect()
 
         def progress():
+            """Aide locale : voir le contexte de la fonction englobante."""
             return 1 if time.monotonic() > deadline_at else 0
 
         conn.set_progress_handler(progress, 5000)

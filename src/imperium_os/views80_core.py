@@ -10,6 +10,8 @@ Graphique : ``bar_chart_svg`` rend un histogramme SVG serveur depuis
 uniquement (``fill="currentColor"``, opacités), ``role="img"`` +
 ``<title>``/``<desc>`` pour l'accessibilité, et tableau de données
 équivalent en repli (``chart_table``). Aucun JavaScript requis.
+
+En clair : graphiques du tableau de bord, archive chiffrée, délégations et écran mural.
 """
 from __future__ import annotations
 
@@ -42,10 +44,21 @@ def _csrf(csrf):
     return f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
 
 
+# Titre de page -> libellé de navigation : les titres sont plus
+# longs que les libellés, l'égalité stricte ne marquait jamais la
+# page courante pour les lecteurs d'écran (aria-current absent).
+_NAV_CURRENT = {
+    "Délégations temporaires": "Délégations",
+    "Journal des changements instrumenté": "Journal instrumenté",
+    "Écran mural — configuration persistée": "Écran mural",
+}
+
+
 def _head(title, sub, notice="", error=""):
+    current = _NAV_CURRENT.get(title, title)
     links = "".join(
         f'<a class="v80-sousnav-lien" href="{esc(path)}"'
-        f'{" aria-current=\"page\"" if label == title else ""}>'
+        f'{" aria-current=\"page\"" if label == current else ""}>'
         f'{esc(label)}</a>'
         for path, label in NAV80_CORE)
     return (f'<div class="kicker">IMPERIUM OS V8</div>'
@@ -56,6 +69,9 @@ def _head(title, sub, notice="", error=""):
             + _alerts(notice, error))
 
 
+# Contrat : les cellules arrivent DÉJÀ échappées (ou en HTML
+# de confiance : badge, formulaire). Échapper ici doublerait
+# l'échappement et casserait ces fragments volontaires.
 def _table(headers, rows, empty, caption="Tableau de données"):
     if not rows:
         return f'<p class="muted">{esc(empty)}</p>'
@@ -133,7 +149,10 @@ def bar_chart_svg(payload, title="Graphique", width=720, height=240):
         f'fill="currentColor" font-size="11">0</text>',
     ]
     for index, value in enumerate(data):
-        bar_h = value * scale
+        # Échelle depuis 0 : une valeur négative reste à l'axe
+        # (hauteur 0, valeur réelle dans le <title>) au lieu d'un
+        # rectangle dessiné hors du viewBox, invisible et faux.
+        bar_h = max(0.0, value) * scale
         x = left + index * slot + (slot - bar_w) / 2
         y = top + plot_h - bar_h
         label = labels[index] if index < len(labels) else ""
@@ -154,16 +173,29 @@ def bar_chart_svg(payload, title="Graphique", width=720, height=240):
 
 def chart_table(payload, caption="Données du graphique"):
     """Équivalent tabulaire accessible du graphique (toutes séries)."""
+    # Même tolérance que bar_chart_svg : payload sale = tableau
+    # vide honnête, jamais un plantage de la page graphiques.
+    if not isinstance(payload, dict):
+        payload = {}
     labels = payload.get("labels") or []
     datasets = payload.get("datasets") or []
+    if not isinstance(labels, (list, tuple)):
+        labels = []
+    if not isinstance(datasets, (list, tuple)):
+        datasets = []
+    datasets = [d for d in datasets if isinstance(d, dict)]
     rows = []
-    for index, label in enumerate(labels):
-        rows.append([esc(label)] + [
-            esc(d["data"][index] if index < len(d["data"]) else 0)
-            for d in datasets])
+    for index, label in enumerate(list(labels)[:366]):
+        row = [esc(label)]
+        for dataset in datasets:
+            data = dataset.get("data") or []
+            if not isinstance(data, (list, tuple)):
+                data = []
+            row.append(esc(data[index] if index < len(data) else 0))
+        rows.append(row)
     return (f"<details><summary>{esc(caption)}</summary>"
-            + _table([""] + [d["label"] for d in datasets], rows,
-                     "Aucune donnée.")
+            + _table([""] + [d.get("label", "") for d in datasets],
+                     rows, "Aucune donnée.")
             + "</details>")
 
 
@@ -239,6 +271,7 @@ def cold_archive_page(user, csrf, notice="", error=""):
 
 def delegations80_page(user, csrf, delegations, users, delegable,
                        notice="", error=""):
+    """Délégations V8 : création par cases à cocher et révocation."""
     rows = []
     for d in delegations:
         revoke = ""
@@ -296,6 +329,7 @@ def delegations80_page(user, csrf, delegations, users, delegable,
 
 
 def changelog80_page(user, csrf, entries, notice="", error=""):
+    """Journal des changements instrumenté, champs modifiés listés."""
     rows = [[esc(e["id"]), esc(str(e["created_at"])[:16]
                                  .replace("T", " ")),
              esc(e["actor_username"]), esc(e["action"]),
@@ -313,6 +347,7 @@ def changelog80_page(user, csrf, entries, notice="", error=""):
 
 
 def wall_config_page(user, csrf, config, notice="", error=""):
+    """Configuration persistée de l'écran mural et réinitialisation."""
     panels = set(config.get("panels") or [])
     panel_boxes = "".join(
         f'<label><input type="checkbox" name="panel_{esc(p)}" '
@@ -324,6 +359,7 @@ def wall_config_page(user, csrf, config, notice="", error=""):
         f"{esc(d)}</option>" for d in WALL_DENSITIES)
 
     def checked(name):
+        """Aide locale : voir le contexte de la fonction englobante."""
         return " checked" if config.get(name) else ""
 
     persisted = ("Configuration persistée, mise à jour le "

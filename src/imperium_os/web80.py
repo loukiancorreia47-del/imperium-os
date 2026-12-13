@@ -214,6 +214,7 @@ def register(app):
 
 
 def get_admin(app):
+    """Service d'administration V8, créé au premier accès si besoin."""
     return register(app)
 
 
@@ -249,13 +250,14 @@ def maintenance_gate(app, user):
 
 
 def maintenance_blocked_body(message):
+    """Corps de la page 503 affichée pendant une maintenance planifiée."""
     return views80_admin.maintenance_blocked_page(message)
 
 
 def _notice_error(query):
     query = query or {}
-    return (str(query.get("notice", ""))[:300],
-            str(query.get("erreur", ""))[:300])
+    return (str(query.get("notice") or "")[:300],
+            str(query.get("erreur") or "")[:300])
 
 
 def _redirect(handler, path, notice="", error=""):
@@ -348,6 +350,8 @@ def _ollama_probe(app):
 
 # ------------------------------------------------------------------ GET
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    """Routes GET /v80/* : True si traitée, False sinon (délégations
+    comprises)."""
     permission = _GET_PERMISSION.get(path)
     if permission is None:
         return False
@@ -449,14 +453,24 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
         else:  # pragma: no cover - table ci-dessus exhaustive
             return False
     except (V80Error, V80AdminError) as exc:
+        if path == "/v80":
+            # Rediriger vers /v80 bouclerait si le hub échoue pour la
+            # même cause : alerte échappée sur place (repli web70/75).
+            from .views import esc
+            body = (f'<div class="alert err" role="alert">'
+                    f"{esc(exc)}</div>")
+            return _page(handler, user, csrf, title, body)
         return _redirect(handler, "/v80", error=str(exc))
     return _page(handler, user, csrf, title, body)
 
 
 # ----------------------------------------------------------------- POST
 def _int(form, name, default=0):
+    raw = str(form.get(name, "")).strip()
+    if len(raw) > 12:  # pas d'entier géant vers SQLite (défaut retenu)
+        return default
     try:
-        return int(str(form.get(name, "")).strip())
+        return int(raw)
     except (TypeError, ValueError):
         return default
 
@@ -464,8 +478,12 @@ def _int(form, name, default=0):
 def _download(handler, data: bytes, content_type, filename):
     handler.send_response(HTTPStatus.OK)
     handler.send_header("Content-Type", content_type)
+    # Nom assaini comme send_bytes : jamais de guillemet ni de CR/LF
+    # dans un en-tête (injection d'en-têtes).
+    safe = str(filename).replace("\r", "").replace("\n", "") \
+        .replace('"', "_") or "fichier"
     handler.send_header(
-        "Content-Disposition", f'attachment; filename="{filename}"')
+        "Content-Disposition", f'attachment; filename="{safe}"')
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("Content-Length", str(len(data)))
     handler._security_headers()
@@ -475,6 +493,8 @@ def _download(handler, data: bytes, content_type, filename):
 
 
 def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
+    """Routes POST /v80/* (CSRF déjà vérifié) : True si traitée, False sinon.
+    Routes POST /v80/* (CSRF déjà vérifié) : True si traitée, False sinon."""
     files = files or {}
     form = form or {}
     revoke = _REVOKE_RE.match(path)
@@ -667,7 +687,12 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
 
 def handle(app, handler, user, csrf, method, path, payload,
            cookies=None, files=None) -> bool:
-    if method == "GET":
+    """Dispatch unique GET/POST V8 ; toute autre méthode retourne False."""
+    # Comme web70/web75 : seules GET et POST existent ici ; toute
+    # autre méthode n'est pas traitée (jamais un POST déguisé).
+    if str(method).upper() == "GET":
         return handle_get(app, handler, user, csrf, path, payload,
                           cookies or {})
-    return handle_post(app, handler, user, csrf, path, payload, files)
+    if str(method).upper() == "POST":
+        return handle_post(app, handler, user, csrf, path, payload, files)
+    return False

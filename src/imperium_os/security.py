@@ -1,4 +1,16 @@
-"""Primitives de sécurité d'IMPERIUM OS (bibliothèque standard uniquement)."""
+"""Primitives de sécurité d'IMPERIUM OS (bibliothèque standard uniquement).
+
+Ce module regroupe, sans dépendre de la base ni du web :
+- politique et hachage des mots de passe (PBKDF2-HMAC-SHA256) ;
+- jetons de session, double authentification TOTP, codes de secours ;
+- coffre-fort chiffré (Encrypt-then-MAC, construction documentée
+  plus bas, honnêtement non standardisée) ;
+- en-têtes HTTP de sécurité et CSP stricte sans ``unsafe-inline`` ;
+- scellement des secrets techniques au repos (clé machine séparée).
+
+Chaque section explique ses choix et ses limites en commentaire :
+en sécurité, le POURQUOI compte autant que le code.
+"""
 from __future__ import annotations
 
 import base64
@@ -199,6 +211,12 @@ def verify_password(password: str, encoded: str) -> bool:
 
 
 def validate_username(username: str) -> str:
+    """Valide et normalise un identifiant de connexion.
+
+    Entrée : texte libre. Sortie : identifiant sans espaces de bord
+    (3 à 40 caractères : lettres, chiffres, ``. _ -``).
+    Lève ``ValueError`` (message affichable) sinon.
+    """
     if not isinstance(username, str):
         raise ValueError(
             "Identifiant invalide : 3 à 40 caractères (lettres, chiffres, . _ -)."
@@ -212,6 +230,10 @@ def validate_username(username: str) -> str:
 
 
 def new_token() -> str:
+    """Jeton aléatoire URL-safe de 256 bits (sessions, défis, CSRF…).
+
+    À ne stocker que haché (``hash_token``) quand il sert de secret.
+    """
     return secrets.token_urlsafe(32)
 
 
@@ -223,6 +245,12 @@ def hash_token(token: str) -> str:
 
 
 def tokens_match(a: str, b: str) -> bool:
+    """Compare deux jetons en temps constant (anti-fuite par timing).
+
+    Faux si l'un est vide, trop long ou pas du texte. La comparaison
+    passe par les octets UTF-8 : ``compare_digest`` refuse les
+    chaînes non-ASCII, ce qui planterait sur une entrée forgée.
+    """
     if not isinstance(a, str) or not isinstance(b, str) \
             or len(a) > 512 or len(b) > 512:
         return False
@@ -298,6 +326,11 @@ def totp_counter_for(secret: str, code: str, timestamp: float | None = None,
         return None
     try:
         for d in range(-window, window + 1):
+            # Compteur négatif (horodatage < 30 s) : struct.pack le
+            # refuse, et l'exception masquerait le code valide du
+            # compteur 0. On saute simplement ces périodes.
+            if counter + d < 0:
+                continue
             if hmac.compare_digest(_totp_at(secret, counter + d), code):
                 return counter + d
     except Exception:
@@ -321,6 +354,11 @@ def new_recovery_codes(count: int = 8) -> list[str]:
 
 
 def hash_recovery_code(code: str) -> str:
+    """Empreinte SHA-256 d'un code de secours normalisé.
+
+    La normalisation (majuscules, tirets/espaces retirés) fait que
+    la saisie tolère les séparateurs ; seul le haché est stocké.
+    """
     if not isinstance(code, str) or len(code) > 128:
         code = ""
     normalized = code.strip().upper().replace("-", "").replace(" ", "")
@@ -388,7 +426,12 @@ def vault_unlock_keys(password: str, salt_b64: str, verifier: str,
     enc_key, mac_key = _vault_keys(password, salt, rounds)
     candidate = hmac.new(mac_key, b"imperium-vault-verifier",
                          hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(candidate, verifier or ""):
+    # Comparaison en octets : un vérificateur altéré en base (non-ASCII
+    # ou non-texte) doit donner « mot de passe incorrect », pas un
+    # TypeError de compare_digest qui planterait le déverrouillage.
+    expected = verifier.encode("utf-8", "replace") \
+        if isinstance(verifier, str) else b""
+    if not hmac.compare_digest(candidate.encode("ascii"), expected):
         return None
     return enc_key, mac_key
 
@@ -410,6 +453,12 @@ VAULT_MAX_CHARS = 64 * 1024 * 1024
 
 
 def vault_encrypt(keys: tuple[bytes, bytes], plaintext: str) -> dict:
+    """Chiffre un texte avec les clés du coffre (voir en-tête du module).
+
+    Entrées : ``(clé_chiffrement, clé_mac)`` de ``vault_unlock_keys``
+    et le texte clair (borné). Sortie : dict nonce/chiffré/mac en
+    base64, stockable tel quel. Nonce aléatoire à chaque appel.
+    """
     if not isinstance(plaintext, str) or len(plaintext) > VAULT_MAX_CHARS:
         raise ValueError("Contenu du coffre invalide ou trop volumineux.")
     enc_key, mac_key = keys
@@ -518,6 +567,12 @@ def apply_csp_nonce(html_text: str, nonce: str) -> str:
 
 def content_security_policy(is_tls: bool = False,
                             nonce: str | None = None) -> str:
+    """En-tête Content-Security-Policy strict, sans ``unsafe-inline``.
+
+    Entrées : ``is_tls`` (ajoute upgrade-insecure-requests) et
+    ``nonce`` de la réponse HTML (None = scripts/styles interdits,
+    pour JSON et téléchargements). Sortie : valeur de l'en-tête.
+    """
     if nonce:
         script = f"'nonce-{nonce}' 'strict-dynamic'"
         style_elem = f"'nonce-{nonce}'"
@@ -610,11 +665,39 @@ def _machine_key_path(db_path) -> Path | None:
     return Path(db_path).parent / _MACHINE_KEY_NAME
 
 
+def _read_machine_key_file(path: Path) -> bytes | None:
+    """Lit la clé machine si le fichier est valide, sinon ``None``.
+
+    Réessai bref si le fichier existe mais est encore vide/illisible :
+    un autre processus peut être en train de le créer (création
+    exclusive puis écriture), et conclure trop vite à une clé absente
+    ferait échouer le scellement alors que la clé arrive. Un fichier
+    durablement corrompu retourne ``None`` : on ne l'écrase jamais,
+    les champs scellés avec l'ancienne clé resteraient illisibles.
+    """
+    for attempt in range(10):
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None  # absent : rien à attendre
+        try:
+            key = base64.b64decode(raw.strip(), validate=True)
+        except ValueError:
+            key = b""
+        if len(key) == 32:
+            return key
+        if attempt < 9:
+            _time.sleep(0.005)
+    return None
+
+
 def machine_key(db_path, create: bool = True) -> bytes | None:
     """Clé machine 256 bits ; None si absente et create=False.
 
     Base :memory: (tests) : clé éphémère en mémoire du processus,
-    jamais écrite sur disque."""
+    jamais écrite sur disque. Fichier présent mais corrompu :
+    ``None`` aussi avec create=True (jamais d'écrasement silencieux).
+    """
     path = _machine_key_path(db_path)
     if path is None:
         cache_key = str(db_path)
@@ -623,13 +706,9 @@ def machine_key(db_path, create: bool = True) -> bytes | None:
                 return None
             _ephemeral_machine_keys[cache_key] = secrets.token_bytes(32)
         return _ephemeral_machine_keys[cache_key]
-    try:
-        raw = path.read_bytes()
-        key = base64.b64decode(raw.strip(), validate=True)
-        if len(key) == 32:
-            return key
-    except (OSError, ValueError):
-        pass
+    existing = _read_machine_key_file(path)
+    if existing is not None:
+        return existing
     if not create:
         return None
     key = secrets.token_bytes(32)
@@ -665,6 +744,14 @@ def seal_field(db_path, label: str, plaintext: str) -> str:
     if plaintext.startswith(SEALED_PREFIX):
         return plaintext
     key = machine_key(db_path, create=True)
+    if key is None:
+        # Fichier de clé présent mais illisible : erreur claire et
+        # actionnable plutôt qu'un TypeError opaque dans hmac.
+        raise ValueError(
+            "Clé machine illisible (.imperium-machine-key) : "
+            "scellement impossible. Restaurez le fichier d'origine "
+            "ou supprimez-le en sachant que les secrets déjà scellés "
+            "deviendront illisibles.")
     sealed = vault_encrypt(_seal_keys(key, label), plaintext)
     return (SEALED_PREFIX + sealed["nonce"] + ":"
             + sealed["ciphertext"] + ":" + sealed["mac"])
@@ -688,6 +775,7 @@ def unseal_field(db_path, label: str, stored: str) -> str | None:
 
 
 def is_sealed(value) -> bool:
+    """Vrai si la valeur est un champ scellé au repos (préfixe ``enc:v1:``)."""
     return isinstance(value, str) and value.startswith(SEALED_PREFIX)
 
 

@@ -7,6 +7,8 @@ Même contrat que views70 : corps de page HTML (layout par web.py),
 et chaque valeur de modèle — aucune ressource externe, français avec
 vouvoiement, états vides explicites, formulaires POST avec jeton
 CSRF (vérifié par web.py avant dispatch, PRG par web75).
+
+En clair : les pages du quotidien documentaire — être prévenu, versionner, signer, déléguer.
 """
 from __future__ import annotations
 
@@ -58,6 +60,9 @@ def _head(title, sub, notice="", error=""):
             + _alerts(notice, error))
 
 
+# Contrat : les cellules arrivent DÉJÀ échappées (ou en HTML
+# de confiance : badge, formulaire). Échapper ici doublerait
+# l'échappement et casserait ces fragments volontaires.
 def _table(headers, rows, empty):
     if not rows:
         return f'<p class="empty">{esc(empty)}</p>'
@@ -85,6 +90,7 @@ def _options(pairs, selected=""):
 
 
 def hub_page(user, csrf, summary, notice="", error=""):
+    """Page d'accueil V7.5 : compteurs notifications, signatures, délégations."""
     cards = [
         ("Notifications non lues", summary["unread"]),
         ("En attente du résumé quotidien",
@@ -112,6 +118,7 @@ def hub_page(user, csrf, summary, notice="", error=""):
 # ------------------------------------------------------- notifications
 def notifications_page(user, csrf, center, preferences,
                        category="", notice="", error=""):
+    """Centre de notifications, préférences par canal et heures calmes."""
     rows = []
     for item in center["items"]:
         action = ""
@@ -123,7 +130,7 @@ def notifications_page(user, csrf, center, preferences,
                 f'<input type="hidden" name="source" '
                 f'value="{esc(item["source"])}">'
                 f'<input type="hidden" name="notification_id" '
-                f'value="{item["id"]}">'
+                f'value="{esc(item["id"])}">'
                 '<button class="btn ghost small" type="submit">'
                 "Marquer lue</button></form>")
         # V8 (D2) : href en liste blanche, jamais le seul esc().
@@ -230,10 +237,11 @@ def notifications_page(user, csrf, center, preferences,
 # ------------------------------------------------------------- versions
 def versions_page(user, csrf, documents, detail=None, diff=None,
                   notice="", error=""):
+    """Versions de documents riches, restauration et comparaison."""
     rows = []
     for doc in documents:
         rows.append([
-            f'<a href="/v75/versions?document={doc["id"]}">'
+            f'<a href="/v75/versions?document={esc(doc["id"])}">'
             f"{esc(doc['title'])}</a>",
             esc(doc["owner_name"]), esc(doc["visibility"]),
             esc(f"v{doc['version']}"),
@@ -261,9 +269,9 @@ def versions_page(user, csrf, documents, detail=None, diff=None,
                     'action="/v75/versions/restaurer">'
                     f"{_csrf(csrf)}"
                     f'<input type="hidden" name="document_id" '
-                    f'value="{document["id"]}">'
+                    f'value="{esc(document["id"])}">'
                     f'<input type="hidden" name="version" '
-                    f'value="{version["version"]}">'
+                    f'value="{esc(version["version"])}">'
                     '<button class="btn ghost small" type="submit">'
                     "Restaurer</button></form>")
             version_rows.append([
@@ -281,7 +289,7 @@ def versions_page(user, csrf, documents, detail=None, diff=None,
                       ""], version_rows, "Aucune version.")
             + '<form method="get" action="/v75/versions">'
               f'<input type="hidden" name="document" '
-              f'value="{document["id"]}">'
+              f'value="{esc(document["id"])}">'
               f'<label>Comparer <select name="de">'
               f"{version_options}</select></label> "
               f'<label>à <select name="vers">{version_options}'
@@ -304,10 +312,12 @@ def diff_html(diff):
                "egal": "diff-eq"}
     for line in diff["lines"]:
         rows.append(
-            f'<tr class="{classes[line["type"]]}">'
+            # Type inconnu (donnée future/corrompue) : ligne de
+            # contexte plutôt qu'un plantage de toute la page.
+            f'<tr class="{classes.get(line["type"], "diff-eq")}">'
             f'<td class="muted">{esc(line["old_no"] or "")}</td>'
             f'<td class="muted">{esc(line["new_no"] or "")}</td>'
-            f'<td aria-hidden="true">{symbols[line["type"]]}</td>'
+            f'<td aria-hidden="true">{symbols.get(line["type"], " ")}</td>'
             f"<td><code>{esc(line['text'])}</code></td></tr>")
     truncated = ('<p class="muted">Comparaison bornée : document '
                  "tronqué pour l'affichage.</p>"
@@ -331,10 +341,11 @@ def diff_html(diff):
 
 # --------------------------------------------------------------- modèles
 def templates_page(user, csrf, templates, notice="", error=""):
+    """Modèles de documents et décrets : liste et création."""
     rows = []
     for template in templates:
         rows.append([
-            f'<a href="/v75/modeles/{template["id"]}">'
+            f'<a href="/v75/modeles/{esc(template["id"])}">'
             f"{esc(template['name'])}</a>",
             esc(TEMPLATE_KINDS.get(template["kind"],
                                    template["kind"])),
@@ -378,6 +389,7 @@ def templates_page(user, csrf, templates, notice="", error=""):
 
 def template_page(user, csrf, template, preview=None, notice="",
                   error=""):
+    """Un modèle : corps, aperçu, génération, modification si propriétaire."""
     var_inputs = "".join(
         f'<p><label>{esc(variable)} '
         f'<input name="var_{esc(variable)}" maxlength="2000" '
@@ -393,7 +405,7 @@ def template_page(user, csrf, template, preview=None, notice="",
         edit = (
             '<section class="card"><h2>Modifier le modèle</h2>'
             f'<form method="post" '
-            f'action="/v75/modeles/{template["id"]}/modifier">'
+            f'action="/v75/modeles/{esc(template["id"])}/modifier">'
             f"{_csrf(csrf)}"
             '<p><label>Type <select name="kind">'
             + _options(TEMPLATE_KINDS.items(), template["kind"])
@@ -411,7 +423,7 @@ def template_page(user, csrf, template, preview=None, notice="",
               '<p><button class="btn" type="submit">Enregistrer'
               "</button></p></form>"
               f'<form method="post" '
-              f'action="/v75/modeles/{template["id"]}/supprimer">'
+              f'action="/v75/modeles/{esc(template["id"])}/supprimer">'
               f"{_csrf(csrf)}"
               '<button class="btn ghost" type="submit">Supprimer le '
               "modèle</button></form></section>")
@@ -424,12 +436,12 @@ def template_page(user, csrf, template, preview=None, notice="",
               f"<pre>{esc(template['body'])}</pre></section>"
             + '<section class="card"><h2>Aperçu et génération</h2>'
               f'<form method="post" '
-              f'action="/v75/modeles/{template["id"]}/apercu">'
+              f'action="/v75/modeles/{esc(template["id"])}/apercu">'
               f"{_csrf(csrf)}{var_inputs}"
               '<p><button class="btn ghost" type="submit">Aperçu'
               "</button></p></form>"
               f'<form method="post" '
-              f'action="/v75/modeles/{template["id"]}/generer">'
+              f'action="/v75/modeles/{esc(template["id"])}/generer">'
               f"{_csrf(csrf)}{var_inputs}"
               '<p><label>Titre du document généré '
               '<input name="title" maxlength="200"></label> '
@@ -446,10 +458,11 @@ def template_page(user, csrf, template, preview=None, notice="",
 # ------------------------------------------------------------ signatures
 def signatures_page(user, csrf, circuits, officials, users,
                     can_create, notice="", error=""):
+    """Circuits de signature ouverts et ouverture d'un nouveau circuit."""
     rows = []
     for circuit in circuits:
         rows.append([
-            f'<a href="/v75/signatures/{circuit["id"]}">'
+            f'<a href="/v75/signatures/{esc(circuit["id"])}">'
             f"{esc(circuit['document_number'])}</a>",
             esc(circuit["document_title"] or ""),
             _badge(circuit["status"]),
@@ -500,6 +513,7 @@ def signatures_page(user, csrf, circuits, officials, users,
 
 
 def signature_page(user, csrf, circuit, notice="", error=""):
+    """Un circuit : signataires dans l'ordre, signer ou refuser motivé."""
     rows = []
     for step in circuit["steps"]:
         detail = ""
@@ -516,12 +530,12 @@ def signature_page(user, csrf, circuit, notice="", error=""):
             '<section class="card"><h2>Votre signature est '
             "attendue</h2>"
             f'<form method="post" '
-            f'action="/v75/signatures/{circuit["id"]}/signer">'
+            f'action="/v75/signatures/{esc(circuit["id"])}/signer">'
             f"{_csrf(csrf)}"
             '<button class="btn" type="submit">Signer ce document'
             "</button></form>"
             f'<form method="post" '
-            f'action="/v75/signatures/{circuit["id"]}/refuser">'
+            f'action="/v75/signatures/{esc(circuit["id"])}/refuser">'
             f"{_csrf(csrf)}"
             '<p><label>Motif du refus (obligatoire, visible des '
             'participants)<br><textarea name="reason" rows="3" '
@@ -531,7 +545,7 @@ def signature_page(user, csrf, circuit, notice="", error=""):
     if circuit["can_cancel"]:
         actions += (
             f'<form method="post" '
-            f'action="/v75/signatures/{circuit["id"]}/annuler">'
+            f'action="/v75/signatures/{esc(circuit["id"])}/annuler">'
             f"{_csrf(csrf)}"
             '<button class="btn ghost" type="submit">Annuler le '
             "circuit</button></form>")
@@ -550,6 +564,7 @@ def signature_page(user, csrf, circuit, notice="", error=""):
 # ----------------------------------------------------------- délégations
 def delegations_page(user, csrf, delegations, users, delegable,
                      can_create, notice="", error=""):
+    """Délégations temporaires de permissions, révocables à tout moment."""
     rows = []
     for delegation in delegations:
         revoke = ""
@@ -560,7 +575,7 @@ def delegations_page(user, csrf, delegations, users, delegable,
                 'action="/v75/delegations/revoquer">'
                 f"{_csrf(csrf)}"
                 f'<input type="hidden" name="delegation_id" '
-                f'value="{delegation["id"]}">'
+                f'value="{esc(delegation["id"])}">'
                 '<button class="btn ghost small" type="submit">'
                 "Révoquer</button></form>")
         rows.append([
@@ -614,6 +629,7 @@ def delegations_page(user, csrf, delegations, users, delegable,
 # ---------------------------------------------------------------- journal
 def changelog_page(user, csrf, entries, object_type="",
                    object_id="", notice="", error=""):
+    """Journal des changements par objet, sans jamais les valeurs."""
     rows = [[esc(entry["created_at"][:16].replace("T", " ")),
              esc(entry["actor_username"] or "système"),
              esc(entry["object_type"]),
@@ -647,7 +663,9 @@ def changelog_page(user, csrf, entries, object_type="",
 # ------------------------------------------------------------ statistiques
 def statistics_page(user, csrf, stats, can_global, notice="",
                     error=""):
+    """Statistiques d'usage agrégées depuis le journal d'audit."""
     def rows_of(pairs):
+        """Aide locale : voir le contexte de la fonction englobante."""
         return [[esc(label), esc(n)] for label, n in pairs]
 
     scope_options = _options(
@@ -672,9 +690,11 @@ def statistics_page(user, csrf, stats, can_global, notice="",
                      "Aucune action sur la période.")
             + "</section>")
     return (_head("Statistiques d'usage",
+                  # _head échappe déjà le sous-titre : ne pas
+                  # échapper ici, sinon double échappement visible.
                   f"Agrégats réels du journal d'audit depuis le "
-                  f"{esc(stats['since'])} : {esc(stats['total'])} "
-                  f"action(s), {esc(stats['distinct_actors'])} "
+                  f"{stats['since']} : {stats['total']} "
+                  f"action(s), {stats['distinct_actors']} "
                   "acteur(s) distinct(s). Aucun contenu n'est lu.",
                   notice, error)
             + filter_form

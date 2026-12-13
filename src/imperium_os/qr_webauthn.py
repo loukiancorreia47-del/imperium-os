@@ -161,6 +161,7 @@ class _BitBuffer:
         self.bits: list[int] = []
 
     def append(self, value: int, length: int) -> None:
+        """Ajoute ``length`` bits de ``value`` à la fin du tampon."""
         for i in reversed(range(length)):
             self.bits.append((value >> i) & 1)
 
@@ -168,6 +169,7 @@ class _BitBuffer:
         return len(self.bits)
 
     def to_bytes(self) -> bytes:
+        """Convertit le tampon en octets (dernier octet complété à droite)."""
         out = bytearray(len(self.bits) // 8)
         for i, bit in enumerate(self.bits):
             out[i // 8] |= bit << (7 - i % 8)
@@ -301,6 +303,7 @@ class _QrMatrix:
     def draw_format_bits(self, mask: int) -> None:
         # Niveau M = bits d'EC 00 ; BCH(15,5), générateur 0x537, masque
         # de format 0x5412.
+        """Dessine les bits de format (niveau M + masque) autour des repères."""
         data = (0b00 << 3) | mask
         rem = data
         for _ in range(10):
@@ -359,6 +362,7 @@ class _QrMatrix:
             right -= 2
 
     def apply_mask(self, mask: int) -> None:
+        """Applique (ou retire, XOR) un masque aux modules de données."""
         for y in range(self.size):
             for x in range(self.size):
                 if not self.is_function[y][x] and _qr_mask_bit(mask, x, y):
@@ -489,7 +493,12 @@ def b64url_decode(text: str) -> bytes:
            for c in cleaned):
         raise ValueError("Valeur base64url invalide.")
     stripped = cleaned.rstrip("=")
-    if len(stripped) % 4 == 1:
+    padding = len(cleaned) - len(stripped)
+    # Bourrage surnuméraire toléré (contrat existant : « == » décode
+    # en octets vides), mais borné : « ==== » et plus est refusé.
+    # La protection contre un challenge vide est dans
+    # _parse_client_data (longueur minimale exigée), pas ici.
+    if len(stripped) % 4 == 1 or padding > 2:
         raise ValueError("Valeur base64url invalide.")
     padded = stripped + "=" * (-len(stripped) % 4)
     try:
@@ -717,6 +726,7 @@ def _der_encode_signature(r: int, s: int) -> bytes:
 
 def _der_decode_signature(signature: bytes) -> tuple[int, int]:
     def read_int(data: bytes, offset: int) -> tuple[int, int]:
+        """Aide locale : voir le contexte de la fonction englobante."""
         if offset + 2 > len(data) or data[offset] != 0x02:
             raise ValueError("Signature ECDSA invalide.")
         length = data[offset + 1]
@@ -886,6 +896,12 @@ def _parse_client_data(client_data_json: bytes, expected_type: str,
         expected = b64url_decode(expected_challenge_b64url)
     except ValueError:
         raise _webauthn_error("challenge invalide") from None
+    # Un challenge attendu vide ou minuscule rendrait la comparaison
+    # triviale (deux chaînes vides « correspondent ») : WebAuthn
+    # recommande au moins 16 octets aléatoires, on l'exige ici pour
+    # qu'un appelant défaillant échoue fermé, pas ouvert.
+    if len(expected) < 16:
+        raise _webauthn_error("challenge attendu trop court")
     if not hmac.compare_digest(received, expected):
         raise _webauthn_error("challenge incorrect")
     if client_data.get("origin") != expected_origin:

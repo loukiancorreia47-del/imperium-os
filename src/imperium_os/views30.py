@@ -7,10 +7,13 @@ muted, gold, badge (+ variantes on/off/warn/info/violet/muted-b),
 table-wrap, grid, big, kicker, empty, actions, searchbar, switch, doc.
 
 Aucune ressource externe. JS inline minimal uniquement là où la page
-l'exige (dictée, mode trône, WebAuthn, signature). Échappement
-systématique via esc() ; seuls qr_svg et poster_svg, produits par le
-serveur lui-même, sont insérés tels quels. Chaque fonction tolère un
-data partiel ou vide sans planter.
+l'exige (dictée, mode trône, WebAuthn, signature), toujours avec le
+marqueur de nonce CSP. Échappement systématique via esc() ; seuls
+qr_svg et poster_svg, produits par le serveur lui-même, sont insérés
+tels quels. Chaque fonction tolère un data partiel ou vide sans
+planter : _d/_list/_g lisent les données en douceur, c'est pourquoi
+les pages n'ont pas de garde partout. Le paramètre csrf est présent
+partout pour une signature uniforme, même sans formulaire.
 """
 from __future__ import annotations
 
@@ -24,10 +27,13 @@ from .views_security import encrypted_backup_card
 # ---------------------------------------------------------------- helpers
 
 def _d(data) -> dict:
+    """data s'il s'agit d'un dict, sinon dict vide : les pages tolèrent un data absent.
+    data s'il s'agit d'un dict, sinon dict vide : les pages tolèrent un data absent."""
     return data if isinstance(data, dict) else {}
 
 
 def _list(data: dict, key: str) -> list:
+    """Liste portée par data[key], ou liste vide si absente ou d'un autre type."""
     value = data.get(key)
     return list(value) if isinstance(value, (list, tuple)) else []
 
@@ -47,6 +53,7 @@ def _alerts(notice: str = "", error: str = "") -> str:
 
 
 def _csrf(csrf: str) -> str:
+    """Champ caché portant le jeton CSRF du formulaire."""
     return f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
 
 
@@ -60,6 +67,7 @@ def _head(kicker: str, title_html: str, sub: str,
 
 
 def _badge(status) -> str:
+    """Badge coloré déduit des mots du statut ; texte échappé."""
     text = str(status or "").strip()
     if not text:
         return '<span class="badge muted-b">—</span>'
@@ -86,10 +94,12 @@ def _badge(status) -> str:
 
 
 def _empty(text: str) -> str:
+    """État vide illustré (délègue à views.etat_vide)."""
     return etat_vide(text)
 
 
 def _table(headers: list, rows: list, empty_text: str) -> str:
+    """Tableau simple ; rows sont des fragments déjà échappés, en-têtes échappés ici."""
     if not rows:
         return _empty(empty_text)
     head = "".join(f"<th>{esc(h)}</th>" for h in headers)
@@ -99,6 +109,7 @@ def _table(headers: list, rows: list, empty_text: str) -> str:
 
 
 def _options(values, current="") -> str:
+    """Options d'un select, paires (valeur, libellé) ou valeurs simples."""
     html = ""
     for value in values or []:
         if isinstance(value, (tuple, list)) and len(value) == 2:
@@ -112,6 +123,7 @@ def _options(values, current="") -> str:
 
 
 def _url_id(item) -> str:
+    """Identifiant encodé pour un segment d'URL (aucun caractère spécial ne survit)."""
     return quote(str(_g(item, "id", "")), safe="")
 
 
@@ -128,6 +140,7 @@ def _safe_link(link) -> str:
 
 
 def _amount(value) -> str:
+    """Montant formaté à la française, ou valeur échappée si non numérique."""
     try:
         return f"{float(value):,.2f}".replace(",", " ").replace(".", ",")
     except (TypeError, ValueError):
@@ -145,8 +158,9 @@ def _post_form(action: str, csrf: str, inner: str,
 
 def _small_post(action: str, csrf: str, label: str,
                 cls: str = "btn ghost small") -> str:
+    """Petit formulaire POST à un seul bouton, jeton CSRF inclus."""
     return _post_form(action, csrf,
-                      f'<button class="{cls}" type="submit">'
+                      f'<button class="{esc(cls)}" type="submit">'
                       f'{esc(label)}</button>',
                       cls="u-d-inline")
 
@@ -154,6 +168,9 @@ def _small_post(action: str, csrf: str, label: str,
 # ------------------------------------------------------- 1. Mémoire unifiée
 
 def knowledge_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la Mémoire unifiée : recherche dans les archives, résultats cités et
+    contradictions signalées ; data porte requête, résultats et compteurs. Retourne
+    du HTML."""
     data = _d(data)
     query = data.get("query", "")
     results = _list(data, "results")
@@ -229,6 +246,8 @@ def knowledge_page(user, csrf, data, notice="", error="") -> str:
 # --------------------------------------------------------- 2. Pont Impérial
 
 def bridge_page(user, csrf, data, notice="", error="") -> str:
+    """Corps du Pont Impérial : échanges et exports entre appareils ; data porte l'état
+    du pont. Retourne du HTML."""
     data = _d(data)
     folder = data.get("folder", "")
     exchanges = _list(data, "exchanges")
@@ -352,6 +371,8 @@ def bridge_page(user, csrf, data, notice="", error="") -> str:
 # ---------------------------------------------------- 3. Chronique du règne
 
 def journal_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la Chronique du règne : entrées du journal ; data porte les entrées.
+    Retourne du HTML."""
     data = _d(data)
     entries = _list(data, "entries")
     if entries:
@@ -388,6 +409,8 @@ def journal_page(user, csrf, data, notice="", error="") -> str:
 # ------------------------------------------------------- 4. Les six Gardiens
 
 def guardians_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la page des six Gardiens : services et missions ; data porte gardiens
+    et missions. Retourne du HTML."""
     data = _d(data)
     guardians = _list(data, "guardians")
     missions = _list(data, "missions")
@@ -460,6 +483,8 @@ def guardians_page(user, csrf, data, notice="", error="") -> str:
 # ------------------------------------------------------ 5. Salle du Conseil
 
 def council_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la Salle du Conseil : sessions et avis ; data porte sessions, opinions
+    et synthèse éventuelle. Retourne du HTML."""
     data = _d(data)
     sessions = _list(data, "sessions")
     if sessions:
@@ -521,6 +546,8 @@ def council_page(user, csrf, data, notice="", error="") -> str:
 # --------------------------------------------- 6. Actions préparées par 7874
 
 def actions_page(user, csrf, data, notice="", error="") -> str:
+    """Corps des actions préparées par 7874, à valider ou refuser ; data porte les
+    actions. Retourne du HTML."""
     data = _d(data)
     actions = _list(data, "actions")
     if actions:
@@ -570,6 +597,8 @@ def actions_page(user, csrf, data, notice="", error="") -> str:
 # ------------------------------------------------- 7. Bureau de l'Empereur
 
 def tasks_page(user, csrf, data, notice="", error="") -> str:
+    """Corps du Bureau de l'Empereur : tâches, échéances et retards ; data porte les
+    tâches. Retourne du HTML."""
     data = _d(data)
     tasks = _list(data, "tasks")
     categories = [str(c) for c in _list(data, "categories")]
@@ -671,6 +700,7 @@ _NOTES_JS = """
 
 
 def notes_page(user, csrf, data, notice="", error="") -> str:
+    """Corps des notes rapides ; data porte les notes. Retourne du HTML."""
     data = _d(data)
     notes = _list(data, "notes")
     if notes:
@@ -712,6 +742,8 @@ def notes_page(user, csrf, data, notice="", error="") -> str:
 # --------------------------------------------- 9. Boîte de réception impériale
 
 def inbox_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la boîte de réception impériale ; data porte les messages reçus.
+    Retourne du HTML."""
     data = _d(data)
     items = _list(data, "items")
     rows = []
@@ -770,6 +802,8 @@ def inbox_page(user, csrf, data, notice="", error="") -> str:
 # -------------------------------------------------------- 10. Import en masse
 
 def import_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de l'import en masse : envoi de fichier et rapport d'import ; data porte
+    le rapport éventuel. Retourne du HTML."""
     data = _d(data)
     report = data.get("report") if isinstance(data.get("report"), dict) else None
     report_html = ""
@@ -830,6 +864,8 @@ def import_page(user, csrf, data, notice="", error="") -> str:
 # --------------------------------------------------- 11. Corbeille et versions
 
 def trash_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la corbeille et des versions restaurables ; data porte éléments
+    supprimés et versions. Retourne du HTML."""
     data = _d(data)
     items = _list(data, "items")
     versions = _list(data, "versions")
@@ -874,6 +910,8 @@ def trash_page(user, csrf, data, notice="", error="") -> str:
 # ------------------------------------------------------ 12. Carte territoriale
 
 def territories_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la carte territoriale : territoires et capitale ; data porte les
+    territoires. Retourne du HTML."""
     data = _d(data)
     territories = _list(data, "territories")
     capital = str(data.get("capital") or "").strip()
@@ -931,6 +969,8 @@ def territories_page(user, csrf, data, notice="", error="") -> str:
 # ------------------------------------------------------ 13. Économie impériale
 
 def economy_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de l'économie impériale : comptes, écritures et graphique ; data porte
+    comptes et mouvements. Retourne du HTML."""
     data = _d(data)
     accounts = _list(data, "accounts")
     entries = _list(data, "entries")
@@ -1032,6 +1072,8 @@ def economy_page(user, csrf, data, notice="", error="") -> str:
 # ------------------------------------------------------ 14. Unités impériales
 
 def units_page(user, csrf, data, notice="", error="") -> str:
+    """Corps des unités impériales : unités et ordres ; data porte les unités. Retourne
+    du HTML."""
     data = _d(data)
     units = _list(data, "units")
     orders = _list(data, "orders")
@@ -1105,6 +1147,8 @@ def units_page(user, csrf, data, notice="", error="") -> str:
 # ------------------------------------------------------------ 15. Renseignement
 
 def intel_page(user, csrf, data, notice="", error="") -> str:
+    """Corps du renseignement : dossiers et preuves ; data porte les dossiers. Retourne
+    du HTML."""
     data = _d(data)
     dossiers = _list(data, "dossiers")
     if dossiers:
@@ -1159,6 +1203,8 @@ def intel_page(user, csrf, data, notice="", error="") -> str:
 # ----------------------------------------------------- 16. Constitution vivante
 
 def constitution_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la Constitution vivante : articles et amendements ; data porte articles
+    et amendements. Retourne du HTML."""
     data = _d(data)
     articles = _list(data, "articles")
     amendments = _list(data, "amendments")
@@ -1246,6 +1292,8 @@ def constitution_page(user, csrf, data, notice="", error="") -> str:
 # -------------------------------------- 17. Événements et citoyens (simulation)
 
 def simulation_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la simulation : événements, citoyens et crises simulés ; data porte
+    l'état de la simulation. Retourne du HTML."""
     data = _d(data)
     events = _list(data, "events")
     citizens = _list(data, "citizens")
@@ -1347,6 +1395,8 @@ def simulation_page(user, csrf, data, notice="", error="") -> str:
 # ------------------------------------------------------- 18. Ciel de la capitale
 
 def weather_page(user, csrf, data, notice="", error="") -> str:
+    """Corps du ciel de la capitale : météo courante et anniversaires ; data porte les
+    relevés. Retourne du HTML."""
     data = _d(data)
     current = data.get("current") if isinstance(data.get("current"), dict) else None
     anniversaries = _list(data, "anniversaries")
@@ -1403,6 +1453,8 @@ def weather_page(user, csrf, data, notice="", error="") -> str:
 # ------------------------------------------------- 19. Diagnostic et machine
 
 def system30_page(user, csrf, data, notice="", error="") -> str:
+    """Corps du diagnostic et de la machine : état, sauvegardes (dont chiffrée) et
+    mises à jour ; data porte le diagnostic. Retourne du HTML."""
     data = _d(data)
     diagnostics = _list(data, "diagnostics")
     pc = data.get("pc") if isinstance(data.get("pc"), dict) else {}
@@ -1754,6 +1806,8 @@ python -m imperium_os --cert data\\imperium-cert.pem --key data\\imperium-key.pe
 # ------------------------------------------------- 20. Télécommande impériale
 
 def remote_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la télécommande impériale : actions à valider, presse-papiers, fichiers
+    partagés et adresse locale ; data porte cet état. Retourne du HTML."""
     data = _d(data)
     url = str(data.get("url") or "")
     qr_svg = data.get("qr_svg") or ""  # produit par le serveur, inséré tel quel
@@ -1793,8 +1847,12 @@ def remote_page(user, csrf, data, notice="", error="") -> str:
         ["Fichier partagé", "Taille", "Déposé le (UTC)"], rows,
         "Aucun fichier partagé entre vos appareils pour le moment.")
 
+    # On sert l'URL validée (nettoyée), pas la valeur brute : ce qui
+    # a été contrôlé doit être exactement ce qui est cliquable.
+    lien_sur = _safe_link(url)
     url_html = (f'<p class="u-wb-break-all u-mt-0-6rem">'
-                f'<a href="{esc(url)}">{esc(url)}</a></p>' if _safe_link(url)
+                f'<a href="{esc(lien_sur)}">{esc(lien_sur)}</a></p>'
+                if lien_sur
                 else '<p class="muted u-mt-0-6rem">'
                      'Adresse locale non déterminée.</p>')
 
@@ -1948,6 +2006,8 @@ _THRONE_JS = """
 
 
 def throne_page(user, csrf, data, notice="", error="") -> str:
+    """Corps du mode trône plein écran : alertes, décisions en attente et statistiques
+    ; data porte cet état. Retourne du HTML."""
     data = _d(data)
     try:
         alerts = int(data.get("alerts") or 0)
@@ -2083,6 +2143,8 @@ _WEBAUTHN_JS = """
 
 
 def security30_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la Sécurité d'État : siège, intrusions et identifiants WebAuthn ; data
+    porte cet état. Retourne du HTML."""
     data = _d(data)
     intrusions = _list(data, "intrusions")
     siege = bool(data.get("siege"))
@@ -2205,6 +2267,8 @@ _SIGNATURE_JS = """
 
 
 def atelier_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de l'Atelier 7874 : signature et affiche générée ; data porte l'état de
+    l'atelier. Retourne du HTML."""
     data = _d(data)
     result = data.get("result") or ""
     poster_svg = data.get("poster_svg") or ""  # SVG procédurale du serveur
@@ -2295,6 +2359,8 @@ def atelier_page(user, csrf, data, notice="", error="") -> str:
 # --------------------------------------------------------- 24. NOVA OS intégré
 
 def nova_page(user, csrf, data, notice="", error="") -> str:
+    """Corps de la page NOVA OS intégré : liaison Ollama, modèles et file d'attente ;
+    data porte cet état. Retourne du HTML."""
     data = _d(data)
     reachable = bool(data.get("reachable"))
     url = str(data.get("url") or "")
@@ -2304,8 +2370,9 @@ def nova_page(user, csrf, data, notice="", error="") -> str:
 
     state = ("en ligne — liaison établie" if reachable
              else "injoignable — 7874 répond en mode système, sans IA")
-    url_html = (f'<a href="{esc(url)}">{esc(url)}</a>' if _safe_link(url)
-                else esc(url or "—"))
+    lien_sur = _safe_link(url)
+    url_html = (f'<a href="{esc(lien_sur)}">{esc(lien_sur)}</a>'
+                if lien_sur else esc(url or "—"))
 
     models_html = ""
     if models:

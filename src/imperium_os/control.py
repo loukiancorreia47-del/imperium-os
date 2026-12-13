@@ -8,7 +8,6 @@ restent À VÉRIFIER, les noms des départements à retrouver.
 """
 from __future__ import annotations
 
-import re
 import secrets
 import threading
 import time
@@ -104,10 +103,17 @@ class ControlError(IdentityError):
 
 
 def _clean(value, limit):
-    return (value or "").strip()[:limit]
+    """Texte borné ; un type inattendu est converti, pas planté
+    (même contrat que modules._clean)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = str(value)
+    return value.strip()[:limit]
 
 
 class ControlService:
+    """Salle de contrôle V2.5 : règnes, officiels, votes, coffre, clés API."""
     def __init__(self, db: Database, empire: EmpireService):
         self.db = db
         self.empire = empire
@@ -125,6 +131,7 @@ class ControlService:
     # -- notifications internes -------------------------------------------------
     def notify(self, title: str, body: str = "", kind: str = "info",
                link: str = "", user_ids=None, roles=None) -> int:
+        """Crée une notification interne pour les comptes ou rôles visés."""
         if user_ids is None:
             rows = self.db.query(
                 "SELECT id, role FROM users WHERE is_active = 1")
@@ -140,24 +147,34 @@ class ControlService:
         return len(user_ids)
 
     def notifications(self, actor: User, limit: int = 50):
+        """Notifications du compte, récentes d'abord (nombre borné)."""
         self._require(actor, "notifications.view")
+        try:
+            # Borné : en SQLite, LIMIT -1 signifie « tout » — jamais
+            # ce qu'un appelant veut dire par une limite négative.
+            limit = max(1, min(500, int(limit)))
+        except (TypeError, ValueError):
+            limit = 50
         return self.db.query(
             "SELECT * FROM notifications WHERE user_id = ?"
-            " ORDER BY id DESC LIMIT ?", (actor.id, int(limit)))
+            " ORDER BY id DESC LIMIT ?", (actor.id, limit))
 
     def unread_count(self, actor: User) -> int:
+        """Nombre de notifications non lues du compte."""
         row = self.db.query_one(
             "SELECT COUNT(*) AS n FROM notifications"
             " WHERE user_id = ? AND read_at IS NULL", (actor.id,))
         return int(row["n"]) if row else 0
 
     def mark_notification_read(self, actor: User, notification_id: int) -> None:
+        """Marque une notification du compte comme lue."""
         self._require(actor, "notifications.view")
         self.db.execute(
             "UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ?",
             (iso(utcnow()), notification_id, actor.id))
 
     def mark_all_notifications_read(self, actor: User) -> int:
+        """Marque tout comme lu et retourne combien ne l'étaient pas."""
         self._require(actor, "notifications.view")
         before = self.unread_count(actor)
         self.db.execute(
@@ -245,10 +262,13 @@ class ControlService:
 
     # -- chronologie des 150 règnes ----------------------------------------------
     def list_reigns(self, actor: User):
+        """Les 150 règnes dans l'ordre (inconnus À VÉRIFIER, rien d'inventé).
+        Les 150 règnes dans l'ordre (inconnus À VÉRIFIER, rien d'inventé)."""
         self._require(actor, "chronology.view")
         return self.db.query("SELECT * FROM reigns ORDER BY number")
 
     def get_reign(self, actor: User, number: int):
+        """Un règne par son numéro, ou None s'il n'existe pas."""
         self._require(actor, "chronology.view")
         return self.db.query_one(
             "SELECT * FROM reigns WHERE number = ?", (number,))
@@ -282,11 +302,13 @@ class ControlService:
         return seq, f"{OFFICIAL_KINDS[kind][1]}-{year}-{seq:03d}"
 
     def list_official(self, actor: User):
+        """Documents officiels, récents d'abord."""
         self._require(actor, "official.view")
         return self.db.query(
             "SELECT * FROM official_documents ORDER BY id DESC")
 
     def get_official(self, actor: User, doc_id: int):
+        """Un document officiel par identifiant, ou None."""
         self._require(actor, "official.view")
         return self.db.query_one(
             "SELECT * FROM official_documents WHERE id = ?", (doc_id,))
@@ -375,10 +397,12 @@ class ControlService:
 
     # -- vote mondial ---------------------------------------------------------------
     def list_polls(self, actor: User):
+        """Votes mondiaux, récents d'abord."""
         self._require(actor, "polls.view")
         return self.db.query("SELECT * FROM polls ORDER BY id DESC")
 
     def get_poll(self, actor: User, poll_id: int) -> dict | None:
+        """Scrutin, options, totaux et mon vote ; None si introuvable."""
         self._require(actor, "polls.view")
         poll = self.db.query_one(
             "SELECT * FROM polls WHERE id = ?", (poll_id,))
@@ -398,8 +422,12 @@ class ControlService:
     def create_poll(self, actor: User, question: str, description: str,
                     options: list, allow_change: bool = False,
                     closes_at: str = "", ip: str = "") -> dict:
+        """Ouvre un vote mondial (question, options, clôture optionnelle)."""
         self._require(actor, "polls.manage")
         question = _clean(question, 300)
+        if not isinstance(options, (list, tuple)):
+            # Une chaîne serait découpée en lettres : refus explicite.
+            raise ControlError("Au moins deux options sont requises.")
         labels = [_clean(o, 160) for o in options if _clean(o, 160)]
         if not question:
             raise ControlError("La question du scrutin est requise.")
@@ -432,6 +460,8 @@ class ControlService:
 
     def vote(self, actor: User, poll_id: int, option_id: int,
              ip: str = "") -> dict:
+        """Vote ou change de vote si le scrutin l'autorise (choix non
+        journalisé)."""
         self._require(actor, "polls.vote")
         data = self.get_poll(actor, poll_id)
         if data is None:
@@ -468,6 +498,7 @@ class ControlService:
         return self.get_poll(actor, poll_id)
 
     def close_poll(self, actor: User, poll_id: int, ip: str = "") -> dict:
+        """Clôt le scrutin et archive le résultat au registre des décisions."""
         self._require(actor, "polls.manage")
         data = self.get_poll(actor, poll_id)
         if data is None:
@@ -497,10 +528,12 @@ class ControlService:
 
     # -- coffre-fort impérial ---------------------------------------------------------
     def vault_is_setup(self) -> bool:
+        """Vrai si le coffre-fort a déjà été initialisé."""
         return self.db.query_one(
             "SELECT id FROM vault_meta WHERE id = 1") is not None
 
     def vault_setup(self, actor: User, password: str, ip: str = "") -> None:
+        """Initialise le coffre-fort avec son mot de passe (une seule fois)."""
         self._require(actor, "vault.manage")
         if self.vault_is_setup():
             raise ControlError("Le coffre-fort est déjà initialisé.")
@@ -518,7 +551,8 @@ class ControlService:
 
     def vault_unlock(self, actor: User, password: str,
                      ip: str = "") -> str:
-        """Déverrouille pour une session courte ; retourne le jeton de coffre."""
+        """Déverrouille pour une session courte ; retourne le jeton de coffre.
+        Déverrouille pour une session courte ; retourne le jeton de coffre."""
         self._require(actor, "vault.manage")
         meta = self.db.query_one("SELECT * FROM vault_meta WHERE id = 1")
         if meta is None:
@@ -581,6 +615,7 @@ class ControlService:
             return session["keys"]
 
     def vault_is_unlocked(self, actor: User, token: str) -> bool:
+        """Vrai si la session de coffre du compte est encore valable."""
         try:
             self._vault_keys(actor, token)
             return True
@@ -593,6 +628,7 @@ class ControlService:
             self._vault_sessions.clear()
 
     def vault_lock(self, actor: User, token: str, ip: str = "") -> None:
+        """Verrouille le coffre : la session courte est détruite."""
         self._require(actor, "vault.manage")
         with self._lock:
             self._vault_sessions.pop(hash_token(token or ""), None)
@@ -600,6 +636,7 @@ class ControlService:
                       "Coffre-fort verrouillé.", ip)
 
     def vault_list(self, actor: User, token: str):
+        """Titres des documents du coffre (coffre déverrouillé requis)."""
         self._vault_keys(actor, token)
         return self.db.query(
             "SELECT id, title, created_at, updated_at FROM vault_documents"
@@ -607,6 +644,8 @@ class ControlService:
 
     def vault_add(self, actor: User, token: str, title: str, content: str,
                   ip: str = "") -> int:
+        """Chiffre et range un document dans le coffre, retourne son
+        identifiant."""
         keys = self._vault_keys(actor, token)
         title = _clean(title, 200)
         if not title:
@@ -625,6 +664,8 @@ class ControlService:
 
     def vault_read(self, actor: User, token: str, doc_id: int,
                    ip: str = "") -> dict:
+        """Déchiffre un document du coffre (intégrité vérifiée, lecture
+        auditée)."""
         keys = self._vault_keys(actor, token)
         row = self.db.query_one(
             "SELECT * FROM vault_documents WHERE id = ?", (doc_id,))
@@ -646,13 +687,21 @@ class ControlService:
 
     def vault_delete(self, actor: User, token: str, doc_id: int,
                      ip: str = "") -> None:
+        """Supprime un document du coffre (introuvable = erreur affichable)."""
         self._vault_keys(actor, token)
+        if self.db.query_one(
+                "SELECT id FROM vault_documents WHERE id = ?",
+                (doc_id,)) is None:
+            # Sans ce contrôle, l'audit affirmait une suppression
+            # qui n'avait pas eu lieu.
+            raise ControlError("Document du coffre introuvable.")
         self.db.execute("DELETE FROM vault_documents WHERE id = ?", (doc_id,))
         self.db.audit("coffre.document_supprime", actor.id, actor.username,
                       "Document du coffre supprimé.", ip)
 
     # -- clés API ------------------------------------------------------------------------
     def list_api_keys(self, actor: User):
+        """Clés API émises, sans jamais réafficher leur secret."""
         self._require(actor, "api.manage")
         return self.db.query(
             "SELECT id, name, prefix, scopes, created_by, created_at,"
@@ -660,6 +709,7 @@ class ControlService:
 
     def create_api_key(self, actor: User, name: str, scopes: list,
                        ip: str = "") -> dict:
+        """Émet une clé API ; le secret n'est retourné qu'à cet instant."""
         self._require(actor, "api.manage")
         name = _clean(name, 120)
         if not name:
@@ -681,6 +731,7 @@ class ControlService:
         return {"id": key_id, "name": name, "key": raw, "scopes": chosen}
 
     def revoke_api_key(self, actor: User, key_id: int, ip: str = "") -> None:
+        """Révoque une clé API (introuvable = erreur affichable)."""
         self._require(actor, "api.manage")
         row = self.db.query_one(
             "SELECT name FROM api_keys WHERE id = ?", (key_id,))
@@ -745,6 +796,7 @@ class ControlService:
 
     # -- palette de commande ---------------------------------------------------------------
     def palette_search(self, actor: User, query: str) -> list:
+        """Recherche de la palette de commande : pages permises + résultats."""
         self._require(actor, "search.view")
         pages = [
             ("Salle de contrôle", "/dashboard", "control.view"),

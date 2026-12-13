@@ -157,6 +157,7 @@ def validate_rule_spec_strict(spec, actions, rule_fields, rule_ops,
     total = [0]
 
     def clean_conditions(raw):
+        """Aide locale : voir le contexte de la fonction englobante."""
         if not isinstance(raw, list) or not raw \
                 or len(raw) > MAX_RULE_CONDITIONS:
             raise Hardening75Error(
@@ -199,6 +200,7 @@ def validate_rule_spec_strict(spec, actions, rule_fields, rule_ops,
         return cleaned
 
     def clean_group(raw, depth):
+        """Aide locale : voir le contexte de la fonction englobante."""
         if depth > 1:
             raise Hardening75Error("Groupes de conditions trop imbriqués.")
         if not isinstance(raw, dict):
@@ -355,6 +357,11 @@ class RateLimiter:
         self._lock = threading.Lock()
 
     def allow(self, key) -> bool:
+        """Vrai si l'appel pour ``key`` est dans la limite de la fenêtre.
+
+        Chaque appel accepté est compté ; les clés les plus anciennes
+        sont évincées au-delà de ``max_keys`` (mémoire bornée).
+        """
         key = str(key)[:200]
         now = self._clock()
         with self._lock:

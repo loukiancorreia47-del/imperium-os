@@ -193,6 +193,28 @@ def strip_bidi_controls(name: str) -> str:
 
 
 # --------------------------------------------------------------------- webhook
+# Formes numériques d'IPv4 acceptées par le résolveur système
+# (inet_aton) mais refusées par ipaddress : 0xA9FEA9FE, 2852039166,
+# 169.254.43518, parties en octal/hexadécimal… Sans ce décodage, ces
+# écritures de 169.254.169.254 contournaient le refus link-local
+# ci-dessous alors que la connexion, elle, aboutit bien aux
+# métadonnées cloud. Un nom d'hôte purement numérique n'est de toute
+# façon pas un nom DNS valide.
+_NUMERIC_HOST_RE = re.compile(
+    r"^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+)){0,3}$")
+
+
+def _numeric_ipv4(host: str):
+    """Décode une IPv4 en forme inet_aton, ou ``None`` si ce n'en est pas une."""
+    import socket  # import local : seul ce contrôle en a besoin
+    if not _NUMERIC_HOST_RE.match(host):
+        return None
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return None
+
+
 def validate_webhook_url(url: str) -> str:
     """URL webhook http(s) sans identifiants/fragment, cible non sensible.
 
@@ -218,13 +240,15 @@ def validate_webhook_url(url: str) -> str:
         raise Hardening60Error("URL webhook invalide : port illisible.")
     if port is not None and not 1 <= port <= 65535:
         raise Hardening60Error("URL webhook invalide : port hors bornes.")
-    host = (parsed.hostname or "").lower()
+    # Point final retiré avant analyse : « 169.254.169.254. » est la
+    # même cible pour le résolveur, mais ipaddress le refuse.
+    host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         raise Hardening60Error("URL webhook invalide : hôte absent.")
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
-        addr = None
+        addr = _numeric_ipv4(host)
     if addr is not None and (addr.is_link_local or addr.is_reserved
                              or addr.is_multicast or addr.is_unspecified):
         raise Hardening60Error(
@@ -271,6 +295,12 @@ class ConcurrencyGate:
 
     @contextmanager
     def slot(self, key):
+        """Réserve un créneau d'opération coûteuse pour ``key``.
+
+        À utiliser en ``with`` : lève ``Hardening60Error`` immédiatement
+        si la limite (par clé ou totale) est atteinte, au lieu de faire
+        attendre des fils. Le créneau est toujours libéré à la sortie.
+        """
         with self._lock:
             if self._total >= self._total_limit \
                     or self._counts.get(key, 0) >= self._per_key:
