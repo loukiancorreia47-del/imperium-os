@@ -4,6 +4,28 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## V7.0 — nuit du 2026-12-13 (autonomie et finition produit)
+
+Détail : `docs/ARCHITECTURE_V7.md`.
+
+- **Autonomie `/v70`** : ordonnanceur de fond idempotent
+  (récurrences, rappels, rapports, règles, quotas), règles
+  avancées ET/OU anti-boucle, rapports programmés archivés
+  SHA-256, centre des automatisations, historique par
+  utilisateur exportable, quotas/disque réels, archivage froid
+  vérifié, recherche fédérée à facettes.
+- **3D étendue** : relief en indicateur d'activité étiqueté sur
+  données réelles, transitions caméra, visite guidée `/3d/visite`,
+  données économie/maintenance/activité en 3D `/3d/donnees`,
+  budget de sommets et génération mesurée.
+- **Sécurité** : nonce CSP (`'unsafe-inline'` éliminé pour
+  scripts et styles, reste les attributs `style=`), en-têtes
+  keep-alive corrigés, secrets TOTP scellés, DoS bornés.
+- **Accessibilité AAA mesurée** (7:1 sur 6 thèmes), thèmes
+  saisonniers Solstice et Anniversaire du règne (manuels),
+  mural amélioré, guide V6.5/3D/sécurité.
+- Migration V6.5 → V7.0 (schéma v10 additif) sans perte, testée.
+
 ## V5.5 « Sans relâche » — nuit du 2026-12-13
 
 Reprise immédiate après sanction impériale sur la V5 jugée

@@ -290,8 +290,12 @@ class TestAtRestSealing(HardeningBase):
         self.assertIn("EN CLAIR",
                       evaluation["Notes, boîte de réception, documents,"
                                  " chat"]["etat"])
+        # V7 : secrets TOTP scellés (ici aucun enrôlé dans ce test).
+        self.assertNotIn("EN CLAIR",
+                         evaluation["Secrets TOTP"]["etat"])
         self.assertIn("EN CLAIR",
-                      evaluation["Secrets TOTP"]["etat"])
+                      evaluation["Fichiers gérés (dépôts v55_files)"]
+                      ["etat"])
 
 
 class TestEncryptedBackupDefault(HardeningBase):

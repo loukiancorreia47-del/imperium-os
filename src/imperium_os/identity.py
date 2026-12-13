@@ -7,9 +7,11 @@ from datetime import timedelta
 from .db import Database, iso, utcnow
 from .hardening60 import ConcurrencyGate, Hardening60Error
 from .security_audit import maybe_detect_anomalies
-from .security import (hash_password, hash_recovery_code, hash_token, new_recovery_codes,
-                       new_token, new_totp_secret, totp_counter_for, totp_uri,
-                       validate_username, verify_password, verify_totp)
+from .security import (hash_password, hash_recovery_code, hash_token,
+                       is_sealed, new_recovery_codes, new_token,
+                       new_totp_secret, seal_totp_secret, totp_counter_for,
+                       totp_uri, unseal_totp_secret, validate_username,
+                       verify_password, verify_totp)
 
 ROLES = ("EMPEREUR", "ADMINISTRATEUR", "AGENT")
 
@@ -32,7 +34,11 @@ _READ_MODULES = {"departments.view", "decisions.view", "archives.view",
                  "favorites.use", "comments.use", "savedviews.use",
                  "events.stream", "v65.view", "suggestions.view",
                  "semantic.view", "recurrence.use", "reminders.use",
-                 "presentation.view"}
+                 "presentation.view", "v70.view", "scheduler.view",
+                 "rules.advanced.use", "reports.scheduled.use",
+                 "automation.center.view", "history.view", "quotas.view",
+                 "search.faceted.view", "rules.advanced.manage",
+                 "reports.scheduled.manage", "history.export"}
 PERMISSIONS: dict[str, frozenset[str]] = {
     "EMPEREUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "users.create", "users.revoke",
@@ -51,7 +57,8 @@ PERMISSIONS: dict[str, frozenset[str]] = {
         "maintenance.manage", "calendar.manage", "automations.manage",
         "quality.manage", "webhooks.manage", "export.manage",
         "journal.manage", "remote.view", "guardians.queue.manage",
-        "recurrence.manage",
+        "recurrence.manage", "scheduler.manage", "quotas.manage",
+        "coldarchive.manage",
     }),
     "ADMINISTRATEUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "audit.view", "system.view",
@@ -60,7 +67,7 @@ PERMISSIONS: dict[str, frozenset[str]] = {
         "guardians.manage", "council.manage", "intel.view",
         "goals.manage", "maintenance.manage", "calendar.manage",
         "journal.manage", "remote.view", "guardians.queue.manage",
-        "recurrence.manage",
+        "recurrence.manage", "scheduler.manage", "quotas.manage",
     }),
     "AGENT": frozenset(_READ_MODULES | {"dashboard.view"}),
 }
@@ -340,7 +347,13 @@ class IdentityService:
                           "session de connexion annulée.", ip)
             raise IdentityError(
                 "Trop de tentatives. Veuillez recommencer la connexion.")
-        counter = totp_counter_for(row["totp_secret"], code or "")
+        # V7 : secret scellé au repos (clé machine, par compte) ;
+        # une valeur héritée en clair est lue puis scellée en place
+        # après la première vérification réussie ci-dessous.
+        stored_secret = row["totp_secret"]
+        plain_secret = unseal_totp_secret(
+            self.db.path, row["user_id"], stored_secret)
+        counter = totp_counter_for(plain_secret or "", code or "")
         last_counter = -1
         full = self.db.query_one(
             "SELECT last_totp_counter FROM users WHERE id = ?", (user.id,))
@@ -350,6 +363,13 @@ class IdentityService:
             self.db.execute(
                 "UPDATE users SET last_totp_counter = ? WHERE id = ?",
                 (counter, user.id))
+            if stored_secret and not is_sealed(stored_secret):
+                self.db.execute(
+                    "UPDATE users SET totp_secret = ? WHERE id = ?"
+                    " AND totp_secret = ?",
+                    (seal_totp_secret(self.db.path, user.id,
+                                      plain_secret),
+                     user.id, stored_secret))
             method = "code TOTP"
         elif self._consume_recovery_code(user.id, code or ""):
             method = "code de secours"
@@ -529,7 +549,9 @@ class IdentityService:
         # (le TOTP n'est pas actif ; confirm consommera son compteur).
         updated = self.db.execute_rowcount(
             "UPDATE users SET totp_secret = ?, last_totp_counter = -1"
-            " WHERE id = ? AND totp_enabled = 0", (secret, user.id))
+            " WHERE id = ? AND totp_enabled = 0",
+            (seal_totp_secret(self.db.path, user.id, secret),
+             user.id))  # V7 : jamais en clair au repos
         if updated != 1:
             raise IdentityError("La double authentification est déjà active.")
         self.db.audit("compte.totp_enrolement_prepare", user.id, user.username,
@@ -548,7 +570,9 @@ class IdentityService:
         row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
         if row is None or row["totp_enabled"] or not row["totp_secret"]:
             raise IdentityError("Aucune activation de double authentification en cours.")
-        counter = totp_counter_for(row["totp_secret"], code or "")
+        plain_secret = unseal_totp_secret(
+            self.db.path, user.id, row["totp_secret"])
+        counter = totp_counter_for(plain_secret or "", code or "")
         if counter is None:
             raise IdentityError("Code incorrect : vérifiez l'heure de votre appareil.")
         last_counter = row["last_totp_counter"] \
@@ -571,6 +595,12 @@ class IdentityService:
                 raise IdentityError(
                     "Code déjà utilisé ou activation déjà effectuée : "
                     "recommencez l'enrôlement.")
+            if not is_sealed(row["totp_secret"]):
+                # Enrôlement hérité en clair : scellé à l'activation.
+                self.db.execute(
+                    "UPDATE users SET totp_secret = ? WHERE id = ?",
+                    (seal_totp_secret(self.db.path, user.id,
+                                      plain_secret), user.id))
             self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?",
                             (user.id,))
             for code_value in codes:
@@ -638,7 +668,8 @@ class IdentityService:
                       + " par le titulaire.", ip)
         return self.get_user(user.id)
 
-    THEMES = ("noir-or", "pourpre", "overdrive", "clair")
+    THEMES = ("noir-or", "pourpre", "overdrive", "clair",
+              "solstice", "anniversaire")  # saisonniers, choix manuel
     EMBLEMS = ("couronne", "losange", "etoile", "aigle", "tour")
 
     def set_preferences(self, user: User, theme: str, briefing_enabled: bool,

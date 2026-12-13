@@ -22,6 +22,10 @@ _ROUTES = {
                    "Carte territoriale en relief"),
     "/3d/trone": ("throne.view", "throne_data", "throne_page",
                   "Salle du trône 3D"),
+    "/3d/visite": ("territories.view", "tour_data", "tour_page",
+                   "Visite guidée de l'Empire"),
+    "/3d/donnees": ("economy.view", "data_data", "data_page",
+                    "Données en 3D"),
 }
 
 

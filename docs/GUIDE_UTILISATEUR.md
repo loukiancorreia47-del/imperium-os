@@ -1,9 +1,9 @@
-# IMPERIUM OS — Guide utilisateur (V5.5)
+# IMPERIUM OS — Guide utilisateur (V6.5)
 
 Pour Sa Majesté Impériale Loukian, 150e Empereur. Français simple, pas à
 pas, module par module. Ce guide ne décrit que ce qui existe réellement
 dans le site (routes vérifiées dans `web.py`, `web30.py`, `web50.py`,
-`web55.py`). La même aide, cherchable par mot-clé, est intégrée au site :
+`web55.py`, `web60.py`, `web65.py`, `web3d.py`). La même aide, cherchable par mot-clé, est intégrée au site :
 page **`/aide`** (guide complet + assistant de première configuration).
 Le centre d'aide V5.5 avec favoris reste sur **`/v55/help`**.
 
@@ -61,7 +61,8 @@ défaut : écoute locale uniquement (`127.0.0.1:8787`), base
 - **Connexion** : identifiant + mot de passe, plus code TOTP ou code de
   secours (usage unique) si la 2FA est active. Après 5 échecs, blocage
   temporaire anti-force-brute (connexion et 2FA).
-- **Mon compte** (`/account`) : mot de passe, 2FA, thème, intro
+- **Mon compte** (`/account`) : mot de passe, 2FA, thème (dont les
+  saisonniers Solstice et Anniversaire du règne, choix manuel), intro
   cinématique activable/désactivable.
 - **Comptes** (`/users`, EMPEREUR) : création avec mot de passe temporaire
   (changement forcé), réinitialisation, révocation/réactivation. Révoquer
@@ -176,7 +177,61 @@ page. Séquences `g` + touche (d, c, a, t, n). Inactifs pendant la saisie.
 | Guide complet | `/aide` | Ce guide, cherchable, + première configuration |
 | File des Gardiens | `/v55/guardians-queue` | Missions planifiées, runner Ollama réel ou attente honnête |
 
-## 8. Système, machine et sécurité d'État
+## 8. V6.5 — intelligence locale
+
+| Module | Route | Pas à pas / limites |
+|---|---|---|
+| Centre V6.5 | `/v65` | Porte d'entrée ; tableau par rôle `/v65/tableau`, bureau de l'Empereur `/v65/bureau`, présentation plein écran `/v65/presentation` (flèches/Espace, Échap pour sortir) |
+| Suggestions de 7874 | `/v65/suggestions` | Conseils calculés depuis vos données réelles, sourcés (origine + date), filtrés par permissions ; rien n'est modifié sans vous |
+| Résumé extractif | `/v65/resume` | Phrases reprises mot pour mot, étiqueté « sans IA » |
+| Recherche sémantique | `/v65/recherche` | Par le sens, via embeddings Ollama local (`ollama pull nomic-embed-text`), confidentiel exclu avant envoi |
+| Récurrences | `/v65/recurrences` | Règles tâches/maintenance/rapports ; « Générer les occurrences dues » est idempotent (relancer ne duplique rien) |
+| Rappels intelligents | `/v65/rappels` | Échéances regroupées, envoi en notifications anti-doublon |
+
+**Recherche sémantique et son repli.** Si Ollama est arrêté ou si le
+modèle `nomic-embed-text` n'est pas installé, la recherche retombe en
+**repli lexical** (mots-clés) et l'affiche clairement : résultats
+corrects mais moins fins, jamais présentés comme sémantiques. Le modèle
+d'embeddings n'est interrogé qu'en local (loopback).
+
+**Récurrences : génération manuelle assumée.** Aucun ordonnanceur de
+fond ne tourne site fermé ; après une absence, ouvrez
+`/v65/recurrences` et générez les occurrences dues.
+
+## 9. Empire en 3D et audit de sécurité
+
+- **Empire en 3D** (`/3d`, lecture seule) : globe symbolique
+  (`/3d/globe`, capitale « à définir », aucun lieu réel inventé),
+  hiérarchie navigable (`/3d/hierarchie`), 150 règnes en hélice
+  (`/3d/regnes`, depuis la table réelle), carte en relief
+  (`/3d/relief`, hauteur neutre étiquetée faute d'indicateur réel),
+  salle du trône (`/3d/trone`, compteurs réels). Sans WebGL : repli 2D
+  et alternative texte complète ; `prefers-reduced-motion` calme les
+  animations. La 3D est une vitrine, elle ne modifie aucun registre.
+- **Audit de sécurité** (`/securite`, EMPEREUR uniquement) : 19
+  contrôles réels (2FA des privilégiés, sauvegardes récentes et
+  chiffrées, HTTPS, exposition loopback/LAN, clés API, coffre, Pont
+  signé, anomalies…), score calculé **sans faux vert** : un contrôle
+  non mesurable s'affiche « non vérifié », jamais vert. Chaque constat
+  donne gravité et remède en français. La sauvegarde chiffrée y est
+  proposée en premier (mot de passe perdu = sauvegarde perdue). Limite
+  honnête : audit de posture interne, pas un pentest externe
+  indépendant ; détail dans `docs/SECURITE_V65.md`.
+- **Thèmes et accessibilité** (`/account`) : six thèmes, dont deux
+  saisonniers — **Solstice** (bleu nuit et glace) et **Anniversaire du
+  règne** (bordeaux et champagne) — à sélection **manuelle uniquement**,
+  jamais d'activation automatique à une date. Texte normal visé AAA
+  (contraste 7:1 mesuré par calcul sur les six thèmes), cibles
+  tactiles ≥ 44 px, focus clavier renforcé, mouvement réduit et
+  couleurs forcées Windows respectés. Limite : le thème personnalisé
+  V5.5 reste imposé en AA seulement (4,5:1).
+- **Écran mural / kiosque** (`/wall`, permission `wall.view`) :
+  horloge et date en grand, indicateurs, objectifs en cours, bouton
+  plein écran (la barre latérale disparaît), panneaux mis en avant à
+  tour de rôle, rechargement automatique toutes les 5 minutes, lecture
+  seule. Proposé non livré : rotation de pages, alertes sur seuil.
+
+## 10. Système, machine et sécurité d'État
 
 - **Diagnostic et machine** (`/system30`) : diagnostic avec remèdes et
   vraie erreur Ollama, sauvegarde quotidienne/restauration guidée, mise à
@@ -210,7 +265,7 @@ page. Séquences `g` + touche (d, c, a, t, n). Inactifs pendant la saisie.
   traduction par modèle local si installé, affiches SVG, signature),
   **mode trône** (`/throne` : affichage plein écran, aucun réglage).
 
-## 9. Sauvegardes — le réflexe qui sauve
+## 11. Sauvegardes — le réflexe qui sauve
 
 Votre base vit dans `data/imperium.db` : **copier le dossier `data\`,
 c'est tout sauvegarder** (comptes hachés, archives, secrets de coffre
@@ -220,7 +275,7 @@ export manuel dans Système, sauvegarde chiffrée exportable. Une
 restauration préparée est validée avant bascule au démarrage, l'ancienne
 base conservée à côté. Détail et cas tordus : `DEPANNAGE.md`.
 
-## 10. Limites honnêtes (résumé)
+## 12. Limites honnêtes (résumé)
 
 - HTTP local par défaut ; HTTPS seulement avec le certificat généré ou le
   vôtre. Hors loopback en HTTP clair = avertissement explicite.
@@ -234,4 +289,7 @@ base conservée à côté. Détail et cas tordus : `DEPANNAGE.md`.
   Markdown = sous-ensemble sûr.
 - Non testé sur votre PC Windows ni avec votre Ollama réel tant que vous
   ne l'avez pas confirmé : installation, chat en flux, runner Gardiens,
-  premier export du Pont.
+  premier export du Pont, embeddings sémantiques, rendu 3D exact.
+- Accessibilité : AAA mesuré sur les variables de texte des six thèmes
+  intégrés ; thème personnalisé AA seulement, dégradés/canvas 3D et
+  états désactivés hors de cette mesure.

@@ -27,7 +27,7 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src", "imperium_os")
 def _routing_source():
     text = ""
     for name in ("web.py", "web30.py", "web50.py", "web55.py",
-                 "views30.py"):
+                 "web60.py", "web65.py", "web3d.py", "views30.py"):
         with open(os.path.join(SRC, name), encoding="utf-8") as handle:
             text += handle.read()
     return text

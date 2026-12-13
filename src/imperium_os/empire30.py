@@ -2765,11 +2765,23 @@ class V3Service:
         if confirm not in (phrase, "CONFIRMER"):
             raise V3Error(f"Double validation : tapez {phrase} pour confirmer.")
         if actor.totp_enabled:
-            from .security import verify_totp
+            from .security import (is_sealed, seal_totp_secret,
+                                   unseal_totp_secret, verify_totp)
             row = self.db.query_one(
                 "SELECT totp_secret FROM users WHERE id = ?", (actor.id,))
-            if not row or not verify_totp(row["totp_secret"], totp_code or ""):
+            plain_secret = unseal_totp_secret(
+                self.db.path, actor.id,
+                row["totp_secret"] if row else "") or ""
+            if not row or not verify_totp(plain_secret, totp_code or ""):
                 raise V3Error("Double validation : code 2FA invalide.")
+            if row["totp_secret"] and not is_sealed(row["totp_secret"]):
+                # V7 : migration douce d'un secret hérité en clair.
+                self.db.execute(
+                    "UPDATE users SET totp_secret = ? WHERE id = ?"
+                    " AND totp_secret = ?",
+                    (seal_totp_secret(self.db.path, actor.id,
+                                      plain_secret),
+                     actor.id, row["totp_secret"]))
 
     def siege_on(self, actor, confirm, totp_code="", ip="") -> None:
         self._require(actor, "security30.manage")

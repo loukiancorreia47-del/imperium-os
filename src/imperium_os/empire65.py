@@ -53,6 +53,7 @@ import json
 import math
 import re
 import sqlite3
+import threading
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -151,6 +152,19 @@ MAX_EMBED_RESPONSE_BYTES = 8 * 1024 * 1024
 EMBED_TIMEOUT_DEFAULT = 3.0
 EMBED_TIMEOUT_MAX = 10.0
 MAX_OCCURRENCES_PER_RUN = 62
+# V7 : plafonds globaux d'un appel generate_due. Sans eux, 500 règles
+# × 62 occurrences = 31 000 transactions en une requête (DoS, même
+# par un compte privilégié ou par accident avec un horizon de 366 j).
+# Au-delà, le reste est compté « skipped » et un nouvel appel
+# (idempotent) continue le travail.
+MAX_GENERATED_PER_CALL = 500
+MAX_GENERATION_ATTEMPTS_PER_CALL = 5000
+# V7 : recherches sémantiques simultanées bornées. Chaque recherche
+# peut enchaîner ~7 lots d'embeddings à timeout de plusieurs
+# secondes ; sans porte, des requêtes répétées (AGENT compris)
+# satureraient les 64 fils du serveur. Au-delà : repli lexical
+# étiqueté, jamais d'attente ni d'erreur opaque.
+MAX_CONCURRENT_SEMANTIC = 2
 MAX_RULES = 500
 DEFAULT_EMBED_MODEL = "nomic-embed-text"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -697,6 +711,8 @@ class V65Service:
         # Embedder injectable (tests) ; sinon construit à la demande
         # depuis les réglages Ollama existants (settings ollama_url).
         self._embedder = embedder
+        self._semantic_gate = threading.BoundedSemaphore(
+            MAX_CONCURRENT_SEMANTIC)
 
     @staticmethod
     def _require(user, permission):
@@ -1089,11 +1105,8 @@ class V65Service:
                     "reason": "Requête trop courte (2 caractères minimum).",
                     "model": "", "query": query, "results": []}
         corpus = self._corpus(user)
-        try:
-            embedder = self._embedder_from_settings()
-            vectors = self._vectors_for(embedder, corpus)
-            query_vector = embedder.embed([query])[0]
-        except V65Error as exc:
+
+        def lexical_fallback(reason):
             tokens = [t for t in _WORD_RE.findall(normalize_text(query))
                       if len(t) > 2]
             scored = []
@@ -1105,9 +1118,23 @@ class V65Service:
                                     "extract", "link")} | {"score": score})
             scored.sort(key=lambda r: (-r["score"], r["kind"],
                                        str(r["ref_id"])))
-            return {"mode": "lexical-repli", "reason": str(exc),
+            return {"mode": "lexical-repli", "reason": reason,
                     "model": "", "query": query,
                     "results": scored[:limit]}
+
+        if not self._semantic_gate.acquire(blocking=False):
+            return lexical_fallback(
+                "Recherches sémantiques déjà en cours "
+                f"({MAX_CONCURRENT_SEMANTIC} simultanées maximum) : "
+                "repli lexical immédiat plutôt qu'une attente.")
+        try:
+            embedder = self._embedder_from_settings()
+            vectors = self._vectors_for(embedder, corpus)
+            query_vector = embedder.embed([query])[0]
+        except V65Error as exc:
+            return lexical_fallback(str(exc))
+        finally:
+            self._semantic_gate.release()
         scored = []
         for item, vector in zip(corpus, vectors):
             score = cosine_similarity(query_vector, vector)
@@ -1248,12 +1275,17 @@ class V65Service:
         catchup = _bounded_int(catchup_days, 0, 0, 366)
         first = (day - timedelta(days=catchup)).isoformat()
         last = (day + timedelta(days=horizon)).isoformat()
-        created, skipped = [], 0
+        created, skipped, attempts = [], 0, 0
         for row in self._rows(
                 "SELECT * FROM v65_recurrence_rules WHERE enabled = 1"
                 " ORDER BY id"):
             occurrences = occurrences_between(row, first, last)
             for occurrence in occurrences[:MAX_OCCURRENCES_PER_RUN]:
+                if len(created) >= MAX_GENERATED_PER_CALL \
+                        or attempts >= MAX_GENERATION_ATTEMPTS_PER_CALL:
+                    skipped += 1  # plafond V7 : relancer pour continuer
+                    continue
+                attempts += 1
                 outcome = self._generate_one(user, row, occurrence, ip)
                 if outcome is None:
                     skipped += 1

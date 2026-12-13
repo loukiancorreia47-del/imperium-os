@@ -40,7 +40,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 9  # v7/v8/v9 additifs, voir empire55/empire60/empire65
+SCHEMA_VERSION = 10  # v7..v10 additifs, voir empire55/60/65/70
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS users (
@@ -890,6 +890,9 @@ class Database:
                     self._migrate_v5(conn)
                 if version < 6:
                     self._migrate_v6(conn)
+                if version < 10:
+                    from .empire70 import migrate_v10 as _migrate_v10
+                    _migrate_v10(conn)  # schéma v10 (tables v70_*), sans perte
                 if version < SCHEMA_VERSION:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 # Hygiène V5 : purges bornées, jamais de données métier.

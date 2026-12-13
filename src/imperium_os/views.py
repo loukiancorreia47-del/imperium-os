@@ -1261,6 +1261,128 @@ h1,h2,h3,.alert,.toast p{overflow-wrap:break-word}
  h1,h2,h3,.big{color:#111}
  @page{margin:16mm}
 }
+/* ================================================================
+   V7 ACCESSIBILITÉ + THÈMES SAISONNIERS + KIOSQUE MURAL
+   (bloc unique, en fin de feuille de style — ne pas disperser :
+   un autre chantier modifie web.py/views.py pour le nonce CSP,
+   ce bloc évite les conflits de fusion)
+   Objectif : contraste AAA 7:1 du texte normal sur les fonds
+   principaux de chaque thème (mesuré par
+   tests/test_accessibility_v7.py), cibles >= 44px, focus renforcé.
+   Limites honnêtes : thème personnalisé V5.5 injecté en style
+   inline (AA imposé seulement, il écrase ces variables), états
+   désactivés (exemptés WCAG), dégradés et images/canvas 3D non
+   mesurables par calcul de variables. */
+:root{--cible-petite:44px}
+body{--danger-fort:#9e1420;--danger-fort-survol:#84101b}
+/* -- noir et or : faint/danger/violet relevés au niveau AAA -- */
+body.theme-noir-or{--muted:#b3b9cf;--faint:#b0b7d0;--danger:#ff97a0;
+--violet:#c9b3ff;--badge-info-texte:#8fd0ff;--badge-violet-texte:#d0bfff;
+--badge-err-texte:#ffb3ba}
+/* -- pourpre : fonds plus clairs, relèvement plus fort -- */
+body.theme-pourpre{--muted:#bcc2d8;--faint:#b8bed6;--danger:#ffa3ab;
+--violet:#d0bfff;--badge-info-texte:#8fd0ff;--badge-violet-texte:#d0bfff;
+--badge-err-texte:#ffb3ba}
+/* -- OVERDRIVE : or rouge lisible en texte (AAA) -- */
+body.theme-overdrive{--gold:#ff8a94;--muted:#bcc2d8;--faint:#b0b7d0;
+--danger:#ff97a0;--violet:#c9b3ff;--badge-info-texte:#8fd0ff;
+--badge-violet-texte:#d0bfff;--badge-err-texte:#ffb3ba}
+/* -- clair : or et couleurs d'état foncés au niveau AAA -- */
+body.theme-clair{--gold:#54400c;--gold2:#4d3a0a;--muted:#4a4230;
+--faint:#4f4630;--danger:#7f1822;--ok:#085234;--warn:#5f3d00;
+--info:#08457f;--violet:#4f3494;--lien:#4d3a0a;--lien-survol:#3d2d07;
+--focus:#4d3a0a;
+--badge-ok-fond:#e6f5ec;--badge-ok-texte:#085234;
+--badge-err-fond:#fdeef0;--badge-err-texte:#7f1822;
+--badge-warn-fond:#faf0dc;--badge-warn-texte:#5f3d00;
+--badge-info-fond:#e8f2fb;--badge-info-texte:#08457f;
+--badge-violet-fond:#f0eafc;--badge-violet-texte:#4f3494;
+--badge-neutre-texte:#4a4230;
+--badge-or-fond:#f7ecc9;--badge-or-texte:#4d3a0a;
+--alerte-err-fond:#fdeef0;--alerte-err-texte:#7f1822;
+--alerte-ok-fond:#e6f5ec;--alerte-ok-texte:#085234;
+--alerte-warn-fond:#faf0dc;--alerte-warn-texte:#5f3d00;
+--alerte-info-fond:#e8f2fb;--alerte-info-texte:#08457f}
+/* -- saisonnier : Solstice (bleu nuit et glace, or pâle) --
+   Sélection manuelle uniquement (Mon compte), jamais automatique. */
+body.theme-solstice{--bg:#04141c;--bg2:#071e29;--panel:#0a2733;
+--panel2:#0e3140;--panel3:#123a4c;--line:#2e627a;--gold:#e8c766;
+--gold2:#f6dc8f;--gold3:#a8873a;--text:#f2f7f5;--muted:#c9dde6;
+--faint:#bcd2dd;--danger:#ffbcc2;--ok:#6fe3ae;--warn:#ffcf87;
+--info:#8fd0ff;--violet:#d0bfff;--line-soft:rgba(143,208,255,.25);
+--on-accent:#171106;--lien:#f6dc8f;--lien-survol:#fff0b8;
+--focus:#f6dc8f;--champ-fond:#04141c;--champ-bord:#7fb0c4;
+--champ-bord-survol:#a8cbdb;--table-fond:rgba(7,30,41,.92);
+--table-entete:rgba(18,58,76,.95);--table-survol:rgba(143,208,255,.09);
+--badge-info-texte:#8fd0ff;--badge-violet-texte:#d0bfff;
+--badge-err-texte:#ffb3ba}
+body.theme-solstice .sidebar{background:linear-gradient(180deg,rgba(10,39,51,.97),rgba(4,20,28,.97))}
+/* -- saisonnier : Anniversaire du règne (bordeaux et champagne) --
+   Sélection manuelle uniquement (Mon compte), jamais automatique. */
+body.theme-anniversaire{--bg:#170a0e;--bg2:#200e13;--panel:#2a1218;
+--panel2:#35171f;--panel3:#421d27;--line:#7a4350;--gold:#eec27a;
+--gold2:#f8dd9f;--gold3:#b08a45;--text:#faf0e6;--muted:#ecd8c8;
+--faint:#e0c6b2;--danger:#ffa3ab;--ok:#6fe3ae;--warn:#ffcf87;
+--info:#8fd0ff;--violet:#d0bfff;--line-soft:rgba(238,194,122,.28);
+--on-accent:#171106;--lien:#f8dd9f;--lien-survol:#fff0c4;
+--focus:#f8dd9f;--champ-fond:#170a0e;--champ-bord:#c08d7a;
+--champ-bord-survol:#d8ab98;--table-fond:rgba(32,14,19,.92);
+--table-entete:rgba(66,29,39,.95);--table-survol:rgba(238,194,122,.09);
+--badge-info-texte:#8fd0ff;--badge-violet-texte:#d0bfff;
+--badge-err-texte:#ffb3ba}
+body.theme-anniversaire .sidebar{background:linear-gradient(180deg,rgba(42,18,24,.97),rgba(23,10,14,.97))}
+/* -- focus visible renforcé (contour + séparation du fond) -- */
+:focus-visible{outline:3px solid var(--focus);outline-offset:3px;
+ box-shadow:0 0 0 6px var(--bg)}
+input:focus,select:focus,textarea:focus{outline:3px solid var(--focus);
+ outline-offset:2px}
+/* -- cibles tactiles >= 44px (AAA 2.5.5, hors liens en ligne) -- */
+.btn.small,.btn.danger,.toast-close,.suggestions button,
+.palette-close,.pagination a,.pagination span,summary,
+.fiche-commenter summary,.card summary,.reign{min-height:44px}
+.palette-close,.toast-close{min-width:44px}
+input[type="checkbox"],input[type="radio"]{width:24px;height:24px}
+.switch{min-height:44px}
+/* -- liens dans le texte : identifiables sans la couleur (AAA 1.4.9) -- */
+main p a,main li a{text-decoration:underline;text-underline-offset:.18em}
+main p{max-width:78ch}
+.wall p,.empty p{margin-inline:auto}
+/* -- écran mural / kiosque : horloge lisible de loin, rotation
+   visuelle douce de la mise en avant des panneaux, plein écran
+   sans barre latérale. Lecture seule inchangée (permission
+   wall.view côté serveur) ; aucune donnée nouvelle affichée. -- */
+.wall-clock{font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.wall .big{font-variant-numeric:tabular-nums}
+.wall .stats-grid .card{animation:wall-rotation 24s ease-in-out infinite}
+.wall .stats-grid .card:nth-child(2){animation-delay:6s}
+.wall .stats-grid .card:nth-child(3){animation-delay:12s}
+.wall .stats-grid .card:nth-child(4){animation-delay:18s}
+@keyframes wall-rotation{0%,18%,100%{border-color:var(--line)}
+ 6%,12%{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent)}}
+:fullscreen .sidebar,:fullscreen footer{display:none}
+:fullscreen .has-sidebar .main-wrap{margin-left:0}
+:fullscreen main{max-width:none}
+:fullscreen .wall{padding-top:4vh}
+/* -- mouvement réduit : aucune rotation, aucun défilement doux -- */
+@media(prefers-reduced-motion:reduce){
+ .wall .stats-grid .card{animation:none!important}
+ html{scroll-behavior:auto!important}
+ .card.hoverable:hover,.link-card:hover,.btn:hover{transform:none!important}
+}
+/* -- couleurs forcées (Windows HC) : laisser le système décider -- */
+@media(forced-colors:active){
+ a{color:LinkText}
+ .btn,.badge,.alert,.card,.toast,.confirm-box,.wall .stats-grid .card,
+ input,select,textarea,summary{border:1px solid ButtonText}
+ .wall .stats-grid .card{animation:none}
+ :focus-visible{outline:3px solid Highlight;box-shadow:none}
+ .big,.wall-clock,h1,h2,h3{color:CanvasText}
+ .gauge>i,.poll-bar>i,.intro-bar>i{background:Highlight}
+}
+@media print{
+ .muted,.sub,.field-hint{color:#333}
+ main p{max-width:none}
+}
 """
 
 EMPTY_SVG = (
@@ -1633,6 +1755,17 @@ def layout(title: str, body: str, user=None, csrf: str = "",
           {link('/3d/regnes', 'chronology', '150 règnes en 3D', 'chronology.view')}
           {link('/3d/relief', 'globe', 'Carte en relief', 'territories.view')}
           {link('/3d/trone', 'control', 'Salle du trône 3D', 'throne.view')}
+          {link('/3d/visite', 'globe', 'Visite guidée 3D', 'territories.view')}
+          {link('/3d/donnees', 'control', 'Données en 3D', 'territories.view')}
+          <div class="nav-section">V7.0 Autonomie</div>
+          {link('/v70', 'control', 'Centre V7', 'v70.view')}
+          {link('/v70/ordonnanceur', 'control', 'Ordonnanceur', 'scheduler.view')}
+          {link('/v70/regles', 'settings', 'Règles avancées', 'rules.advanced.use')}
+          {link('/v70/rapports', 'control', 'Rapports programmés', 'reports.scheduled.use')}
+          {link('/v70/automatisations', 'control', 'Centre des automatisations', 'automation.center.view')}
+          {link('/v70/historique', 'audit', 'Mon historique', 'history.view')}
+          {link('/v70/quotas', 'control', 'Quotas et disque', 'quotas.view')}
+          {link('/v70/recherche', 'search', 'Recherche fédérée', 'search.faceted.view')}
           {link('/securite', 'vault', 'Audit de sécurité', 'vault.manage')}
           {link('/aide', 'search', 'Guide impérial', 'help.view')}
           <div class="nav-section">Système</div>
@@ -1664,7 +1797,7 @@ def layout(title: str, body: str, user=None, csrf: str = "",
     palette = ((PALETTE_HTML + SHORTCUTS_HTML + CONFIRM_HTML)
                if user is not None else "")
     return associer_labels(f"""{_head(title)}
-<body{body_class}{f' style="{esc(theme_css)}"' if theme_css else ""}><a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu">{body}</main>
+<body{body_class}{f' style="{esc(theme_css)}"' if theme_css else ""}><a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu" tabindex="-1">{body}</main>
 <footer>IMPERIUM OS v{esc(__version__)} · <span class="gold">« Vie, peuple ensemble »</span> ·
 Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver.</footer>
 </div><script>{PALETTE_JS}</script><script>{SHORTCUTS_JS}</script><script>{A11Y_JS}</script><script>{SW_JS}</script></body></html>""")
@@ -3188,7 +3321,9 @@ def preferences_html(user, csrf: str) -> str:
     themes = (("noir-or", "Noir et or (défaut)"),
               ("pourpre", "Cérémoniel pourpre"),
               ("overdrive", "OVERDRIVE rouge"),
-              ("clair", "Clair impérial"))
+              ("clair", "Clair impérial"),
+              ("solstice", "Solstice (saisonnier, manuel)"),
+              ("anniversaire", "Anniversaire du règne (saisonnier, manuel)"))
     emblems = (("couronne", "Couronne"), ("losange", "Losange"),
                ("etoile", "Étoile"), ("aigle", "Aigle"), ("tour", "Tour"))
     theme_options = "".join(

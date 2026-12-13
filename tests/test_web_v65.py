@@ -62,7 +62,7 @@ class WebV65Test(unittest.TestCase):
 
     def test_schema_v9_et_migration_sans_perte(self):
         web65.register(self.app)
-        self.assertEqual(self.db.schema_version(), 9)
+        self.assertEqual(self.db.schema_version(), 10)
         rows = self.db.query(
             "SELECT name FROM sqlite_master WHERE type='table'"
             " AND name LIKE 'v65_%'")

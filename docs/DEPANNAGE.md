@@ -1,4 +1,4 @@
-# IMPERIUM OS — Dépannage (V5.5)
+# IMPERIUM OS — Dépannage (V6.5)
 
 Pour Sa Majesté. Symptôme → cause probable → remède, dans l'ordre où les
 problèmes arrivent vraiment. Règle d'or : **avant toute réparation,
@@ -133,6 +133,17 @@ machine : ni Git, ni Pont, ni sauvegarde partagée.
 | Recherche plein texte en « repli » | FTS5 absent du SQLite local | Repli borné affiché, résultats corrects mais plus lents ; rien à faire |
 | Webhook sans effet | Adresse injoignable ou signature rejetée côté receveur | Bouton de test du module ; vérifiez l'adresse (que vous contrôlez) et le secret HMAC |
 | Règle/automatisation muette | Anti-doublon journalier, ou condition non remplie | Même alerte = une fois par jour à données égales ; vérifiez les mesures réelles (tâches échues, non-lus…) |
+
+## 8 bis. V6.5, 3D et audit de sécurité
+
+| Symptôme | Cause | Remède |
+|---|---|---|
+| Recherche sémantique en « repli lexical » | Ollama arrêté ou modèle d'embeddings absent | `ollama pull nomic-embed-text`, vérifiez Ollama, relancez la recherche ; le repli reste utilisable en attendant |
+| Récurrence non créée à la date prévue | Génération manuelle (aucun ordonnanceur de fond) | `/v65/recurrences` → « Générer les occurrences dues » ; idempotent, aucun doublon |
+| Suggestion 7874 surprenante | Donnée source ancienne ou en retard | Lisez la source et la date sur la carte ; corrigez l'élément dans son module |
+| 3D noire ou figée | WebGL absent/désactivé dans le navigateur | Le repli 2D et l'alternative texte donnent les mêmes informations ; essayez un navigateur à jour, accélération matérielle activée |
+| Score d'audit bas / « non vérifié » | Constats réels, ou contexte non mesurable (bind/TLS) | `/securite` : suivez le remède de chaque constat ; « non vérifié » n'est pas un échec mais une absence de mesure |
+| Thème saisonnier absent du menu | Ancienne version du site | Mettez à jour ; Solstice et Anniversaire du règne se choisissent dans Mon compte, jamais automatiquement |
 
 ## 9. Coffre-fort
 

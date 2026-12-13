@@ -773,6 +773,10 @@ def offline_page() -> str:
       <p class="sub" style="margin:1rem auto">IMPERIUM OS est injoignable pour
       le moment. 7874 conserve les archives ; reconnectez-vous à votre machine
       pour reprendre la salle de contrôle.</p>
-      <p><button class="btn" type="button" onclick="location.reload()">Réessayer la connexion</button></p>
+      <p><button class="btn" type="button" id="offline-retry">Réessayer la connexion</button></p>
       <p class="devise">« Vie, peuple ensemble »</p>
-    </div>"""
+    </div>
+    <script>
+    document.getElementById('offline-retry')
+      .addEventListener('click', function () {{ location.reload(); }});
+    </script>"""

@@ -278,6 +278,27 @@ def maybe_detect_anomalies(db, min_interval_seconds: float = 30.0) -> list:
 # Chiffrement au repos : évaluation honnête
 # --------------------------------------------------------------------------
 
+def _totp_state(db) -> str:
+    """État réel des secrets TOTP : scellés / hérités en clair."""
+    def count(sql):
+        try:
+            row = db.query_one(sql)
+            return int(row["n"]) if row else 0
+        except Exception:
+            return 0
+    total = count("SELECT COUNT(*) AS n FROM users"
+                  " WHERE totp_secret != ''")
+    if not total:
+        return "aucun secret TOTP"
+    plain = count("SELECT COUNT(*) AS n FROM users"
+                  " WHERE totp_secret != ''"
+                  " AND totp_secret NOT LIKE 'enc:v1:%'")
+    if plain:
+        return (f"{plain}/{total} EN CLAIR (migration à la prochaine"
+                " vérification réussie)")
+    return f"scellés (clé machine, {total} compte(s))"
+
+
 def at_rest_evaluation(db) -> list[dict]:
     """Ce qui est chiffré, ce qui ne l'est pas, et pourquoi. Comptages
     réels, aucun contenu lu ni exposé."""
@@ -322,10 +343,28 @@ def at_rest_evaluation(db) -> list[dict]:
          "etat": "hachés (SHA-256)",
          "detail": "Jamais stockés en clair ; la valeur brute n'est"
                    " montrée qu'une fois."},
-        {"element": "Secrets TOTP", "etat": "EN CLAIR dans la base",
-         "detail": "Limite assumée V6.5 : plusieurs points de lecture"
-                   " (connexion, enrôlement, mode siège) ; scellement"
-                   " par clé machine = prochain chantier, sans perte."},
+        {"element": "Secrets TOTP",
+         "etat": _totp_state(db),
+         "detail": "Scellés par la clé machine, séparation de domaine"
+                   " par compte (V7) : une copie de la base seule ne"
+                   " livre plus de quoi générer les codes 2FA. Une"
+                   " valeur héritée en clair est scellée en place"
+                   " après la première vérification réussie."
+                   " Restaurer la base sans le fichier"
+                   " .imperium-machine-key rend les secrets"
+                   " illisibles : codes de secours ou réinitialisation"
+                   " par l'EMPEREUR."},
+        {"element": "Fichiers gérés (dépôts v55_files)",
+         "etat": "EN CLAIR dans SQLite",
+         "detail": f"{count('SELECT COUNT(*) AS n FROM v55_files')}"
+                   " fichier(s) déposé(s), contenu en BLOB dans la"
+                   " base. Non chiffrés en V7 : les sceller par la clé"
+                   " machine est faisable (même construction) mais"
+                   " touche dépôt/téléchargement/export/import et la"
+                   " sémantique taille/quota/empreinte ; chantier"
+                   " dédié plutôt qu'un demi-chiffrement. En"
+                   " attendant : sauvegarde chiffrée pour l'export,"
+                   " coffre pour le vraiment sensible."},
         {"element": "Notes, boîte de réception, documents, chat",
          "etat": "EN CLAIR dans SQLite",
          "detail": f"{count('SELECT COUNT(*) AS n FROM notes')} note(s),"
@@ -367,24 +406,37 @@ def run_security_audit(db, bind_host: str | None = None,
     checks: list[dict] = []
     ensure_security_schema(db)
 
-    # -- En-têtes / CSP (valeurs réellement émises par security.py)
-    headers = security_headers(bool(is_tls))
+    # -- En-têtes / CSP (valeurs réellement émises par security.py).
+    # Sonde avec un nonce factice : c'est la forme émise pour le HTML
+    # (send_html génère un nonce aléatoire par réponse, V7).
+    headers = security_headers(bool(is_tls), nonce="sonde-audit")
     csp = headers["Content-Security-Policy"]
+    directives = {part.strip().split(" ", 1)[0]: part.strip()
+                  for part in csp.split(";") if part.strip()}
+    script_directives = [directives.get(name, "") for name in
+                         ("script-src", "script-src-elem",
+                          "script-src-attr")]
     csp_ok = all(fragment in csp for fragment in (
         "default-src 'none'", "object-src 'none'", "base-uri 'none'",
-        "frame-ancestors 'none'", "form-action 'self'"))
+        "frame-ancestors 'none'", "form-action 'self'",
+        "script-src 'nonce-sonde-audit' 'strict-dynamic'",
+        "script-src-attr 'none'", "style-src-elem 'nonce-sonde-audit'")) \
+        and not any("unsafe-inline" in d for d in script_directives)
     _check(checks, "en_tetes", "En-têtes de sécurité et CSP",
            "ok" if csp_ok else "alerte",
            "info" if csp_ok else "haute",
-           "CSP " + ("resserrée (aucune source externe, object/frame/"
-                     "base/form verrouillés), COOP/COEP/CORP same-origin,"
-                     " Permissions-Policy fermée, no-store."
+           "CSP " + ("à nonce par réponse (script-src 'nonce-…' "
+                     "'strict-dynamic', gestionnaires inline interdits,"
+                     " <style> à nonce, aucune source externe,"
+                     " object/frame/base/form verrouillés),"
+                     " COOP/COEP/CORP same-origin, Permissions-Policy"
+                     " fermée, no-store."
                      if csp_ok else "incomplète : " + csp)
-           + " Limite : 'unsafe-inline' script/style reste nécessaire"
-             " (JS/CSS inline partout) ; un nonce par requête exige de"
-             " toucher toutes les vues.",
-           "Chantier nonce CSP : ajouter nonce= à chaque <script>/<style>"
-           " puis retirer 'unsafe-inline'.")
+           + " Reste assumé : style-src-attr 'unsafe-inline' pour les"
+             " attributs style=\"…\" des vues (ni nonce ni hash ne"
+             " s'y appliquent ; risque limité au style, pas au script).",
+           "Refonte des attributs style=\"…\" en classes CSS si l'on"
+           " veut retirer le dernier 'unsafe-inline'.")
 
     # -- Politique de mots de passe (sondes réelles, sans hachage)
     policy = password_policy()
@@ -612,16 +664,21 @@ def run_security_audit(db, bind_host: str | None = None,
            "Ouvrir la page Pont une fois pour sceller la clé héritée ;"
            " ne jamais partager la clé hors du canal prévu.")
     totp_plain = _count(
-        db, "SELECT COUNT(*) AS n FROM users WHERE totp_enabled = 1")
+        db, "SELECT COUNT(*) AS n FROM users WHERE totp_secret != ''"
+            " AND totp_secret NOT LIKE 'enc:v1:%'")
     _check(checks, "chiffrement_repos", "Chiffrement au repos",
            "alerte", "basse",
-           "Coffre et sauvegarde exportable chiffrés ; clé du Pont et"
-           " secrets webhook scellés (clé machine). En clair assumé :"
-           f" secrets TOTP ({totp_plain} compte(s)), notes/inbox/"
-           "documents/chat (recherche FTS5, aucune clé utilisateur"
-           " hors session). Détail complet dans l'évaluation au repos.",
+           "Coffre et sauvegarde exportable chiffrés ; clé du Pont,"
+           " secrets webhook et secrets TOTP scellés (clé machine"
+           + (f", {totp_plain} secret(s) TOTP hérité(s) en clair en"
+              " attente de migration" if totp_plain else "")
+           + "). En clair assumé : notes/inbox/documents/chat"
+           " (recherche FTS5, aucune clé utilisateur hors session) et"
+           " fichiers gérés v55_files. Détail complet dans"
+           " l'évaluation au repos.",
            "Base en 0600 + profil Windows ; coffre pour le sensible ;"
-           " sauvegarde chiffrée pour tout export.")
+           " sauvegarde chiffrée pour tout export ; conserver le"
+           " fichier .imperium-machine-key séparément de la base.")
     db_path = getattr(db, "path", None)
     if db_path is None or str(db_path) == ":memory:" or os.name != "posix":
         _check(checks, "permissions_fichier_base",
@@ -737,12 +794,17 @@ def run_security_audit(db, bind_host: str | None = None,
         "at_rest": at_rest_evaluation(db),
         "recent_events": recent_security_events(db, 20),
         "limites": [
-            "CSP 'unsafe-inline' : nonce par requête = chantier vues.",
+            "CSP : scripts et <style> à nonce par réponse ; reste"
+            " style-src-attr 'unsafe-inline' (attributs style=\"…\""
+            " des vues, refonte en classes CSS nécessaire).",
             "Liste de mots de passe triviaux locale, sans corpus de"
             " fuites externe (aucun appel réseau).",
-            "Notes/inbox/documents/chat et secrets TOTP en clair dans"
-            " SQLite (voir évaluation au repos) : la protection est le"
-            " fichier 0600, le profil Windows et la sauvegarde chiffrée.",
+            "Notes/inbox/documents/chat et fichiers gérés en clair"
+            " dans SQLite (voir évaluation au repos) : la protection"
+            " est le fichier 0600, le profil Windows et la sauvegarde"
+            " chiffrée. Secrets TOTP/Pont/webhooks scellés par la clé"
+            " machine : restaurer la base sans elle exige codes de"
+            " secours ou réinitialisation.",
             "Détection hors horaires : UTC, seulement si l'historique"
             " établit une habitude (≥10 actions sensibles, aucune de"
             " nuit) ; sinon aucun signal, pas de faux positif.",

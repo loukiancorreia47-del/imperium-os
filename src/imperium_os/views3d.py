@@ -1,5 +1,12 @@
 """Pages 3D d'IMPERIUM OS — globe impérial, hiérarchie, 150 règnes,
-carte territoriale en relief, salle du trône navigable.
+relief d'activité territoriale, salle du trône navigable, visite
+guidée et visualisation des données (économie/maintenance/activité).
+
+Transitions : sélection, étapes de visite et recentrage interpolent
+la caméra (650 ms, easing) ; ``prefers-reduced-motion`` les rend
+instantanées et coupe la rotation automatique. Budget de sommets
+appliqué côté serveur et dans le moteur JS ; perte du contexte WebGL
+= repli 2D/texte honnête.
 
 Même contrat que views65 : corps de page HTML (layout par web.py),
 échappement systématique via esc(), aucune ressource externe, français
@@ -32,7 +39,7 @@ import json
 from .views import esc
 
 ROUTES_3D = (
-    ("/3d", "Centre 3D", "Vos cinq scènes impériales en trois dimensions."),
+    ("/3d", "Centre 3D", "Vos scènes impériales en trois dimensions."),
     ("/3d/globe", "Globe impérial 3D",
      "Départements, territoires et capitale à définir, en positions "
      "symboliques étiquetées."),
@@ -42,7 +49,14 @@ ROUTES_3D = (
      "Hélice chronologique : faits validés en or, inconnus À VÉRIFIER "
      "en gris-bleu."),
     ("/3d/relief", "Carte territoriale en relief",
-     "Territoires réels en prismes symboliques, hauteur neutre étiquetée."),
+     "Indicateur d'activité réel (personnel, décisions, audit) — "
+     "pas une géographie ; territoires en hauteur neutre."),
+    ("/3d/visite", "Visite guidée de l'Empire",
+     "Parcours scénarisé fondé sur les données réelles : règnes "
+     "validés, départements à retrouver, capitale à définir."),
+    ("/3d/donnees", "Données en 3D",
+     "Économie et trésor, maintenance et criticité, activité d'audit "
+     "par jour, en barres WebGL maison."),
     ("/3d/trone", "Salle du trône 3D",
      "Scène navigable étiquetée spectacle ; écrans aux compteurs réels."),
 )
@@ -99,13 +113,32 @@ _CSS3D = """
 .v3d-status{font-size:.8rem;letter-spacing:.04em;text-transform:uppercase;
  color:var(--muted,#b8ad8f)}
 .v3d-fallback{padding:.8rem 1rem;color:#f3e5bb;background:rgba(60,44,8,.55)}
+.v3d{animation:v3d-enter .45s ease-out}
+@keyframes v3d-enter{from{opacity:0;transform:translateY(10px)}
+ to{opacity:1;transform:none}}
+.v3d-tour-progress{font-weight:600}
+.v3d-perf{font-size:.82rem;color:var(--muted,#b8ad8f)}
 @media (prefers-reduced-motion: reduce){
  .v3d-wrap *,.v3d-controls *{animation:none!important;transition:none!important}}
 </style>
 """
 
 
-def _scene(scene, data, items, aria_label, hint, throne_controls=False):
+def _perf_line(data):
+    """Mesure serveur affichée honnêtement (temps + budget sommets)."""
+    perf = (data or {}).get("perf") or {}
+    if not perf:
+        return ""
+    return ('<p class="v3d-perf">Performance mesurée côté serveur : '
+            f'données générées en {esc(perf.get("generation_ms", "?"))} ms '
+            f'(budget {esc(perf.get("generation_budget_ms", "?"))} ms), '
+            f'environ {esc(perf.get("estimated_vertices", "?"))} sommets '
+            f'estimés sur un budget de {esc(perf.get("vertex_budget", "?"))}. '
+            'Sans WebGL : repli 2D et liste texte complète.</p>')
+
+
+def _scene(scene, data, items, aria_label, hint, throne_controls=False,
+           extra_controls=""):
     """Section scène commune : canvas + repli + panneau + liste texte.
 
     ``items`` : dicts {id, label, detail, status?} — la liste texte
@@ -116,7 +149,10 @@ def _scene(scene, data, items, aria_label, hint, throne_controls=False):
         + '">' + esc(item["label"]) + "</button>"
         + (f' <span class="v3d-status">{esc(item["status"])}</span>'
            if item.get("status") else "")
-        + f'<p>{esc(item.get("detail", ""))}</p></li>'
+        + f'<p>{esc(item.get("detail", ""))}</p>'
+        + (f'<p><a href="{esc(item["href"])}">Ouvrir cette vue 3D</a></p>'
+           if item.get("href") else "")
+        + '</li>'
         for item in items)
     if throne_controls:
         controls = (
@@ -132,9 +168,11 @@ def _scene(scene, data, items, aria_label, hint, throne_controls=False):
             '<button type="button" data-v3d-reset>Recentrer la vue</button>')
     return (
         _CSS3D
-        + f'<section class="v3d" data-v3d-scene="{esc(scene)}">'
+        + f'<section class="v3d" data-v3d-scene="{esc(scene)}" '
+          'data-v3d-transition="camera">'
         + f'<div class="v3d-controls" role="group" '
-          f'aria-label="Commandes de la scène 3D">{controls}</div>'
+          f'aria-label="Commandes de la scène 3D">{controls}'
+          f'{extra_controls}</div>'
         + '<div class="v3d-wrap">'
         + f'<canvas data-v3d-canvas tabindex="0" role="img" '
           f'aria-label="{esc(aria_label)}"></canvas>'
@@ -145,6 +183,7 @@ def _scene(scene, data, items, aria_label, hint, throne_controls=False):
           'contient exactement les mêmes informations.</div>'
         + '</div>'
         + f'<p class="muted">{esc(hint)}</p>'
+        + _perf_line(data)
         + '<article class="card v3d-panel" data-v3d-panel aria-live="polite">'
           '<h2 data-v3d-panel-title>Sélectionnez un élément</h2>'
           '<p class="v3d-status" data-v3d-panel-status></p>'
@@ -262,37 +301,141 @@ def reigns_page(user, csrf, data, notice="", error=""):
 
 
 def relief_page(user, csrf, data, notice="", error=""):
-    items = [{
-        "id": b["id"], "label": b["label"], "status": b.get("status", ""),
-        "detail": (f'{b.get("kind", "")} — {b.get("governor", "")}. '
-                   + (b.get("detail", "") + " " if b.get("detail") else "")
-                   + (f'Alerte : {b["alert"]}' if b.get("alert")
-                      else "Aucune alerte enregistrée.")),
-    } for b in data.get("bars", [])]
+    items = []
+    for b in data.get("bars", []):
+        if b.get("group") == "territoire":
+            detail = (f'{b.get("kind", "")} — {b.get("governor", "")}. '
+                      + (b.get("detail", "") + " " if b.get("detail") else "")
+                      + (f'Alerte : {b["alert"]}' if b.get("alert")
+                         else "Aucune alerte enregistrée.")
+                      + " Hauteur neutre : aucun indicateur rattaché.")
+        else:
+            detail = (f'{b.get("kind", "")} — valeur réelle : '
+                      f'{b.get("value")}. {b.get("detail", "")}')
+        items.append({"id": b["id"], "label": b["label"],
+                      "status": b.get("status", ""), "detail": detail})
+    activity = data.get("activity", {})
     if data.get("sufficient"):
-        intro = ("Territoires réels en prismes symboliques. "
-                 + data.get("height_note", ""))
+        intro = ("Territoires réels en prismes symboliques, activité "
+                 "réelle du site en prismes d'indicateur. ")
     else:
-        intro = ("Données encore insuffisantes, en toute honnêteté : seul "
-                 "l'emplacement « Capitale — à définir » est enregistré. "
-                 "La structure est prête ; chaque territoire ajouté "
-                 "apparaîtra ici en prisme. "
-                 + data.get("height_note", ""))
+        intro = ("Données encore insuffisantes pour les territoires, "
+                 "honnêteté : seul l'emplacement « Capitale — à définir » "
+                 "est enregistré ; l'indicateur d'activité ci-dessous "
+                 "reste, lui, fondé sur les compteurs réels du site. ")
+    intro += (data.get("activity_label", "") + " "
+              + data.get("height_note", ""))
+    if activity.get("personnel_actif") is not None:
+        intro += (f' Personnel actif total : '
+                  f'{activity["personnel_actif"]}.')
+    if activity.get("audit_30j") is None:
+        intro += (" Activité d'audit non affichée : permission "
+                  "audit.view requise.")
     truncated = data.get("truncated", 0)
     if truncated:
-        intro += (f" {truncated} territoire(s) supplémentaire(s) non "
+        intro += (f" {truncated} prisme(s) supplémentaire(s) non "
                   "affiché(s) pour borner la géométrie.")
     return (
-        _head("Carte territoriale en relief", "Les territoires en relief",
+        _head("Carte territoriale en relief",
+              "Les territoires et l'activité en relief",
               intro + " " + data.get("note", ""), notice, error)
         + _scene(
             "relief", data, items,
-            "Carte 3D en relief des territoires impériaux, prismes "
-            "symboliques à hauteur neutre. Équivalent texte complet "
-            "ci-dessous.",
+            "Relief 3D : territoires symboliques à hauteur neutre et "
+            "indicateur d'activité réelle des départements, des "
+            "décisions et de l'audit. Pas une géographie. Équivalent "
+            "texte complet ci-dessous.",
             "Clavier, canvas focalisé : flèches pour orbiter, + et − "
-            "pour zoomer, 0 pour recentrer. Rouge : alerte réelle "
-            "enregistrée ; or : capitale ; bleu : territoire sans alerte."))
+            "pour zoomer, 0 pour recentrer. Rouge : alerte réelle ; "
+            "or : capitale ou trésor ; vert : activité présente ; "
+            "gris : à retrouver ou à vérifier ; bleu : territoire ou "
+            "compteur sans alerte. La sélection déplace la caméra en "
+            "transition douce, instantanée si animations réduites."))
+
+
+def tour_page(user, csrf, data, notice="", error=""):
+    steps = data.get("steps", [])
+    items = [{
+        "id": step["id"],
+        "label": f'Étape {step.get("order", "?")} — {step["title"]}',
+        "status": step.get("status", ""), "detail": step.get("body", ""),
+        "href": step.get("href", ""),
+    } for step in steps]
+    controls = (
+        '<button type="button" data-v3d-tour-prev>Étape précédente</button>'
+        '<button type="button" data-v3d-tour-next>Étape suivante</button>'
+        f'<span class="v3d-tour-progress" data-v3d-tour-progress '
+        f'aria-live="polite">Étape 1 sur {len(steps)}</span>')
+    return (
+        _head("Visite guidée de l'Empire", "La visite guidée",
+              "Parcours scénarisé des vues 3D, fondé uniquement sur les "
+              "données réelles : règnes validés cités, départements "
+              "« à retrouver », capitale « à définir ». Avancez à votre "
+              "rythme avec les boutons ou la liste ; chaque étape "
+              "déplace la caméra et propose la vue 3D correspondante. "
+              + data.get("note", ""), notice, error)
+        + _scene(
+            "visite", data, items,
+            "Visite guidée 3D de l'Empire en étapes cliquables, de la "
+            "capitale à définir à la salle du trône. Équivalent texte "
+            "complet ci-dessous.",
+            "Aucun avancement automatique : vous gardez la main, "
+            "Votre Majesté. Transition de caméra douce entre étapes, "
+            "instantanée si votre système demande moins d'animations.",
+            extra_controls=controls))
+
+
+def data_page(user, csrf, data, notice="", error=""):
+    sections = data.get("sections", {})
+    items = [{
+        "id": b["id"], "label": b["label"], "status": b.get("status", ""),
+        "detail": (f'{b.get("kind", "")} — valeur réelle : '
+                   f'{b.get("value")}. {b.get("detail", "")}'),
+    } for b in data.get("bars", [])]
+    notes = []
+    economy = sections.get("economie", {})
+    if economy.get("empty"):
+        notes.append("Économie : aucun compte enregistré, aucune barre "
+                     "inventée.")
+    else:
+        notes.append(f'Économie : {economy.get("count", 0)} compte(s), '
+                     f'total affiché {economy.get("total")} (soldes '
+                     "réels, négatifs sous le plan).")
+    maintenance = sections.get("maintenance", {})
+    if not maintenance.get("available"):
+        notes.append("Maintenance non affichée : permission "
+                     "maintenance.view requise.")
+    elif maintenance.get("empty"):
+        notes.append("Maintenance : aucun équipement enregistré, état "
+                     "vide honnête.")
+    else:
+        notes.append(f'Maintenance : {maintenance.get("count", 0)} '
+                     f'équipement(s), hauteur = criticité réelle, '
+                     f'{maintenance.get("en_panne", 0)} en panne.')
+    activity = sections.get("activite", {})
+    if not activity.get("available"):
+        notes.append("Activité d'audit non affichée : permission "
+                     "audit.view requise.")
+    else:
+        notes.append(f'Activité : {activity.get("total", 0)} '
+                     "événement(s) d'audit sur 30 jours, jour par jour "
+                     "(zéros réels inclus).")
+    truncated = data.get("truncated", 0)
+    if truncated:
+        notes.append(f"{truncated} barre(s) non affichée(s) pour borner "
+                     "la géométrie.")
+    return (
+        _head("Données en 3D", "Économie, maintenance, activité",
+              " ".join(notes) + " " + data.get("note", ""), notice, error)
+        + _scene(
+            "donnees", data, items,
+            "Barres 3D des données réelles : soldes économie et trésor, "
+            "criticité des équipements de maintenance, événements "
+            "d'audit par jour. Équivalent texte complet ci-dessous.",
+            "Rangée arrière : économie ; rangée centrale : maintenance ; "
+            "rangée avant : activité d'audit. Cliquez une barre pour sa "
+            "valeur brute réelle ; la caméra transite en douceur, "
+            "instantanément si animations réduites."))
 
 
 def throne_page(user, csrf, data, notice="", error=""):
@@ -448,8 +591,10 @@ _JS3D = r"""
                p.current ? 3.6 : (p.size || 1.4),
                p.validated || p.current);
     });
-  } else if (scene === "relief") {
-    var bars = data.bars || [];
+  } else if (scene === "relief" || scene === "donnees") {
+    var bars = (data.bars || []).slice(0, 96);
+    var barColors = {alert: RED, negative: RED, capital: GOLD,
+      territory: BLUE, active: GREEN, unknown: GREY, idle: shade(BLUE, 0.55)};
     var extent = 1;
     bars.forEach(function (bar) {
       extent = Math.max(extent, Math.abs(bar.x), Math.abs(bar.z));
@@ -457,16 +602,39 @@ _JS3D = r"""
     var e = extent + 1;
     line([-e,0,-e],[e,0,-e],shade(BLUE,0.6)); line([e,0,-e],[e,0,e],shade(BLUE,0.6));
     line([e,0,e],[-e,0,e],shade(BLUE,0.6)); line([-e,0,e],[-e,0,-e],shade(BLUE,0.6));
+    // Plan de référence (soldes négatifs sous le plan).
+    line([-e,0,0],[e,0,0], shade(PALE, 0.5));
     bars.forEach(function (bar) {
-      var isCapital = bar.label.toLowerCase().indexOf("capitale") === 0;
-      var col = bar.alerting ? RED : isCapital ? GOLD : BLUE;
-      var top = box(bar.x, 0, bar.z, 0.85, bar.height, 0.85, col);
-      addPoint(bar.id, bar.label,
-        bar.kind + " — " + bar.governor + ". " + (bar.detail || "") +
-        (bar.alert ? " Alerte : " + bar.alert
-                   : " Aucune alerte enregistrée.") +
-        " Hauteur neutre symbolique, position symbolique.",
-        bar.status, top, PALE, 1.6, bars.length <= 24);
+      var col = barColors[bar.color_key] ||
+        (bar.alerting ? RED : BLUE);
+      var baseY = bar.y || 0;
+      var top = box(bar.x, baseY, bar.z,
+                    scene === "donnees" ? 0.55 : 0.85,
+                    bar.height, scene === "donnees" ? 0.55 : 0.85, col);
+      var detail = bar.kind + ". " + (bar.detail || "");
+      if (bar.value !== null && bar.value !== undefined) {
+        detail += " Valeur réelle : " + bar.value + ".";
+      }
+      if (bar.group === "territoire") {
+        detail += " Hauteur neutre, position symbolique : indicateur" +
+          " d'activité, pas une géographie.";
+      }
+      addPoint(bar.id, bar.label, detail, bar.status,
+               [top[0], baseY < 0 ? baseY : top[1], top[2]],
+               PALE, 1.6, bars.length <= 24);
+    });
+  } else if (scene === "visite") {
+    var steps = (data.steps || []).slice(0, 12), prevStep = null;
+    steps.forEach(function (step, idx) {
+      if (prevStep) {
+        line(prevStep, [step.x, step.y, step.z], shade(GOLD, 0.7));
+      }
+      prevStep = [step.x, step.y, step.z];
+      box(step.x, step.y - 0.55, step.z, 0.5, 0.55, 0.5,
+          idx === steps.length - 1 ? GOLD : shade(BLUE, 0.8));
+      addPoint(step.id, "Étape " + step.order + " — " + step.title,
+               step.body, step.status, [step.x, step.y, step.z],
+               idx === 0 ? PALE : GOLD, 2.6, true);
     });
   } else if (scene === "trone") {
     var gx, gz;
@@ -503,23 +671,102 @@ _JS3D = r"""
     });
   }
 
+  // ---- budget de sommets : dégradation gracieuse par troncature
+  var MAX_VERTICES = 8192;
+  if (tris.length / 6 > MAX_VERTICES) {
+    tris = tris.slice(0, MAX_VERTICES * 6);
+  }
+  if (lines.length / 6 + tris.length / 6 > MAX_VERTICES) {
+    lines = lines.slice(0, Math.max(0, MAX_VERTICES - tris.length / 6) * 6);
+  }
+  if (points.length > 256) { points = points.slice(0, 256); }
+
   // ---- état caméra
   var throne = scene === "trone";
-  var rotX = scene === "relief" ? 0.65 : 0.25, rotY = 0.6;
-  var dist = scene === "regnes" ? 6.4 : scene === "relief" ? 7.0 : 4.6;
+  var rotX = (scene === "relief" || scene === "donnees") ? 0.65 : 0.25;
+  var rotY = 0.6;
+  var dist = scene === "regnes" ? 6.4 :
+             (scene === "relief" || scene === "donnees") ? 8.2 : 4.6;
   var cam = {x: 0, y: 0.2, z: 6.5, yaw: 0, pitch: -0.05};
   var home = {rotX: rotX, rotY: rotY, dist: dist};
   var autoRotate = !reduced && !throne;
   var userPaused = false, visible = true, raf = null, selected = null;
+  var transition = null;
+  function easeInOut(t) { return t < 0.5 ? 2*t*t : 1 - Math.pow(-2*t+2, 2)/2; }
+  function angleLerp(from, to, t) {
+    var delta = Math.atan2(Math.sin(to - from), Math.cos(to - from));
+    return from + delta * t;
+  }
+  // Interpolation caméra entre vues/étapes ; instantanée si
+  // prefers-reduced-motion, annulée par toute interaction directe.
+  function animateCameraTo(target) {
+    if (reduced) {
+      if (target.rotX !== undefined) { rotX = target.rotX; }
+      if (target.rotY !== undefined) { rotY = target.rotY; }
+      if (target.dist !== undefined) { dist = target.dist; }
+      if (target.yaw !== undefined) { cam.yaw = target.yaw; }
+      if (target.pitch !== undefined) { cam.pitch = target.pitch; }
+      transition = null; drawOnce(); return;
+    }
+    transition = {
+      start: null, duration: 650,
+      from: {rotX: rotX, rotY: rotY, dist: dist,
+             yaw: cam.yaw, pitch: cam.pitch},
+      to: {rotX: target.rotX !== undefined ? target.rotX : rotX,
+           rotY: target.rotY !== undefined ? target.rotY : rotY,
+           dist: target.dist !== undefined ? target.dist : dist,
+           yaw: target.yaw !== undefined ? target.yaw : cam.yaw,
+           pitch: target.pitch !== undefined ? target.pitch : cam.pitch}
+    };
+    schedule();
+  }
+  function stepTransition(now) {
+    if (!transition) { return false; }
+    if (transition.start === null) { transition.start = now; }
+    var t = Math.min(1, (now - transition.start) / transition.duration);
+    var e = easeInOut(t), f = transition.from, to = transition.to;
+    rotX = f.rotX + (to.rotX - f.rotX) * e;
+    rotY = angleLerp(f.rotY, to.rotY, e);
+    dist = f.dist + (to.dist - f.dist) * e;
+    cam.yaw = angleLerp(f.yaw, to.yaw, e);
+    cam.pitch = f.pitch + (to.pitch - f.pitch) * e;
+    if (t >= 1) { transition = null; }
+    return transition !== null;
+  }
+  function cancelTransition() { transition = null; }
+  function framePoint(p) {
+    if (throne) {
+      animateCameraTo({
+        yaw: Math.atan2(-(p.x - cam.x), -(p.z - cam.z)),
+        pitch: Math.max(-0.6, Math.min(0.6, (p.y - cam.y) * 0.12))});
+    } else if (scene !== "globe") {
+      animateCameraTo({
+        rotY: Math.atan2(-p.x, Math.max(0.6, p.z + 2.2)),
+        rotX: Math.max(0.15, Math.min(0.85, 0.45 - p.y * 0.05)),
+        dist: Math.max(4.2, Math.min(8.2, home.dist))});
+    } else {
+      animateCameraTo({rotY: Math.atan2(-p.x, p.z),
+                       rotX: Math.max(-1.1, Math.min(1.1, Math.asin(
+                         Math.max(-1, Math.min(1, p.y)))) )});
+    }
+  }
 
   function select(id) {
     var found = null;
     points.forEach(function (p) { if (p.id === id) { found = p; } });
     if (!found) { return; }
     selected = found;
+    if (scene === "visite" && tourProgress) {
+      tourIndex = points.indexOf(found);
+      tourProgress.textContent = "Étape " + (tourIndex + 1) +
+        " sur " + points.length;
+      if (tourPrev) { tourPrev.disabled = tourIndex === 0; }
+      if (tourNext) { tourNext.disabled = tourIndex === points.length - 1; }
+    }
     panelTitle.textContent = found.label;
     panelStatus.textContent = found.status || "";
     panelDetail.textContent = found.detail || "";
+    framePoint(found);
     drawOnce();
   }
   section.querySelectorAll("[data-v3d-select]").forEach(function (btn) {
@@ -527,6 +774,37 @@ _JS3D = r"""
       select(btn.getAttribute("data-v3d-select"));
     });
   });
+  var tourPrev = section.querySelector("[data-v3d-tour-prev]");
+  var tourNext = section.querySelector("[data-v3d-tour-next]");
+  var tourProgress = section.querySelector("[data-v3d-tour-progress]");
+  var tourIndex = 0;
+  function goToStep(index) {
+    if (!points.length) { return; }
+    tourIndex = Math.max(0, Math.min(points.length - 1, index));
+    if (tourProgress) {
+      tourProgress.textContent = "Étape " + (tourIndex + 1) +
+        " sur " + points.length;
+    }
+    if (tourPrev) { tourPrev.disabled = tourIndex === 0; }
+    if (tourNext) { tourNext.disabled = tourIndex === points.length - 1; }
+    select(points[tourIndex].id);
+  }
+  if (tourPrev) {
+    tourPrev.addEventListener("click", function () {
+      goToStep(tourIndex - 1);
+    });
+  }
+  if (tourNext) {
+    tourNext.addEventListener("click", function () {
+      goToStep(tourIndex + 1);
+    });
+  }
+  if (tourProgress && points.length) {
+    // Pas de sélection initiale : le panneau invite à commencer, et
+    // aucun dessin n'a lieu avant l'initialisation WebGL/repli.
+    tourProgress.textContent = "Étape 1 sur " + points.length;
+    if (tourPrev) { tourPrev.disabled = true; }
+  }
   var pauseBtn = section.querySelector("[data-v3d-pause]");
   if (pauseBtn) {
     if (reduced) {
@@ -545,8 +823,9 @@ _JS3D = r"""
   var resetBtn = section.querySelector("[data-v3d-reset]");
   if (resetBtn) {
     resetBtn.addEventListener("click", function () {
-      rotX = home.rotX; rotY = home.rotY; dist = home.dist;
-      cam = {x: 0, y: 0.2, z: 6.5, yaw: 0, pitch: -0.05};
+      cam.x = 0; cam.y = 0.2; cam.z = 6.5;
+      animateCameraTo({rotX: home.rotX, rotY: home.rotY,
+                       dist: home.dist, yaw: 0, pitch: -0.05});
       drawOnce();
     });
   }
@@ -766,12 +1045,15 @@ _JS3D = r"""
     drawOnce();
   }
   function drawOnce() { if (glOk) { drawGL(); } else { draw2D(); } }
-  function loop() {
+  function loop(now) {
     raf = null;
     if (!visible || document.hidden) { return; }
-    if (autoRotate && !userPaused) { rotY += 0.0035; }
+    var transitioning = stepTransition(now || 0);
+    if (autoRotate && !userPaused && !transitioning) { rotY += 0.0035; }
     drawOnce();
-    if (autoRotate && !userPaused) { raf = requestAnimationFrame(loop); }
+    if (transitioning || (autoRotate && !userPaused)) {
+      raf = requestAnimationFrame(loop);
+    }
   }
   function schedule() {
     if (raf === null && visible && !document.hidden) {
@@ -791,7 +1073,16 @@ _JS3D = r"""
 
   // ---- interactions : glisser, molette, pincement, clic de sélection
   var pointers = {}, dragMoved = 0, lastX = 0, lastY = 0, pinchDist = 0;
+  canvas.addEventListener("webglcontextlost", function (ev) {
+    ev.preventDefault();
+    glOk = false;
+    fallback.hidden = false;
+    fallback.textContent = "WebGL n'est pas disponible (contexte " +
+      "perdu) : repli 2D/texte — la liste complète ci-dessous " +
+      "contient exactement les mêmes informations.";
+  });
   canvas.addEventListener("pointerdown", function (ev) {
+    cancelTransition();
     pointers[ev.pointerId] = {x: ev.clientX, y: ev.clientY};
     lastX = ev.clientX; lastY = ev.clientY; dragMoved = 0;
     canvas.setPointerCapture(ev.pointerId);
@@ -851,6 +1142,7 @@ _JS3D = r"""
     delete pointers[ev.pointerId]; pinchDist = 0;
   });
   canvas.addEventListener("wheel", function (ev) {
+    cancelTransition();
     if (throne) { return; }
     ev.preventDefault();
     dist = Math.max(2.2, Math.min(10,
@@ -858,6 +1150,7 @@ _JS3D = r"""
     drawOnce();
   }, {passive: false});
   canvas.addEventListener("keydown", function (ev) {
+    cancelTransition();
     var key = ev.key;
     if (throne) {
       var k = key.toLowerCase();

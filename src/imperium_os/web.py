@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (__version__, guide, views, views25, views_security, web3d,
-               web30, web50, web55, web60, web65)
+               web30, web50, web55, web60, web65, web70)
 from .security_audit import run_security_audit
 from .empire30 import V3Service
 from .empire50 import V5Service
@@ -24,7 +24,8 @@ from .modules import (ARCHIVE_CATEGORIES, DEPARTMENT_STATUSES,
                       PERSONNEL_STATUSES, RANKS, STATUSES, EmpireService)
 from .hardening60 import (host_allowed, parse_content_length,
                           safe_disposition_filename)
-from .security import new_token, security_headers, tokens_match
+from .security import (apply_csp_nonce, new_csp_nonce, new_token,
+                       security_headers, tokens_match)
 
 SESSION_COOKIE = "imperium_session"
 VAULT_COOKIE = "imperium_vault"
@@ -159,6 +160,9 @@ class Application:
         _migrate_v8(self.db)  # schéma v8 (tables v60_*), sans perte
         web65.register(self)  # schéma v9 additif (tables v65_*), sans perte
         web3d.register(self)
+        web70.register(self)  # schéma v10 additif (tables v70_*)
+        from .empire70 import build_scheduler as _build_scheduler
+        self.scheduler = _build_scheduler(self.db)
         self.db_path = db_path
 
 
@@ -190,20 +194,32 @@ def make_handler(app: Application):
             token = self.cookies().get(CSRF_COOKIE, "")
             return (token, False) if token else (new_token(), True)
 
+        def handle_one_request(self):
+            # V7 (défaut corrigé) : l'instance Handler vit le temps de
+            # la connexion keep-alive, pas d'une requête. Sans cette
+            # réinitialisation, _security_headers_sent survivait d'une
+            # requête à l'autre et seule la première réponse de la
+            # connexion portait CSP et en-têtes de sécurité.
+            self._security_headers_sent = set()
+            self._csp_nonce = None
+            super().handle_one_request()
+
         def _security_headers(self):
-            # V6.5 : en-têtes resserrés au maximum compatible avec le
-            # JS/CSS inline existant (voir security.security_headers :
-            # CSP sans source externe, object/frame/base/form
-            # verrouillés, COOP/COEP/CORP, Permissions-Policy fermée,
-            # no-store ; HSTS uniquement sous TLS réel). Émis sur
-            # HTML, JSON, redirections, erreurs, santé, téléchargements
-            # et flux — tous les chemins passent par ici.
+            # V6.5/V7 : en-têtes resserrés (voir
+            # security.security_headers : CSP à nonce par réponse
+            # pour le HTML, script/style à 'none' sinon, aucune
+            # source externe, object/frame/base/form verrouillés,
+            # COOP/COEP/CORP, Permissions-Policy fermée, no-store ;
+            # HSTS uniquement sous TLS réel). Émis sur HTML, JSON,
+            # redirections, erreurs, santé, téléchargements et
+            # flux — tous les chemins passent par ici.
             is_tls = type(getattr(self, "connection", None)).__name__ \
                 == "SSLSocket"
             sent = getattr(self, "_security_headers_sent", None)
             if sent is None:
                 sent = self._security_headers_sent = set()
-            for name, value in security_headers(is_tls).items():
+            nonce = getattr(self, "_csp_nonce", None)
+            for name, value in security_headers(is_tls, nonce).items():
                 if name in sent:
                     continue  # jamais de doublon (ex. Cache-Control flux)
                 sent.add(name)
@@ -226,6 +242,13 @@ def make_handler(app: Application):
             return data, False
 
         def send_html(self, body: str, status=HTTPStatus.OK, extra_cookies=()):
+            # V7 : nonce CSP par réponse, injecté dans chaque
+            # <script>/<style> émis par le serveur (toutes les vues,
+            # présentes et futures, passent par ici ou par page()).
+            # Invariant : le contenu utilisateur est toujours échappé
+            # en amont (voir security.apply_csp_nonce).
+            self._csp_nonce = new_csp_nonce()
+            body = apply_csp_nonce(body, self._csp_nonce)
             data, gzipped = self._maybe_gzip(body.encode("utf-8"))
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1164,6 +1187,8 @@ def make_handler(app: Application):
                     cookies=cookies)
             if web65.handle_get(app, self, user, csrf, path, query, cookies):
                 return
+            if web70.handle_get(app, self, user, csrf, path, query, cookies):
+                return
             if web3d.handle_get(app, self, user, csrf, path, query, cookies):
                 return
             if web30.handle_get(app, self, user, csrf, path, query, cookies):
@@ -1252,6 +1277,8 @@ def make_handler(app: Application):
                 if web60.handle_post(app, self, user, csrf, path, form, files):
                     return
                 if web65.handle_post(app, self, user, csrf, path, form, files):
+                    return
+                if web70.handle_post(app, self, user, csrf, path, form, files):
                     return
                 return self.not_found(user, csrf)
             form = self.form()
@@ -1895,6 +1922,8 @@ def make_handler(app: Application):
             if web60.handle_post(app, self, user, csrf, path, form):
                 return
             if web65.handle_post(app, self, user, csrf, path, form):
+                return
+            if web70.handle_post(app, self, user, csrf, path, form):
                 return
             return self.not_found(user, csrf)
 

@@ -44,8 +44,8 @@ def _topic(topic_id, category, title, route, keywords, summary, steps,
 
 
 # ---------------------------------------------------------------- sujets
-# Routes vérifiées dans web.py / web30.py (views30.PAGES) / web50.py
-# (GET_ROUTES) / web55.py (GET_ROUTES). Ne rien ajouter ici qui ne soit
+# Routes vérifiées dans web.py (/aide, /securite) / web30.py
+# (views30.PAGES) / web50.py / web55.py / web65.py / web3d.py. Ne rien ajouter ici qui ne soit
 # pas branché dans un de ces fichiers.
 TOPICS = (
     _topic(
@@ -516,6 +516,163 @@ TOPICS = (
         ("Marquez un sujet en favori pour le retrouver vite.",
          "Pour un pas à pas complet, restez sur /aide et cherchez "
          "par mot-clé.")),
+    _topic(
+        "v65-suggestions-resume", "V6.5",
+        "Suggestions de 7874 et résumés extractifs", "/v65/suggestions",
+        "suggestion 7874 recommandation résumé extractif sans ia "
+        "priorité échéance retard",
+        "7874 propose des actions à partir de vos données réelles "
+        "(échéances, retards, éléments en attente), chaque suggestion "
+        "sourcée et filtrée par vos permissions. Le résumé extractif "
+        "(/v65/resume) reprend des phrases mot pour mot, étiqueté "
+        "« sans IA » : ce n'est pas un texte inventé par un modèle.",
+        ("Ouvrez Suggestions de 7874 : chaque carte dit pourquoi elle "
+         "est proposée et d'où vient l'information (source et date).",
+         "Cliquez la carte pour aller traiter l'élément dans son "
+         "module ; la suggestion ne modifie rien toute seule.",
+         "Résumé extractif : choisissez un élément, lisez les "
+         "phrases extraites telles quelles.",
+         "Centre V6.5 (/v65) : porte d'entrée, tableau par rôle "
+         "(/v65/tableau), bureau de l'Empereur (/v65/bureau) et "
+         "présentation plein écran (/v65/presentation, flèches et "
+         "Espace pour naviguer, Échap pour sortir)."),
+        "Une suggestion est un conseil calculé, pas un ordre ni un "
+        "fait nouveau : vérifiez la source avant d'agir."),
+    _topic(
+        "v65-recherche-semantique", "V6.5",
+        "Recherche sémantique locale et son repli", "/v65/recherche",
+        "recherche sémantique sens signification embedding ollama "
+        "nomic repli lexical mot clé",
+        "Chercher par le sens plutôt que par les mots exacts : les "
+        "textes sont transformés en vecteurs par un modèle "
+        "d'embeddings Ollama local (loopback uniquement), le "
+        "confidentiel est exclu avant tout envoi au modèle.",
+        ("Installez le modèle d'embeddings une fois : "
+         "« ollama pull nomic-embed-text » (dans un terminal, ou via "
+         "Diagnostic et machine).",
+         "Cherchez une idée en phrase simple, par exemple "
+         "« machine en panne » : les résultats proches par le sens "
+         "remontent, même sans les mêmes mots.",
+         "Lisez l'étiquette du mode : « sémantique » si le modèle a "
+         "répondu, « repli lexical » sinon."),
+        "Sans Ollama ou sans le modèle nomic-embed-text, la "
+        "recherche retombe en repli lexical (mots-clés) et le dit "
+        "clairement : résultats corrects mais moins fins, jamais "
+        "présentés comme sémantiques."),
+    _topic(
+        "v65-recurrences-rappels", "V6.5",
+        "Récurrences et rappels intelligents", "/v65/recurrences",
+        "récurrence répéter chaque semaine mensuel rappel alerte "
+        "échéance génération automatique",
+        "Des règles qui créent vos tâches, maintenances ou rapports "
+        "répétitifs à la bonne date, sans doublon ; et des rappels "
+        "regroupés sur ce qui arrive à échéance.",
+        ("Créez une règle : quoi créer (tâche, intervention de "
+         "maintenance, rapport), à quelle fréquence, à partir de "
+         "quand.",
+         "Cliquez « Générer les occurrences dues » : seules les "
+         "occurrences manquantes sont créées, relancer ne duplique "
+         "rien (idempotence).",
+         "Rappels intelligents (/v65/rappels) : lisez les groupes "
+         "(en retard, aujourd'hui, bientôt), envoyez les rappels "
+         "en notifications si vous le souhaitez ; un même rappel "
+         "n'est pas renvoyé en double."),
+        "Génération manuelle assumée : aucun ordonnanceur de fond "
+        "ne tourne quand le site est fermé. Pensez à générer après "
+        "une absence."),
+    _topic(
+        "empire-3d", "Empire 3D",
+        "Empire en 3D : globe, hiérarchie, règnes, trône", "/3d",
+        "3d globe hiérarchie règne hélice relief carte trône webgl "
+        "visualisation",
+        "L'Empire en trois dimensions, en lecture seule : globe "
+        "(/3d/globe), hiérarchie navigable (/3d/hierarchie), les "
+        "150 règnes en hélice (/3d/regnes), carte en relief "
+        "(/3d/relief) et salle du trône (/3d/trone), depuis vos "
+        "données réelles.",
+        ("Ouvrez /3d et choisissez une scène ; glissez pour "
+         "tourner, molette ou pincement pour zoomer, clavier "
+         "accepté sur le canevas.",
+         "Les marqueurs du globe sont symboliques et étiquetés : "
+         "la capitale reste « à définir », aucun lieu réel n'est "
+         "inventé.",
+         "Sans WebGL (vieux navigateur, accélération coupée), un "
+         "repli 2D et une alternative texte complète affichent les "
+         "mêmes informations.",
+         "Si votre système demande un mouvement réduit "
+         "(prefers-reduced-motion), les animations 3D sont calmées "
+         "automatiquement."),
+        "La carte en relief affiche une hauteur neutre étiquetée "
+        "tant qu'aucun indicateur réel ne l'alimente. La 3D ne "
+        "modifie rien : c'est une vitrine, pas un registre."),
+    _topic(
+        "audit-securite", "Sécurité",
+        "Audit de sécurité intégré (score honnête)", "/securite",
+        "audit sécurité score posture contrôle vérification "
+        "sauvegarde chiffrée anomalie mot de passe politique",
+        "Le bilan de sécurité de votre installation, réservé à "
+        "l'EMPEREUR : 19 contrôles réels (2FA, sauvegardes, HTTPS, "
+        "exposition réseau, clés API, coffre, anomalies…), un score "
+        "calculé et, pour chaque constat, sa gravité et son remède "
+        "en français.",
+        ("Ouvrez Sécurité (/securite) et lisez d'abord les "
+         "constats graves : chacun donne le remède concret et le "
+         "module où l'appliquer.",
+         "« Non vérifié » veut dire que le contrôle n'a pas pu "
+         "être mesuré dans ce contexte : ce n'est jamais affiché "
+         "en vert.",
+         "La sauvegarde chiffrée y est proposée en premier : "
+         "c'est la copie à emporter hors de la machine (mot de "
+         "passe perdu = sauvegarde perdue).",
+         "Revenez après vos corrections : le score remonte "
+         "seulement si les contrôles passent réellement."),
+        "Audit de posture interne, pas un pentest externe "
+        "indépendant. Un score de 100 ne rend pas une machine "
+        "compromise sûre : il dit que les réglages connus sont bons."),
+    _topic(
+        "themes-accessibilite", "Quotidien",
+        "Thèmes saisonniers et accessibilité", "/account",
+        "thème saisonnier solstice anniversaire règne contraste "
+        "accessibilité aaa focus clavier tactile mouvement réduit "
+        "couleurs forcées",
+        "Six thèmes au choix dans Mon compte : noir et or, "
+        "pourpre, OVERDRIVE, clair, et deux saisonniers — Solstice "
+        "(bleu nuit et glace) et Anniversaire du règne (bordeaux "
+        "et champagne). Sélection toujours manuelle : aucun thème "
+        "ne s'active tout seul à une date.",
+        ("Mon compte, section Thème : choisissez, enregistrez. "
+         "Revenez à votre thème habituel quand vous voulez, rien "
+         "n'est imposé par le calendrier.",
+         "Le texte normal des six thèmes vise le contraste AAA "
+         "(7:1), mesuré par calcul ; les cibles tactiles font au "
+         "moins 44 px et le focus clavier est renforcé.",
+         "Mouvement réduit et couleurs forcées de Windows sont "
+         "respectés automatiquement ; l'ordre de tabulation suit "
+         "l'ordre de lecture, sans piège."),
+        "Le thème personnalisé V5.5 (/v55/theme) reste imposé en "
+        "AA seulement (4,5:1) : il peut donc être moins contrasté "
+        "que les thèmes intégrés. Les dégradés et la 3D ne sont "
+        "pas mesurables au même niveau."),
+    _topic(
+        "ecran-mural-kiosque", "V5",
+        "Écran mural et mode kiosque", "/wall",
+        "écran mural kiosque wall plein écran horloge affichage "
+        "rotation panneaux alerte",
+        "L'affichage grand format en lecture seule : horloge, date, "
+        "indicateurs (tâches ouvertes, maintenances en retard, "
+        "décisions, objectifs) et objectifs en cours. Idéal sur un "
+        "écran secondaire ou une télévision du bureau.",
+        ("Ouvrez Écran mural (/wall), puis « Plein écran » : la "
+         "barre latérale disparaît, l'horloge et les panneaux "
+         "restent, mis en avant à tour de rôle.",
+         "La page se recharge seule toutes les 5 minutes pour "
+         "rester à jour ; Échap sort du plein écran.",
+         "L'accès suit la permission wall.view de chaque compte : "
+         "un compte sans cette permission ne voit pas l'écran."),
+        "Rotation visuelle des panneaux seulement : il n'y a pas "
+        "encore de rotation de pages ni d'alerte sonore sur seuil "
+        "(proposé, non livré). Ne laissez pas un écran mural "
+        "connecté sans surveillance dans un lieu public."),
     _topic(
         "depannage-express", "Dépannage", "Dépannage express",
         "/system30",

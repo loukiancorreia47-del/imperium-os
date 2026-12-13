@@ -94,3 +94,44 @@ prouvée par un test ; les limites sont écrites, pas maquillées.
 - Liste de mots de passe triviaux locale, sans corpus de fuites.
 - Détection hors horaires en UTC, sans fuseau utilisateur connu.
 - Audit de posture interne, pas un pentest externe indépendant.
+
+## V7 — nonce CSP, scellement TOTP, revue adversariale
+
+- **CSP à nonce par réponse** : `send_html` (web.py) génère un nonce
+  aléatoire 192 bits par réponse, l'injecte dans chaque
+  `<script>`/`<style>` émis par le serveur
+  (`security.apply_csp_nonce`) et émet
+  `script-src 'nonce-…' 'strict-dynamic'`, `script-src-attr 'none'`
+  (les 2 derniers `onclick` remplacés par `addEventListener`),
+  `style-src-elem 'nonce-…'`. Réponses non-HTML : script/style à
+  `'none'`. Le mécanisme couvre globalement toutes les vues servies
+  via `send_html`/`page`, présentes et futures. Invariant : le
+  contenu utilisateur est toujours échappé en amont (`esc()`,
+  Markdown sûr, JSON 3D `\u003c`) — une balise littérale est donc
+  toujours émise par le serveur. Reste assumé :
+  `style-src-attr 'unsafe-inline'` (attributs `style="…"` des vues ;
+  ni nonce ni hash ne s'y appliquent, refonte en classes CSS
+  nécessaire ; risque limité au style). Navigateurs pré-CSP3 sans
+  `style-src-attr` : les attributs de style sont bloqués
+  (dégradation visuelle, pas fonctionnelle).
+- **Défaut corrigé (keep-alive)** : l'instance Handler vit le temps
+  de la connexion ; sans réinitialisation par requête, seule la
+  première réponse d'une connexion persistante portait CSP et
+  en-têtes de sécurité. Corrigé par `handle_one_request`.
+- **Secrets TOTP scellés** par la clé machine, séparation de domaine
+  par compte ; migration douce des valeurs héritées en clair à la
+  première vérification réussie (connexion, confirmation,
+  double validation mode siège). Restaurer la base sans
+  `.imperium-machine-key` rend les secrets illisibles : codes de
+  secours ou réinitialisation par l'EMPEREUR.
+- **Bornes anti-DoS V6.5** : recherches sémantiques simultanées
+  plafonnées (2, repli lexical étiqueté au-delà) ; génération de
+  récurrences plafonnée par appel (500 créations / 5 000 tentatives,
+  idempotente, relancer pour continuer).
+- **Non fait, documenté** : fichiers gérés `v55_files` toujours en
+  clair dans SQLite (scellement faisable mais touche
+  dépôt/téléchargement/export/import et quota/taille/empreinte :
+  chantier dédié). Notes/inbox/documents/chat inchangés (voir §5).
+- Tests : `tests/test_security_v7.py` (nonce unitaire + HTTP réel
+  multi-pages sur une même connexion, syntaxe JS vérifiée par
+  `node --check` si disponible, scellement/migration TOTP, bornes).

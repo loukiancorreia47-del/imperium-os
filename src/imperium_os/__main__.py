@@ -188,11 +188,23 @@ def main() -> None:
     import threading
     threading.Thread(target=_integrity_in_background,
                      name="imperium-integrite", daemon=True).start()
+    scheduler = getattr(server.app, "scheduler", None)
+    if scheduler is not None:
+        try:
+            scheduler.start()
+            print("Ordonnanceur V7 actif (récurrences, rappels, rapports).")
+        except Exception as exc:  # jamais bloquant pour le service web
+            print(f"Ordonnanceur non démarré : {exc}", file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nArrêt d'IMPERIUM OS. Les archives sont en sécurité.")
     finally:
+        if scheduler is not None:
+            try:
+                scheduler.stop()
+            except Exception:
+                pass
         server.server_close()
 
 

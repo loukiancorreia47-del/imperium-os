@@ -451,29 +451,81 @@ def vault_decrypt(keys: tuple[bytes, bytes], nonce_b64: str,
         return None
 
 
-# -- En-têtes de sécurité HTTP (V6.5) ----------------------------------------
+# -- En-têtes de sécurité HTTP (V6.5, nonce CSP V7) --------------------------
 #
-# Maximum compatible avec l'existant : le site utilise du JS/CSS inline
-# partout (intro, chat, palette, thèmes) et deux gestionnaires onclick
-# inline, donc 'unsafe-inline' reste nécessaire pour script/style.
-# Un nonce par requête exigerait de toucher chaque vue (toutes les
-# balises <script>/<style> et attributs style=) : chantier documenté
-# comme limite, pas un faux vert. Tout le reste est resserré :
-# aucune source externe, object/frame/base/form verrouillés, COOP/COEP/
-# CORP same-origin (aucune ressource cross-origin n'existe), politique
-# de permissions fermée sauf microphone/plein écran/WebAuthn (self),
-# HSTS + upgrade-insecure-requests uniquement sous TLS réel (en HTTP
-# loopback, HSTS serait ignoré et upgrade casserait l'accès local).
+# V7 : 'unsafe-inline' est éliminé pour les scripts et les éléments
+# <style>. Toutes les pages HTML passent par Handler.send_html
+# (web.py), qui génère un nonce aléatoire par réponse
+# (new_csp_nonce), l'injecte dans chaque balise <script>/<style>
+# émise par le serveur (apply_csp_nonce) et émet la CSP assortie :
+# script-src 'nonce-…' 'strict-dynamic', script-src-attr 'none'
+# (les deux derniers onclick inline ont été remplacés par des
+# addEventListener), style-src-elem 'nonce-…'. Le mécanisme couvre
+# donc globalement toutes les vues présentes et futures servies via
+# send_html/page, sans toucher chaque vue.
+#
+# Invariant de sûreté de l'injection : tout contenu utilisateur est
+# échappé avant insertion (esc() partout, Markdown sûr qui échappe le
+# HTML brut, JSON 3D en \u003c) ; une balise <script>/<style> littérale
+# dans le corps est donc toujours émise par le serveur, jamais par
+# les données. Si une vue future insérait du HTML utilisateur brut,
+# elle créerait un XSS que le nonce autoriserait : ne jamais le faire.
+#
+# Reste assumé : style-src-attr 'unsafe-inline'. Les attributs
+# style="…" sont émis par ~300 endroits des vues (largeurs de barres,
+# thèmes, positions) ; ni nonce ni hash CSP ne s'appliquent aux
+# attributs de style, seule une refonte en classes CSS les retirerait.
+# Le risque résiduel est limité (injection de style, pas de script :
+# script-src-attr est à 'none'). Les mutations CSSOM par le JS de la
+# page (el.style.width = …) ne sont pas concernées par CSP.
+#
+# Réponses non-HTML (JSON, flux, téléchargements, redirections,
+# erreurs sans script) : aucun nonce, script/style à 'none'.
+# Tout le reste est resserré : aucune source externe,
+# object/frame/base/form verrouillés, COOP/COEP/CORP same-origin,
+# politique de permissions fermée sauf microphone/plein écran/
+# WebAuthn (self), HSTS + upgrade-insecure-requests uniquement sous
+# TLS réel (en HTTP loopback, HSTS serait ignoré et upgrade
+# casserait l'accès local).
 
-def content_security_policy(is_tls: bool = False) -> str:
+def new_csp_nonce() -> str:
+    """Nonce CSP par réponse : 192 bits aléatoires (secrets)."""
+    return secrets.token_urlsafe(24)
+
+
+_CSP_TAG_RE = re.compile(r"<(script|style)\b([^>]*)>", re.IGNORECASE)
+
+
+def apply_csp_nonce(html_text: str, nonce: str) -> str:
+    """Injecte nonce="…" dans chaque <script>/<style> du document.
+
+    Une balise portant déjà un attribut nonce est laissée telle
+    quelle. Le contenu échappé (&lt;script&gt;) n'est jamais touché.
+    """
+    def inject(match):
+        tag, attrs = match.group(1), match.group(2)
+        if re.search(r"\bnonce\s*=", attrs, re.IGNORECASE):
+            return match.group(0)
+        return f'<{tag} nonce="{nonce}"{attrs}>'
+    return _CSP_TAG_RE.sub(inject, html_text)
+
+
+def content_security_policy(is_tls: bool = False,
+                            nonce: str | None = None) -> str:
+    if nonce:
+        script = f"'nonce-{nonce}' 'strict-dynamic'"
+        style_elem = f"'nonce-{nonce}'"
+        style_attr = "'unsafe-inline'"  # reste documenté ci-dessus
+    else:
+        script = style_elem = style_attr = "'none'"
     directives = [
         "default-src 'none'",
-        "script-src 'unsafe-inline'",
-        "script-src-elem 'unsafe-inline'",
-        "script-src-attr 'unsafe-inline'",
-        "style-src 'unsafe-inline'",
-        "style-src-elem 'unsafe-inline'",
-        "style-src-attr 'unsafe-inline'",
+        f"script-src {script}",
+        f"script-src-elem {script}",
+        "script-src-attr 'none'",
+        f"style-src {style_elem}",
+        f"style-src-elem {style_elem}",
+        f"style-src-attr {style_attr}",
         "img-src 'self' data:",
         "font-src 'self' data:",
         "media-src 'self' data:",
@@ -491,10 +543,14 @@ def content_security_policy(is_tls: bool = False) -> str:
     return "; ".join(directives)
 
 
-def security_headers(is_tls: bool = False) -> dict:
-    """En-têtes émis sur les réponses HTML/JSON/redirections/erreurs."""
+def security_headers(is_tls: bool = False,
+                     nonce: str | None = None) -> dict:
+    """En-têtes émis sur les réponses HTML/JSON/redirections/erreurs.
+
+    ``nonce`` : nonce CSP de la réponse HTML (voir send_html) ;
+    None pour les réponses sans script/style inline."""
     headers = {
-        "Content-Security-Policy": content_security_policy(is_tls),
+        "Content-Security-Policy": content_security_policy(is_tls, nonce),
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
@@ -626,3 +682,37 @@ def unseal_field(db_path, label: str, stored: str) -> str | None:
 
 def is_sealed(value) -> bool:
     return isinstance(value, str) and value.startswith(SEALED_PREFIX)
+
+
+# -- Secrets TOTP scellés au repos (V7) --------------------------------------
+#
+# Le chantier annoncé par l'audit V6.5 : les secrets TOTP ne vivent
+# plus en clair dans la base. Même scellement par clé machine que le
+# Pont et les webhooks, avec séparation de domaine par compte
+# (étiquette « totp-secret:<id> » : un secret copié d'un compte à
+# l'autre dans une base altérée ne se déchiffre pas). Une copie de la
+# base seule (sauvegarde locale en clair, export) ne livre donc plus
+# de quoi générer les codes 2FA. Migration douce : une valeur
+# héritée en clair est lue telle quelle puis scellée en place après
+# la première vérification réussie (connexion, confirmation
+# d'enrôlement, double validation) ; les nouveaux enrôlements sont
+# scellés dès l'écriture. Limite, identique au Pont : restaurer la
+# base sur une autre machine sans le fichier .imperium-machine-key
+# rend les secrets TOTP illisibles — les codes de secours et la
+# réinitialisation par l'EMPEREUR restent les voies de reprise, et
+# l'audit de sécurité signale l'état.
+
+def seal_totp_secret(db_path, user_id, secret: str) -> str:
+    """Valeur stockable pour users.totp_secret (scellée, par compte)."""
+    if not secret:
+        return ""
+    return seal_field(db_path, f"totp-secret:{int(user_id)}", secret)
+
+
+def unseal_totp_secret(db_path, user_id, stored: str) -> str | None:
+    """Secret TOTP en clair, ou None si scellement illisible/clé
+    absente. Une valeur héritée en clair est retournée telle quelle
+    (migration à la première vérification réussie)."""
+    if not stored:
+        return ""
+    return unseal_field(db_path, f"totp-secret:{int(user_id)}", stored)

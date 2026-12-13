@@ -437,9 +437,15 @@ def wall_page(user, csrf, stats, kpis, goals, notice="", error=""):
             body += f"<p>{esc(goal['title'])} — {goal['progress']} %</p>" + _bar(goal["progress"])
         body += "</section>"
     body += '''<p class="actions"><button class="btn ghost" type="button"
-    onclick="document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen()">
+    id="wall-fullscreen">
     Plein écran</button></p>
     <script>
+    document.getElementById('wall-fullscreen')
+      .addEventListener('click', function () {
+        if (document.documentElement.requestFullscreen) {
+          document.documentElement.requestFullscreen();
+        }
+      });
     (function() {
       function pad(n) { return (n < 10 ? '0' : '') + n; }
       function tick() { var d = new Date();
