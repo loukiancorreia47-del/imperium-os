@@ -30,6 +30,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from .db import iso, utcnow
+from .security import is_sealed, seal_field, unseal_field
 from .hardening60 import (Hardening60Error, csv_cell_safe, ics_escape,
                           ics_fold, validate_webhook_url)
 
@@ -850,11 +851,14 @@ class V5Service:
         # déterministe de nom+URL+seconde+id, donc devinable.
         import secrets as _secrets
         secret = _secrets.token_hex(32)
+        # V6.5 : secret scellé au repos (clé machine hors base) ;
+        # la valeur brute n'est retournée qu'une fois, à la création.
         wid = self.db.execute(
             "INSERT INTO webhooks(name, url, event, secret, enabled, created_at,"
             " created_by) VALUES (?, ?, ?, ?, 1, ?, ?)",
-            (name, url, _clean(event, 60) or "test", secret, iso(utcnow()),
-             user.username))
+            (name, url, _clean(event, 60) or "test",
+             seal_field(self.db.path, "webhook_secret", secret),
+             iso(utcnow()), user.username))
         self.db.audit("webhook.cree", user.id, user.username, name, ip)
         return wid, secret
 
@@ -889,7 +893,20 @@ class V5Service:
             "evenement": "test", "source": "IMPERIUM OS V5",
             "message": "Signal de l'Ordinateur Impérial 7874.",
             "horodatage": iso(utcnow())}, ensure_ascii=False).encode()
-        signature = hmac.new(row["secret"].encode(), payload,
+        secret = unseal_field(self.db.path, "webhook_secret",
+                              row["secret"])
+        if secret is None:
+            raise V5Error(
+                "Secret webhook illisible : clé machine absente ou"
+                " altérée (.imperium-machine-key). Recréez le webhook"
+                " ou restaurez le dossier data/ complet.")
+        if not is_sealed(row["secret"]):
+            # Migration douce : secret hérité en clair scellé en place.
+            self.db.execute(
+                "UPDATE webhooks SET secret = ? WHERE id = ?",
+                (seal_field(self.db.path, "webhook_secret", secret),
+                 webhook_id))
+        signature = hmac.new(secret.encode(), payload,
                              hashlib.sha256).hexdigest()
         request = urllib.request.Request(
             row["url"], data=payload, method="POST",

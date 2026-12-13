@@ -20,6 +20,7 @@ Règle VALIDÉE : chaque composant fonctionnel et testé avant l'étape suivante
 | 12 | V5.5 « Sans relâche » sur sanction impériale du 2026-12-13 : modules /v55 complets, restes V5 fermés (pagination, transactions, palette modale, PRG, labels, recherche indexée, HTTPS guidé, signature mise à jour), boucles audit-correction | VALIDÉ — livrée localement, migration V5 → V5.5 schéma v7 (voir docs/ARCHITECTURE_V5_5.md) |
 | 13 | V6.0 — nuit du 2026-12-13 : profondeur produit /v60 (favoris, commentaires, historique, vues, import guidé, SSE, corbeille unifiée, listes triables), design CSS60, sécurité adversariale, tests/docs | VALIDÉ — livrée localement, migration V5.5 → V6.0 schéma v8 (voir docs/ARCHITECTURE_V6.md) |
 | 14 | Documentation et aide : guide utilisateur, dépannage enrichi, aide intégrée cherchable `/aide` + assistant de première configuration, lanceur de tests parallèle | VALIDÉ — livré avec la V6.0 (voir `docs/GUIDE_UTILISATEUR.md`, `docs/DEPANNAGE.md`, `tests/README.md`) |
+| 15 | V6.5 — nuit du 2026-12-13 : intelligence /v65, Empire 3D /3d, sécurité maximale (audit scoré, pentests), restes V6 fermés | VALIDÉ — livrée localement, migration V6.0 → V6.5 schéma v9 (voir docs/ARCHITECTURE_V65.md, docs/SECURITE_V65.md) |
 
 Règle de lecture : VALIDÉ = livré et testé ; EN COURS = chantier réel
 mais non livré ; PROPOSÉ = en attente de validation impériale ;

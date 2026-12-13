@@ -1,6 +1,10 @@
-"""IMPERIUM OS V6.0 — environnement informatique impérial.
+"""IMPERIUM OS V6.5 — environnement informatique impérial.
 
-V6 : favoris/épingles, commentaires, historique par objet, vues
+V6.5 : suggestions 7874, résumés extractifs, recherche
+sémantique Ollama locale (repli étiqueté), récurrences, rappels
+intelligents, tableaux par rôle, présentation plein écran, Empire
+3D (globe/hiérarchie/règnes/relief/trône WebGL maison), audit de
+sécurité intégré scoré, durcissement maximal. V6 : favoris/épingles, commentaires, historique par objet, vues
 enregistrées, import guidé CSV/JSON, notifications temps réel SSE,
 corbeille unifiée, listes triables, design system CSS60, durcissement
 adversarial, aide intégrée /aide. V5.5/V5 : messagerie, fichiers,
@@ -10,4 +14,4 @@ externe. Ordinateur Impérial 7874 — « Comprendre. Analyser. Organiser.
 Exécuter. Vérifier. Archiver. »
 """
 
-__version__ = "6.0.0"
+__version__ = "6.5.0"

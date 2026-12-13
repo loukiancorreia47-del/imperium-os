@@ -2,6 +2,7 @@
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -69,13 +70,14 @@ class TestAccountsV1(V1TestCase):
             self.identity.reset_password(self.emperor, self.emperor.id, TEMP)
 
     def test_totp_full_cycle_and_recovery_code(self):
-        setup = self.identity.begin_totp_enrollment(self.agent)
+        setup = self.identity.begin_totp_enrollment(self.agent, PASSWORD)
         with self.assertRaises(IdentityError):
-            self.identity.confirm_totp_enrollment(self.agent, "000000"
-                                                  if totp_code(setup["secret"]) != "000000"
-                                                  else "111111")
+            self.identity.confirm_totp_enrollment(
+                self.agent, "000000"
+                if totp_code(setup["secret"]) != "000000" else "111111",
+                PASSWORD)
         codes = self.identity.confirm_totp_enrollment(
-            self.agent, totp_code(setup["secret"]))
+            self.agent, totp_code(setup["secret"]), PASSWORD)
         self.assertEqual(len(codes), 8)
         self.assertTrue(self.identity.get_user(self.agent.id).totp_enabled)
         # Connexion directe refusée, flux en deux étapes requis
@@ -87,8 +89,11 @@ class TestAccountsV1(V1TestCase):
             self.identity.complete_totp_login(result["challenge"], "000000"
                                               if totp_code(setup["secret"]) != "000000"
                                               else "111111")
+        # Le code d'activation est consommé (non rejouable) : connexion
+        # avec le code de la période suivante.
         user, token = self.identity.complete_totp_login(
-            result["challenge"], totp_code(setup["secret"]))
+            result["challenge"],
+            totp_code(setup["secret"], time.time() + 30))
         self.assertEqual(user.username, "agent1")
         self.assertIsNotNone(self.identity.user_for_token(token))
         # Code de secours : usage unique
@@ -100,8 +105,9 @@ class TestAccountsV1(V1TestCase):
             self.identity.complete_totp_login(result["challenge"], codes[0])
 
     def test_totp_disable_and_emperor_reset(self):
-        setup = self.identity.begin_totp_enrollment(self.agent)
-        self.identity.confirm_totp_enrollment(self.agent, totp_code(setup["secret"]))
+        setup = self.identity.begin_totp_enrollment(self.agent, PASSWORD)
+        self.identity.confirm_totp_enrollment(
+            self.agent, totp_code(setup["secret"]), PASSWORD)
         with self.assertRaises(IdentityError):
             self.identity.disable_totp(self.agent, "mauvais-mot-de-passe")
         updated = self.identity.disable_totp(
@@ -109,8 +115,9 @@ class TestAccountsV1(V1TestCase):
         self.assertFalse(updated.totp_enabled)
         self.identity.authenticate("agent1", PASSWORD)
         # Réinitialisation par l'EMPEREUR
-        setup = self.identity.begin_totp_enrollment(self.agent)
-        self.identity.confirm_totp_enrollment(self.agent, totp_code(setup["secret"]))
+        setup = self.identity.begin_totp_enrollment(self.agent, PASSWORD)
+        self.identity.confirm_totp_enrollment(
+            self.agent, totp_code(setup["secret"]), PASSWORD)
         with self.assertRaises(IdentityError):
             self.identity.reset_totp(self.admin, self.agent.id)
         reset = self.identity.reset_totp(self.emperor, self.agent.id)
@@ -266,7 +273,7 @@ class TestMigrationAndBackup(unittest.TestCase):
             conn.commit()
             conn.close()
             db = Database(path)  # migration v0.1 -> schéma courant
-            self.assertEqual(db.schema_version(), 8)  # schéma V5
+            self.assertEqual(db.schema_version(), 9)  # schéma V5
             identity = IdentityService(db)
             user, _token = identity.authenticate("empereur", PASSWORD)
             self.assertEqual(user.role, "EMPEREUR")

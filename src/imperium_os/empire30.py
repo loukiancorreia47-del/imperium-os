@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -34,9 +35,12 @@ from .db import Database, iso, normalize_text, utcnow, validate_pagination
 from .hardening55 import (HardeningError, generate_update_key,
                           inspect_zip_package, key_id_of, load_update_key,
                           verify_update_package)
+from .hardening60 import Hardening60Error, loads_json_bounded
 from .identity import IdentityError, User
 from .modules import ARCHIVE_CATEGORIES, CONFIDENTIAL_CATEGORY, EmpireService
-from .security import hash_token, new_token, vault_decrypt, vault_encrypt, vault_setup, vault_unlock_keys
+from .security import (hash_token, is_sealed, new_token, seal_field,
+                       unseal_field, vault_decrypt, vault_encrypt,
+                       vault_setup, vault_unlock_keys)
 
 GUARDIANS = (
     ("G-001", "Gardien des Archives", "Service Mémoire Impériale",
@@ -57,6 +61,87 @@ TASK_CATEGORIES = ("Empire", "BTS MSP", "Maintenance", "NOVA OS",
 PROPOSED_MODELS = ("qwen2.5:7b", "qwen2.5:14b", "qwen2.5:3b",
                    "llama3.1:8b", "mistral:7b", "llava:7b", "moondream")
 BRIDGE_FORMAT = "imperium-pont/1"
+# Bornes du Pont (V6.5) : un payload légitime fait au plus
+# payload > section (liste) > élément (dict) > scalaire, soit 3 niveaux ;
+# 8 laisse de la marge sans ouvrir la porte aux bombes d'imbrication.
+# Chaîne maximale alignée sur le contenu documentaire (100 000 car.),
+# volume total aligné sur le corps HTTP maximal (10 Mio).
+BRIDGE_MAX_JSON_CHARS = 10_000_000
+BRIDGE_MAX_DEPTH = 8
+BRIDGE_MAX_KEYS_PER_DICT = 64
+BRIDGE_MAX_ITEMS_PER_LIST = 1000
+BRIDGE_MAX_KEY_CHARS = 128
+BRIDGE_MAX_STRING_CHARS = 100_000
+BRIDGE_MAX_TOTAL_NODES = 100_000
+BRIDGE_MAX_TOTAL_STRING_CHARS = 10_000_000
+
+
+def _validate_bridge_bounds(payload) -> None:
+    """Refuse proprement (V3Error) tout payload du Pont hors bornes,
+    AVANT hachage canonique, signature et toute écriture.
+
+    Parcours itératif (aucune récursion : pas de RecursionError), cycles
+    et références partagées comptés à chaque visite (budget global de
+    nœuds : une structure DAG ne peut pas exploser à la sérialisation).
+    """
+    def refuse(reason):
+        raise V3Error(f"Import refusé : payload du Pont {reason}.")
+    nodes = 0
+    string_chars = 0
+    # Pile d'événements : (valeur, profondeur, est_sortie_de_conteneur).
+    stack = [(payload, 1, False)]
+    active_containers = set()
+    while stack:
+        value, depth, is_exit = stack.pop()
+        if is_exit:
+            active_containers.discard(id(value))
+            continue
+        nodes += 1
+        if nodes > BRIDGE_MAX_TOTAL_NODES:
+            refuse("trop volumineux (nombre d'éléments)")
+        if depth > BRIDGE_MAX_DEPTH:
+            refuse("trop profondément imbriqué")
+        if isinstance(value, dict):
+            if id(value) in active_containers:
+                refuse("cyclique")
+            if len(value) > BRIDGE_MAX_KEYS_PER_DICT:
+                refuse("avec trop de clés dans un objet")
+            active_containers.add(id(value))
+            stack.append((value, depth, True))
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    refuse("avec une clé non textuelle")
+                if len(key) > BRIDGE_MAX_KEY_CHARS:
+                    refuse("avec une clé trop longue")
+                string_chars += len(key)
+                if string_chars > BRIDGE_MAX_TOTAL_STRING_CHARS:
+                    refuse("trop volumineux (texte total)")
+                stack.append((item, depth + 1, False))
+        elif isinstance(value, list):
+            if id(value) in active_containers:
+                refuse("cyclique")
+            if len(value) > BRIDGE_MAX_ITEMS_PER_LIST:
+                refuse("avec une liste trop longue")
+            active_containers.add(id(value))
+            stack.append((value, depth, True))
+            for item in value:
+                stack.append((item, depth + 1, False))
+        elif isinstance(value, str):
+            if len(value) > BRIDGE_MAX_STRING_CHARS:
+                refuse("avec une chaîne trop longue")
+            string_chars += len(value)
+            if string_chars > BRIDGE_MAX_TOTAL_STRING_CHARS:
+                refuse("trop volumineux (texte total)")
+        elif isinstance(value, bool) or value is None:
+            pass
+        elif isinstance(value, int):
+            if not -(2 ** 63) <= value < 2 ** 63:
+                refuse("avec un nombre hors bornes")
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                refuse("avec un nombre non fini")
+        else:
+            refuse("avec une valeur d'un type non JSON")
 _STOP = set("le la les de des du un une et en au aux est sont pour par sur "
             "avec dans que qui quoi quel quelle comment quand ou est-ce "
             "je tu il elle nous vous ils ce cet cette ces mon ma mes ton "
@@ -497,11 +582,27 @@ class V3Service:
         une fois à l'Ordinateur Impérial externe par Sa Majesté. Sans elle,
         un tiers écrivant dans le dossier synchronisé ne peut pas signer."""
         self._require(actor, "bridge.manage")
-        key = self.setting("bridge_key")
-        if not key:
+        stored = self.setting("bridge_key")
+        if not stored:
             import secrets as _secrets
             key = _secrets.token_hex(32)
-            self.set_setting(actor, "bridge_key", key)
+            # V6.5 : scellée au repos (clé machine hors base) — une
+            # copie de la base seule ne livre plus la clé du Pont.
+            self.set_setting(actor, "bridge_key",
+                             seal_field(self.db.path, "bridge_key", key))
+            return key
+        key = unseal_field(self.db.path, "bridge_key", stored)
+        if key is None:
+            raise V3Error(
+                "Clé du Pont illisible : la clé machine"
+                " (.imperium-machine-key, à côté de la base) est absente"
+                " ou altérée. Restaurez-la avec le dossier data/ —"
+                " aucune régénération silencieuse n'a été faite.")
+        if not is_sealed(stored):
+            # Migration douce sans perte : valeur héritée en clair
+            # scellée en place à la première lecture authentifiée.
+            self.set_setting(actor, "bridge_key",
+                             seal_field(self.db.path, "bridge_key", key))
         return key
 
     def bridge_export_payload(self, actor: User) -> dict:
@@ -568,13 +669,23 @@ class V3Service:
         self._require(actor, "bridge.manage")
         if isinstance(payload, str):
             try:
-                payload = json.loads(payload)
-            except json.JSONDecodeError as exc:
-                raise V3Error("Payload du Pont illisible : JSON invalide.") from exc
+                payload = loads_json_bounded(
+                    payload, max_chars=BRIDGE_MAX_JSON_CHARS,
+                    max_depth=BRIDGE_MAX_DEPTH)
+            except (json.JSONDecodeError, Hardening60Error, ValueError) as exc:
+                raise V3Error(
+                    "Payload du Pont illisible ou hors bornes : JSON "
+                    "invalide, trop volumineux ou trop imbriqué.") from exc
         if not isinstance(payload, dict) or payload.get("format") != BRIDGE_FORMAT:
             raise V3Error(f"Format inconnu : « {BRIDGE_FORMAT} » attendu "
                           "(voir docs/PONT_IMPERIAL.md).")
+        # Bornes structurelles AVANT le hachage canonique (récursif), la
+        # vérification de signature (bridge_key peut écrire la clé) et
+        # toute écriture métier : refus en bloc, rien n'est importé.
+        _validate_bridge_bounds(payload)
         claimed = payload.get("hash", "")
+        if not isinstance(claimed, str) or len(claimed) > 128:
+            raise V3Error("Import refusé : empreinte du Pont invalide.")
         check = {k: v for k, v in payload.items()
                  if k not in ("hash", "signature")}
         canonical = json.dumps(check, ensure_ascii=False, sort_keys=True)
@@ -585,6 +696,8 @@ class V3Service:
                 "Import refusé : empreinte du Pont absente ou invalide. "
                 "Le fichier a été modifié ou ne vient pas du Pont Impérial.")
         signature = payload.get("signature", "")
+        if not isinstance(signature, str) or len(signature) > 128:
+            raise V3Error("Import refusé : signature du Pont invalide.")
         expected_sig = hmac.new(self.bridge_key(actor).encode(),
                                 canonical.encode(), hashlib.sha256).hexdigest()
         if not signature or not hmac.compare_digest(signature, expected_sig):
@@ -2463,8 +2576,11 @@ class V3Service:
     def clipboard_set(self, actor, text, ip="") -> None:
         self._require(actor, "remote.manage")
         with self.db.transaction():
+            # V6.5 : presse-papier scellé au repos (il contient
+            # souvent des secrets copiés-collés).
             self.set_setting(actor, "shared_clipboard",
-                             (text or "")[:20000])
+                             seal_field(self.db.path, "shared_clipboard",
+                                        (text or "")[:20000]))
             self.db.audit("remote.presse_papier", actor.id, actor.username,
                           f"Presse-papier partagé mis à jour"
                           f" ({len(text or '')} car.).", ip)
@@ -2506,7 +2622,9 @@ class V3Service:
                              self.control.notifications(actor, 10)]
         return {"url": url, "qr_svg": qr_svg, "pending": pending,
                 "notifications": notifications,
-                "clipboard": self.setting("shared_clipboard"),
+                "clipboard": unseal_field(
+                    self.db.path, "shared_clipboard",
+                    self.setting("shared_clipboard")) or "",
                 "files": self._paged_rows(
                     "SELECT id, name, size, created_at FROM shared_files"
                     " ORDER BY id DESC", (), limit, offset,
@@ -2696,6 +2814,22 @@ class V3Service:
 
     def webauthn_store(self, actor, credential_id, x, y, sign_count,
                        label="Clé biométrique", ip="") -> None:
+        # Une clé déjà enregistrée pour un autre compte ne doit jamais
+        # être « ré-enregistrée » en silence (l'ancien ON CONFLICT ne
+        # mettait à jour que le compteur et auditait un succès trompeur),
+        # et le nombre de clés par compte est borné.
+        existing = self.webauthn_credential(credential_id)
+        if existing is not None and existing["user_id"] != actor.id:
+            raise V3Error(
+                "Clé WebAuthn déjà enregistrée pour un autre compte.")
+        if existing is None:
+            count = self.db.query_one(
+                "SELECT COUNT(*) AS n FROM webauthn_credentials"
+                " WHERE user_id = ?", (actor.id,))
+            if count is not None and int(count["n"]) >= 10:
+                raise V3Error(
+                    "Nombre maximal de clés WebAuthn atteint (10) : "
+                    "révoquez-en une avant d'en enregistrer une autre.")
         with self.db.transaction():
             self.db.execute(
                 "INSERT INTO webauthn_credentials(user_id, credential_id,"

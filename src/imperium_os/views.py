@@ -565,6 +565,9 @@ A11Y_JS = """
   // Toasts impériaux : window.imperiumToast(message, type) où type
   // vaut ok, err, warn ou info. Annoncés aux lecteurs d'écran,
   // fermables au clavier, disparition automatique après 6 s.
+  var zoneToasts=document.getElementById('toasts');
+  if(zoneToasts){zoneToasts.setAttribute('aria-live','polite');
+    zoneToasts.setAttribute('aria-atomic','false');}
   window.imperiumToast=function(message,type){
     var zone=document.getElementById('toasts');
     if(!zone)return;
@@ -585,6 +588,65 @@ A11Y_JS = """
       setTimeout(function(){toast.remove();},220);}
     fermer.addEventListener('click',retirer);
     setTimeout(retirer,6000);};
+  // Branchement pages : les confirmations serveur (alertes ok/info
+  // sans lien ni bouton, ex. ?notice= après Post/Redirect/Get) et
+  // les éléments [data-toast] deviennent des toasts ; l'alerte
+  // d'origine est masquée (elle reste le repli sans JavaScript).
+  // Erreurs et avertissements restent en ligne, persistants : un
+  // message qui exige une correction ne doit pas s'évaporer.
+  document.querySelectorAll('.alert.ok,.alert.info,[data-toast]')
+    .forEach(function(el){
+      if(el.querySelector('a,button,input,select,textarea'))return;
+      var kind=el.getAttribute('data-toast')||
+        (el.classList.contains('info')?'info':'ok');
+      var texte=(el.textContent||'').trim();
+      if(!texte)return;
+      el.hidden=true;
+      window.imperiumToast(texte,kind);});
+  // Squelette de chargement branché sur la navigation réelle :
+  // liens internes et soumissions de formulaires (après la modale
+  // de confirmation, jamais si l'envoi est annulé ou intercepté,
+  // ex. chat en flux). Affichage différé de 180 ms pour ne pas
+  // clignoter sur les pages rapides ; pageshow (retour arrière /
+  // bfcache) le masque. Animation coupée en mouvement réduit (CSS).
+  var chargement=document.getElementById('chargement');
+  var minuteurChargement=null;
+  function montrerChargement(){
+    if(!chargement||minuteurChargement)return;
+    minuteurChargement=setTimeout(function(){
+      minuteurChargement=null;
+      chargement.hidden=false;
+      var main=document.getElementById('contenu');
+      if(main)main.setAttribute('aria-busy','true');},180);}
+  function cacherChargement(){
+    if(minuteurChargement){clearTimeout(minuteurChargement);
+      minuteurChargement=null;}
+    if(chargement)chargement.hidden=true;
+    var main=document.getElementById('contenu');
+    if(main)main.removeAttribute('aria-busy');}
+  window.imperiumChargement=function(montrer){
+    if(montrer)montrerChargement();else cacherChargement();};
+  window.addEventListener('pageshow',cacherChargement);
+  document.addEventListener('click',function(e){
+    if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||
+       e.shiftKey||e.altKey)return;
+    var lien=e.target.closest?e.target.closest('a[href]'):null;
+    if(!lien||lien.target==='_blank'||lien.hasAttribute('download')||
+       lien.hasAttribute('data-no-chargement'))return;
+    var href=lien.getAttribute('href')||'';
+    if(!href||href.charAt(0)==='#')return;
+    var url;
+    try{url=new URL(lien.href,window.location.href);}
+    catch(err){return;}
+    if(url.origin!==window.location.origin)return;
+    if(url.pathname===window.location.pathname&&
+       url.search===window.location.search&&url.hash)return;
+    montrerChargement();});
+  document.querySelectorAll('form').forEach(function(form){
+    form.addEventListener('submit',function(e){
+      if(e.defaultPrevented||
+         form.hasAttribute('data-no-chargement'))return;
+      montrerChargement();});});
   // Modale de confirmation élégante (remplace confirm() natif) :
   // piège de focus, Échap annule, focus initial sur « Annuler »
   // (choix sûr), focus rendu au bouton d'origine après fermeture.
@@ -673,7 +735,17 @@ CONFIRM_HTML = """
     </div>
   </div>
 </div>
-<div id="toasts"></div>"""
+<div id="toasts"></div>
+<div id="chargement" hidden role="status" aria-live="polite"
+     aria-label="Chargement en cours, Votre Majesté…">
+  <div class="skeleton-card" aria-hidden="true">
+    <div class="skeleton skeleton-title"></div>
+    <div class="skeleton skeleton-line"></div>
+    <div class="skeleton skeleton-line"></div>
+    <div class="skeleton skeleton-line courte"></div>
+  </div>
+  <span class="sr-only">Chargement en cours, Votre Majesté…</span>
+</div>"""
 
 def esc(value) -> str:
     return html.escape("" if value is None else str(value), quote=True)
@@ -1128,9 +1200,52 @@ caption{caption-side:top;text-align:left;padding:var(--space-3) var(--space-4);
  :focus-visible{outline:3px solid Highlight}
  .skeleton{background:GrayText}
 }
+/* ---- V6.5 interface : chargement, fiches anciennes, cohérence ---- */
+#chargement{position:fixed;inset:0;z-index:125;background:var(--voile);
+ display:flex;align-items:center;justify-content:center;
+ padding:var(--space-4);pointer-events:none}
+#chargement[hidden]{display:none}
+#chargement .skeleton-card{width:min(560px,100%);
+ box-shadow:var(--shadow-lg)}
+.fiche-actions{display:flex;gap:var(--space-2);flex-wrap:wrap;
+ align-items:flex-start;margin:var(--space-3) 0}
+.fiche-actions form.inline{display:inline-flex}
+.fiche-commenter{flex:1 1 260px;min-width:min(260px,100%)}
+.fiche-commenter summary,.card summary{cursor:pointer;
+ min-height:var(--cible-petite);display:inline-flex;align-items:center;
+ color:var(--lien);font-weight:700;padding:.35rem .2rem}
+.fiche-commenter summary:hover,.card summary:hover{
+ color:var(--lien-survol)}
+.danger-zone{border-color:var(--danger)}
+.danger-zone h2{color:var(--badge-err-texte)}
+.switch{display:flex;gap:var(--space-3);align-items:center;
+ min-height:var(--cible);cursor:pointer}
+dl{display:grid;grid-template-columns:minmax(130px,220px) 1fr;
+ gap:var(--space-2) var(--space-4);margin:var(--space-3) 0}
+dt{color:var(--muted);font-weight:700}dd{min-width:0;
+ overflow-wrap:break-word}
+h1,h2,h3,.alert,.toast p{overflow-wrap:break-word}
+.stats-grid{grid-template-columns:
+ repeat(auto-fit,minmax(min(150px,100%),1fr))}
+@media(max-width:920px){
+ .sidebar nav{scroll-padding-inline:var(--space-3)}
+ .navlink:focus-visible{outline-offset:-3px}
+}
+@media(max-width:640px){
+ dl{grid-template-columns:1fr}
+ .fiche-actions .btn,.fiche-actions form{flex:1 1 auto}
+ #chargement{align-items:flex-end}
+}
+@media(prefers-reduced-motion:reduce){
+ #chargement .skeleton::after{animation:none!important}
+}
+@media(forced-colors:active){
+ #chargement .skeleton-card{border:1px solid ButtonText}
+}
 @media print{
  #toasts,#confirm-modal,#palette,#shortcuts,.sidebar,footer,.btn,
- .pagination,.skip-link,form,.no-print{display:none!important}
+ .pagination,.skip-link,form,.no-print,#chargement,.fiche-actions
+ {display:none!important}
  body{background:#fff!important;color:#111}
  .has-sidebar .main-wrap{margin:0}
  main{max-width:none;padding:0}
@@ -1503,6 +1618,22 @@ def layout(title: str, body: str, user=None, csrf: str = "",
           {link('/v60/import', 'archives', 'Import guidé', 'v60.view')}
           {link('/v60/notifications', 'notifications', 'Temps réel', 'events.stream')}
           {link('/v60/corbeille', 'archives', 'Corbeille unifiée', 'trash.manage')}
+          <div class="nav-section">V6.5 Intelligence, 3D, sécurité</div>
+          {link('/v65', 'control', 'Centre V6.5', 'v65.view')}
+          {link('/v65/suggestions', 'chat', 'Suggestions de 7874', 'suggestions.view')}
+          {link('/v65/recherche', 'search', 'Recherche sémantique', 'semantic.view')}
+          {link('/v65/recurrences', 'audit', 'Planification récurrente', 'recurrence.use')}
+          {link('/v65/rappels', 'notifications', 'Rappels intelligents', 'reminders.use')}
+          {link('/v65/tableau', 'control', 'Tableau par rôle', 'v65.view')}
+          {link('/v65/bureau', 'control', "Bureau de l'Empereur", 'v65.view')}
+          {link('/v65/presentation', 'control', 'Présentation plein écran', 'presentation.view')}
+          {link('/3d', 'globe', 'Empire en 3D', 'territories.view')}
+          {link('/3d/globe', 'globe', 'Globe impérial 3D', 'territories.view')}
+          {link('/3d/hierarchie', 'personnel', 'Hiérarchie 3D', 'guardians.view')}
+          {link('/3d/regnes', 'chronology', '150 règnes en 3D', 'chronology.view')}
+          {link('/3d/relief', 'globe', 'Carte en relief', 'territories.view')}
+          {link('/3d/trone', 'control', 'Salle du trône 3D', 'throne.view')}
+          {link('/securite', 'vault', 'Audit de sécurité', 'vault.manage')}
           {link('/aide', 'search', 'Guide impérial', 'help.view')}
           <div class="nav-section">Système</div>
           {link('/notifications', 'notifications', 'Notifications' + (f' <span class="notif-badge">{unread}</span>' if unread else ''), 'notifications.view')}
@@ -1996,8 +2127,13 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
           <p style="margin-top:.6rem;word-break:break-all" class="sub">{esc(totp_setup['uri'])}</p>
           <form method="post" action="/account/totp/confirm">
             <input type="hidden" name="csrf" value="{esc(csrf)}">
+            <label>Mot de passe actuel (re-saisie exigée)</label>
+            <input name="password" type="password" autocomplete="current-password" required>
             <label>Code à 6 chiffres</label>
             <input name="code" inputmode="numeric" autocomplete="one-time-code" required>
+            <p class="sub">Ce code d'activation sera consommé : il ne pourra
+            pas être rejoué à la connexion, attendez le code suivant pour
+            vous connecter avec la double authentification.</p>
             <p style="margin-top:1.2rem"><button class="btn" type="submit">
             Confirmer et activer</button></p>
           </form>
@@ -2011,7 +2147,9 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
           mot de passe, et des codes de secours à usage unique.</p>
           <form method="post" action="/account/totp/begin">
             <input type="hidden" name="csrf" value="{esc(csrf)}">
-            <button class="btn" type="submit">Activer la double authentification</button>
+            <label>Mot de passe actuel (re-saisie exigée)</label>
+            <input name="password" type="password" autocomplete="current-password" required>
+            <p style="margin-top:1.2rem"><button class="btn" type="submit">Activer la double authentification</button></p>
           </form>
         </div>"""
     intro_checked = " checked" if user.intro_enabled else ""
@@ -2091,7 +2229,8 @@ def _options(values, current: str) -> str:
 
 
 def departments_page(user, departments, csrf: str, error: str = "",
-                     notice: str = "", statuses=()) -> str:
+                     notice: str = "", statuses=(),
+                     actions_by_id=None) -> str:
     roman = ("I", "II", "III", "IV", "V", "VI")
     cards = []
     for d in departments:
@@ -2119,6 +2258,7 @@ def departments_page(user, departments, csrf: str, error: str = "",
           <p class="sub">{_status_badge(d['status'])} · Directeur :
           {esc(d['director'] or 'non nommé')} · Effectif actif : {esc(d['effectif'])}</p>
           <p>{esc(d['description'])}</p>
+          {(actions_by_id or {}).get(d['id'], '')}
           {form}
         </div>""")
     return f"""
@@ -2202,7 +2342,8 @@ def decision_form(user, csrf: str, decision=None, error: str = "", statuses=()) 
     </div>{delete}"""
 
 
-def decision_detail(user, decision, csrf: str) -> str:
+def decision_detail(user, decision, csrf: str,
+                    actions_html: str = "") -> str:
     d = decision
     edit = (f'<p style="margin-bottom:1.2rem"><a class="btn" '
             f'href="/decisions/{d["id"]}/edit">Modifier</a></p>'
@@ -2214,7 +2355,7 @@ def decision_detail(user, decision, csrf: str) -> str:
     {esc(d['decision_date'])} · {_status_badge(d['status'])} ·
     Auteur : {esc(d['author'] or '—')} · Dernière modification par
     {esc(d['updated_by'])} le {esc(d['updated_at'])}</p>
-    {edit}
+    {edit}{actions_html}
     <pre class="doc">{esc(d['body'] or 'Aucun texte.')}</pre>"""
 
 
@@ -2289,7 +2430,8 @@ def document_form(user, csrf: str, document=None, error: str = "",
     </div>{delete}"""
 
 
-def document_detail(user, document, csrf: str) -> str:
+def document_detail(user, document, csrf: str,
+                    actions_html: str = "") -> str:
     d = document
     edit = (f'<p style="margin-bottom:1.2rem"><a class="btn" '
             f'href="/archives/{d["id"]}/edit">Modifier</a></p>'
@@ -2300,13 +2442,13 @@ def document_detail(user, document, csrf: str) -> str:
     <p class="sub"><a href="/archives">← Archives</a> · {esc(d['category'])} ·
     {_status_badge(d['status'])} · Dernière modification par
     {esc(d['updated_by'])} le {esc(d['updated_at'])}</p>
-    {edit}
+    {edit}{actions_html}
     <pre class="doc">{esc(d['content'] or 'Document vide.')}</pre>"""
 
 
 def personnel_page(user, people, chancellor, csrf: str, error: str = "",
                    notice: str = "", page: int = 1,
-                   par_page: int = 50) -> str:
+                   par_page: int = 50, actions_by_id=None) -> str:
     people, page, total_pages, _total = paginer(people, page, par_page)
     if people:
         rows = "".join(
@@ -2314,7 +2456,8 @@ def personnel_page(user, people, chancellor, csrf: str, error: str = "",
             f"<td>{esc(p['function'] or '—')}</td>"
             f"<td>{esc(p['department_name'] or '—')}</td>"
             f"<td>{_status_badge(p['status'])}</td>"
-            f"<td>{('<a href=/personnel/' + str(p['id']) + '/edit>Modifier</a>') if user.can('personnel.manage') else ''}</td></tr>"
+            f"<td>{('<a href=/personnel/' + str(p['id']) + '/edit>Modifier</a>') if user.can('personnel.manage') else ''}"
+            f"{(actions_by_id or {}).get(p['id'], '')}</td></tr>"
             for p in people)
         table = (f'<div class="table-wrap"><table><thead><tr><th>Nom</th>'
                  f'<th>Rang</th><th>Fonction</th><th>Département</th>'

@@ -17,6 +17,7 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from .views import _alert, esc, etat_vide
+from .views_security import encrypted_backup_card
 
 
 # ---------------------------------------------------------------- helpers
@@ -1533,12 +1534,17 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
     <h2 class="section">Sauvegardes</h2>
     {backups_html}
     <div class="grid" style="margin-top:1.6rem">
+      {encrypted_backup_card(csrf)}
       <div class="card">
-        <h2>Sauvegarde immédiate</h2>
-        <p class="sub">Copie complète et cohérente de la base impériale.</p>
+        <h2>Sauvegarde locale immédiate</h2>
+        <p class="sub">Copie complète et cohérente de la base impériale,
+        <b>en clair</b> dans <code>data/sauvegardes</code> : pratique pour
+        une restauration rapide sur cette machine, mais ne la déposez
+        jamais hors de la machine telle quelle — pour cela, la
+        sauvegarde chiffrée ci-dessus est le défaut recommandé.</p>
         {_post_form("/system30/backup-now", csrf,
-                    '<button class="btn" type="submit">'
-                    'Sauvegarder maintenant</button>')}
+                    '<button class="btn ghost" type="submit">'
+                    'Sauvegarder maintenant (copie locale en clair)</button>')}
       </div>
       <div class="card">
         <h2>Restaurer une sauvegarde</h2>
@@ -2044,17 +2050,23 @@ _WEBAUTHN_JS = """
           return d;});});}
   if(regBtn)regBtn.addEventListener('click',function(){
     say('Préparation de l\\'enregistrement…');
-    postJson('/webauthn/register/options',{}).then(function(opts){
+    var pwEl=document.getElementById('webauthn-password');
+    var pw=pwEl?pwEl.value:'';
+    if(!pw){say('Re-saisissez votre mot de passe pour enregistrer une clé.');return;}
+    postJson('/webauthn/register/options',{password:pw}).then(function(opts){
       return navigator.credentials.create({publicKey:prepare(opts)});
     }).then(function(cred){
       var labelEl=document.getElementById('webauthn-label');
       return postJson('/webauthn/register',{
-        id:cred.id,type:cred.type,label:labelEl?labelEl.value:'',
+        id:cred.id,type:cred.type,password:pw,
+        label:labelEl?labelEl.value:'',
         response:{attestationObject:bufToB64(cred.response.attestationObject),
           clientDataJSON:bufToB64(cred.response.clientDataJSON)}});
     }).then(function(){
+      if(pwEl)pwEl.value='';
       say('Clé enregistrée, Votre Majesté. Rechargez la page pour la voir.');
-    }).catch(function(e){say('Enregistrement refusé : '+e.message);});});
+    }).catch(function(e){if(pwEl)pwEl.value='';
+      say('Enregistrement refusé : '+e.message);});});
   if(loginBtn)loginBtn.addEventListener('click',function(){
     say('Présentez votre clé ou votre empreinte…');
     postJson('/webauthn/login/options',{}).then(function(opts){
@@ -2142,6 +2154,9 @@ def security30_page(user, csrf, data, notice="", error="") -> str:
           "WebAuthn permet de vous connecter par empreinte, visage ou clé "
           "physique, selon votre appareil et votre navigateur.")}</p>
       <input type="hidden" id="webauthn-csrf" value="{esc(csrf)}">
+      <label>Mot de passe actuel (re-saisie exigée pour enregistrer)</label>
+      <input id="webauthn-password" type="password"
+        autocomplete="current-password">
       <label>Nom de la clé à enregistrer</label>
       <input id="webauthn-label" placeholder="Ex. iPhone de Sa Majesté">
       <p class="actions" style="margin-top:1.1rem">

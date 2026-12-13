@@ -17,7 +17,9 @@ from imperium_os.web import Application, _Server, make_handler
 class WebV5(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp()
+        cls._tmpdir = tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True)
+        cls.tmp = cls._tmpdir.name
         cls.app = Application(os.path.join(cls.tmp, "t.db"))
         cls.server = _Server(("127.0.0.1", 0), make_handler(cls.app))
         cls.port = cls.server.server_address[1]
@@ -34,6 +36,8 @@ class WebV5(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
+        cls._tmpdir.cleanup()
 
     @classmethod
     def get(cls, path):
@@ -62,7 +66,7 @@ class WebV5(unittest.TestCase):
 
     def test_version_55(self):
         _, html = self.get("/health")
-        self.assertIn('"6.0.0"', html)
+        self.assertIn('"6.5.0"', html)
 
     def test_creation_objectif_et_equipement(self):
         _, html = self.get("/goals")

@@ -74,10 +74,10 @@ class TestWebV2(unittest.TestCase):
 
     def test_a_v2_flow(self):
         c = Client(self.port)
-        # Santé : version 6.0.0
+        # Santé : version 6.5.0
         status, _h, body = c.request("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "6.0.0")
+        self.assertEqual(json.loads(body)["version"], "6.5.0")
 
         # Fondation : intro cinématique, CSP v2, aucune ressource externe
         status, headers, body = c.request("GET", "/setup")
@@ -107,7 +107,7 @@ class TestWebV2(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("Parler à 7874", body)
         self.assertIn('class="sidebar"', body)
-        self.assertIn("IMPERIUM OS v6.0.0", body)
+        self.assertIn("IMPERIUM OS v6.5.0", body)
 
         # Chat : page, état de liaison honnête, historique vide
         status, _h, body = c.request("GET", "/chat")

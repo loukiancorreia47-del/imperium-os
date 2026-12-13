@@ -38,6 +38,27 @@ vérification. Détail : `docs/ARCHITECTURE_V5_5.md`.
   jour, sauvegarde, ports, Windows), en plus de
   `docs/INSTALLATION_WINDOWS.md`, `docs/PONT_IMPERIAL.md`, `docs/API.md`.
 
+## V6.5 — nuit du 2026-12-13 (intelligence, 3D, sécurité maximale)
+
+Détail : `docs/ARCHITECTURE_V65.md`, sécurité : `docs/SECURITE_V65.md`.
+
+- **Intelligence `/v65`** : suggestions de 7874 sourcées, résumés
+  extractifs étiquetés, recherche sémantique Ollama locale (repli
+  lexical étiqueté), récurrences idempotentes, rappels intelligents,
+  tableaux par rôle, bureau de l'Empereur, présentation plein écran.
+- **Empire en 3D `/3d`** : globe WebGL maison, hiérarchie 3D,
+  150 règnes en hélice, carte en relief, salle du trône navigable ;
+  repli 2D et alternative texte, aucun lieu réel inventé.
+- **Sécurité maximale** : audit intégré `/securite` scoré sans faux
+  vert, CSP/en-têtes resserrés, politique de mots de passe,
+  anomalies, scellement des secrets, sauvegarde chiffrée par défaut
+  proposée, pentests automatisés.
+- **Restes V6 fermés** : Pont borné, WebAuthn HTTPS réel,
+  enrôlement avec mot de passe, TOTP non rejouable, toasts/
+  squelettes branchés, import documents/objectifs, purge corbeille
+  double validation, lanceur sondé.
+- Migration V6.0 → V6.5 (schéma v9 additif) sans perte, testée.
+
 ## V6.0 — nuit du 2026-12-13 (boucles en boucle)
 
 Quatre boucles intégrées, détail : `docs/ARCHITECTURE_V6.md`.

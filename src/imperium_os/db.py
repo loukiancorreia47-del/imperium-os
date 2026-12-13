@@ -40,7 +40,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 8  # v7 (V5.5) et v8 (V6.0) additifs, voir empire55/empire60
+SCHEMA_VERSION = 9  # v7/v8/v9 additifs, voir empire55/empire60/empire65
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS users (

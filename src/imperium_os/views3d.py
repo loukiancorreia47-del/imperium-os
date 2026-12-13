@@ -1,0 +1,887 @@
+"""Pages 3D d'IMPERIUM OS — globe impérial, hiérarchie, 150 règnes,
+carte territoriale en relief, salle du trône navigable.
+
+Même contrat que views65 : corps de page HTML (layout par web.py),
+échappement systématique via esc(), aucune ressource externe, français
+avec vouvoiement, états honnêtes. Le rendu 3D est du WebGL/canvas
+écrit à la main, inline (compatible avec la CSP existante :
+``script-src 'unsafe-inline'``, aucun eval, aucune source externe).
+
+Données : produites par empire3d depuis les tables réelles, injectées
+en JSON sûr (``safe_json`` : <, >, & et séparateurs U+2028/U+2029
+échappés en \\uXXXX, bloc ``application/json`` jamais exécuté, lu par
+``textContent`` puis ``JSON.parse``). Aucune donnée utilisateur n'est
+interpolée dans le code JS lui-même, qui est statique.
+
+Repli et accessibilité, sur chaque scène :
+- WebGL indisponible ou échec d'initialisation : message honnête,
+  dessin 2D de repli sur le même canvas, et liste texte complète
+  (boutons de sélection + détails) toujours présente, JS ou non ;
+- ``prefers-reduced-motion`` : aucune rotation automatique ;
+- canvas focalisable (flèches, +/-, 0), panneau d'information
+  ``aria-live``, étiquettes HTML superposées ;
+- performance bornée : géométrie plafonnée (sphère 36×24 segments,
+  points ≤ 150, étiquettes ≤ 24), DPR ≤ 2, boucle
+  ``requestAnimationFrame`` suspendue hors écran (IntersectionObserver)
+  et onglet caché (visibilitychange), bouton Pause.
+"""
+from __future__ import annotations
+
+import json
+
+from .views import esc
+
+ROUTES_3D = (
+    ("/3d", "Centre 3D", "Vos cinq scènes impériales en trois dimensions."),
+    ("/3d/globe", "Globe impérial 3D",
+     "Départements, territoires et capitale à définir, en positions "
+     "symboliques étiquetées."),
+    ("/3d/hierarchie", "Hiérarchie impériale 3D",
+     "Empereur, Grand Chancelier, 7874, six Gardiens, six départements."),
+    ("/3d/regnes", "Les 150 règnes en 3D",
+     "Hélice chronologique : faits validés en or, inconnus À VÉRIFIER "
+     "en gris-bleu."),
+    ("/3d/relief", "Carte territoriale en relief",
+     "Territoires réels en prismes symboliques, hauteur neutre étiquetée."),
+    ("/3d/trone", "Salle du trône 3D",
+     "Scène navigable étiquetée spectacle ; écrans aux compteurs réels."),
+)
+
+
+def safe_json(data) -> str:
+    """JSON injectable sans risque dans un bloc application/json.
+
+    Échappe <, >, & (donc toute fermeture ``</script>`` ou ouverture de
+    commentaire) et les séparateurs de ligne U+2028/U+2029. Le résultat
+    reste du JSON valide, relu par JSON.parse côté navigateur.
+    """
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"),
+                      allow_nan=False)
+    return (text.replace("&", "\\u0026").replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+
+def _alerts(notice="", error=""):
+    html = ""
+    if error:
+        html += f'<div class="alert err" role="alert">{esc(error)}</div>'
+    if notice:
+        html += f'<div class="alert ok" role="status">{esc(notice)}</div>'
+    return html
+
+
+def _head(kicker, title, sub, notice="", error=""):
+    return (f'<div class="kicker">{esc(kicker)}</div><h1>{esc(title)}</h1>'
+            f'<p class="sub">{esc(sub)}</p>' + _alerts(notice, error))
+
+
+_CSS3D = """
+<style>
+.v3d-wrap{position:relative;border:1px solid var(--border,#3a3325);
+ border-radius:14px;overflow:hidden;background:#070a14}
+.v3d-wrap canvas{display:block;width:100%;aspect-ratio:16/10;max-height:70vh;
+ touch-action:none;cursor:grab}
+.v3d-wrap canvas:active{cursor:grabbing}
+.v3d-wrap canvas:focus-visible{outline:3px solid var(--gold2,#e8c766);
+ outline-offset:-3px}
+.v3d-labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.v3d-label{position:absolute;transform:translate(-50%,-140%);white-space:nowrap;
+ font-size:.72rem;color:#f3e5bb;background:rgba(7,10,20,.72);
+ padding:.08rem .4rem;border-radius:999px;border:1px solid rgba(212,175,55,.45)}
+.v3d-controls{display:flex;flex-wrap:wrap;gap:.5rem;margin:.6rem 0}
+.v3d-controls button{min-height:2.4rem}
+.v3d-panel{border-left:4px solid var(--gold,#d4af37)}
+.v3d-list{list-style:none;padding:0;display:grid;gap:.5rem}
+.v3d-list li{border:1px solid var(--border,#3a3325);border-radius:10px;
+ padding:.6rem .8rem}
+.v3d-list button{font-weight:600;text-align:left}
+.v3d-status{font-size:.8rem;letter-spacing:.04em;text-transform:uppercase;
+ color:var(--muted,#b8ad8f)}
+.v3d-fallback{padding:.8rem 1rem;color:#f3e5bb;background:rgba(60,44,8,.55)}
+@media (prefers-reduced-motion: reduce){
+ .v3d-wrap *,.v3d-controls *{animation:none!important;transition:none!important}}
+</style>
+"""
+
+
+def _scene(scene, data, items, aria_label, hint, throne_controls=False):
+    """Section scène commune : canvas + repli + panneau + liste texte.
+
+    ``items`` : dicts {id, label, detail, status?} — la liste texte
+    équivalente, complète même sans JavaScript ni WebGL.
+    """
+    buttons = "".join(
+        '<li><button type="button" data-v3d-select="' + esc(item["id"])
+        + '">' + esc(item["label"]) + "</button>"
+        + (f' <span class="v3d-status">{esc(item["status"])}</span>'
+           if item.get("status") else "")
+        + f'<p>{esc(item.get("detail", ""))}</p></li>'
+        for item in items)
+    if throne_controls:
+        controls = (
+            '<button type="button" data-v3d-move="avant">Avancer</button>'
+            '<button type="button" data-v3d-move="arriere">Reculer</button>'
+            '<button type="button" data-v3d-move="gauche">Gauche</button>'
+            '<button type="button" data-v3d-move="droite">Droite</button>'
+            '<button type="button" data-v3d-reset>Recentrer la vue</button>')
+    else:
+        controls = (
+            '<button type="button" data-v3d-pause aria-pressed="false">'
+            'Mettre la rotation en pause</button>'
+            '<button type="button" data-v3d-reset>Recentrer la vue</button>')
+    return (
+        _CSS3D
+        + f'<section class="v3d" data-v3d-scene="{esc(scene)}">'
+        + f'<div class="v3d-controls" role="group" '
+          f'aria-label="Commandes de la scène 3D">{controls}</div>'
+        + '<div class="v3d-wrap">'
+        + f'<canvas data-v3d-canvas tabindex="0" role="img" '
+          f'aria-label="{esc(aria_label)}"></canvas>'
+        + '<div class="v3d-labels" data-v3d-labels aria-hidden="true"></div>'
+        + '<div class="v3d-fallback" data-v3d-fallback role="status" hidden>'
+          'WebGL n\'est pas disponible dans votre navigateur : vous voyez '
+          'un repli 2D simplifié, et la liste texte complète ci-dessous '
+          'contient exactement les mêmes informations.</div>'
+        + '</div>'
+        + f'<p class="muted">{esc(hint)}</p>'
+        + '<article class="card v3d-panel" data-v3d-panel aria-live="polite">'
+          '<h2 data-v3d-panel-title>Sélectionnez un élément</h2>'
+          '<p class="v3d-status" data-v3d-panel-status></p>'
+          '<p data-v3d-panel-detail>Cliquez un marqueur dans la scène, ou '
+          'choisissez dans la liste texte ci-dessous : le détail '
+          's\'affichera ici, Votre Majesté.</p></article>'
+        + '<h2>Équivalent texte de la scène</h2>'
+        + f'<ul class="v3d-list">{buttons}</ul>'
+        + '<noscript><p class="alert err" role="note">JavaScript est '
+          'désactivé : la scène 3D ne peut pas s\'afficher, mais la liste '
+          'texte ci-dessus contient toutes les informations.</p></noscript>'
+        + f'<script type="application/json" data-v3d-data>'
+          f'{safe_json(data)}</script>'
+        + _JS3D
+        + '</section>')
+
+
+def hub_page(user, csrf, summary, notice="", error=""):
+    cards = "".join(
+        f'<article class="card"><h2><a href="{esc(path)}">{esc(label)}</a>'
+        f'</h2><p>{esc(detail)}</p></article>'
+        for path, label, detail in ROUTES_3D[1:])
+    chancellor = ("vacant" if summary.get("chancellor_vacant")
+                  else "occupé")
+    return (
+        _head("Scènes 3D impériales", "Centre 3D",
+              "De la 3D, Votre Majesté — WebGL maison, aucune ressource "
+              "externe, données réelles ou étiquetées symboliques.",
+              notice, error)
+        + f'<p class="muted">{esc(summary.get("departments", 0))} '
+          f'département(s), {esc(summary.get("territories", 0))} '
+          f'territoire(s), {esc(summary.get("reigns_documented", 0))} '
+          f'fiche(s) de règne dont '
+          f'{esc(summary.get("reigns_validated", 0))} validée(s) ; poste '
+          f'de Grand Chancelier {esc(chancellor)}. Chaque scène offre un '
+          'repli 2D et un équivalent texte complet si WebGL est '
+          'indisponible.</p>'
+        + f'<div class="grid">{cards}</div>')
+
+
+def globe_page(user, csrf, data, notice="", error=""):
+    items = [{
+        "id": m["id"], "label": m["label"], "status": m.get("status", ""),
+        "detail": (m.get("detail", "")
+                   + (f' Directeur : {m["director"]}.'
+                      if m.get("director") else "")
+                   + (f' Gouverneur : {m["governor"]}.'
+                      if m.get("governor") else "")
+                   + (f' Alerte : {m["alert"]}'
+                      if m.get("alert") else "")
+                   + " Position symbolique sur le globe."),
+    } for m in data.get("markers", [])]
+    truncated = data.get("truncated", 0)
+    extra = (f' {truncated} marqueur(s) supplémentaire(s) non affiché(s) '
+             'pour borner la géométrie.' if truncated else "")
+    return (
+        _head("Globe impérial 3D", "Le globe de l'Empire",
+              "Faites glisser pour tourner, molette ou pincement pour "
+              "zoomer, cliquez un marqueur pour son détail. "
+              + data.get("note", "") + extra, notice, error)
+        + _scene(
+            "globe", data, items,
+            "Globe 3D symbolique de l'Empire : capitale à définir, "
+            "départements et territoires en marqueurs cliquables. "
+            "Équivalent texte complet ci-dessous.",
+            "Clavier, canvas focalisé : flèches pour tourner, + et − "
+            "pour zoomer, 0 pour recentrer. Rotation automatique "
+            "désactivée si votre système demande moins d'animations."))
+
+
+def hierarchy_page(user, csrf, data, notice="", error=""):
+    items = [{"id": n["id"], "label": n["label"],
+              "status": n.get("status", ""), "detail": n.get("detail", "")}
+             for n in data.get("nodes", [])]
+    vacant = data.get("chancellor_vacant")
+    return (
+        _head("Hiérarchie impériale 3D", "La chaîne de commandement",
+              "Empereur au sommet ; le Grand Chancelier ("
+              + ("poste vacant" if vacant else "en fonction")
+              + ") coordonne les six départements, 7874 dirige les six "
+              "Gardiens. Faites glisser pour orbiter, cliquez un nœud.",
+              notice, error)
+        + _scene(
+            "hierarchie", data, items,
+            "Graphe 3D de la hiérarchie impériale : Empereur, Grand "
+            "Chancelier, Ordinateur Impérial 7874, six Gardiens et six "
+            "départements. Équivalent texte complet ci-dessous.",
+            "Clavier, canvas focalisé : flèches pour orbiter, + et − "
+            "pour zoomer, 0 pour recentrer."))
+
+
+def reigns_page(user, csrf, data, notice="", error=""):
+    counts = data.get("counts", {})
+    items = [{
+        "id": p["id"],
+        "label": f'{p["number"]}e règne — {p["label"]}',
+        "status": p["status"], "detail": p.get("detail", ""),
+    } for p in data.get("points", [])]
+    return (
+        _head("Les 150 règnes en 3D", "L'hélice des règnes",
+              "Du fondateur, en bas, à Votre Majesté au sommet. Faits "
+              "VALIDÉ en or et plus grands ; règnes À VÉRIFIER en "
+              "gris-bleu, visuellement distincts. "
+              f'{counts.get("VALIDÉ", 0)} règne(s) validé(s), '
+              f'{counts.get("À VÉRIFIER", 0)} à vérifier, sur 150. '
+              "Cliquez un point pour le détail.", notice, error)
+        + _scene(
+            "regnes", data, items,
+            "Hélice 3D des 150 règnes impériaux : points dorés pour "
+            "les faits validés, gris-bleu pour les règnes à vérifier. "
+            "Équivalent texte complet ci-dessous.",
+            "Clavier, canvas focalisé : flèches pour orbiter, + et − "
+            "pour zoomer, 0 pour recentrer. La liste texte ci-dessous "
+            "donne les 150 règnes dans l'ordre."))
+
+
+def relief_page(user, csrf, data, notice="", error=""):
+    items = [{
+        "id": b["id"], "label": b["label"], "status": b.get("status", ""),
+        "detail": (f'{b.get("kind", "")} — {b.get("governor", "")}. '
+                   + (b.get("detail", "") + " " if b.get("detail") else "")
+                   + (f'Alerte : {b["alert"]}' if b.get("alert")
+                      else "Aucune alerte enregistrée.")),
+    } for b in data.get("bars", [])]
+    if data.get("sufficient"):
+        intro = ("Territoires réels en prismes symboliques. "
+                 + data.get("height_note", ""))
+    else:
+        intro = ("Données encore insuffisantes, en toute honnêteté : seul "
+                 "l'emplacement « Capitale — à définir » est enregistré. "
+                 "La structure est prête ; chaque territoire ajouté "
+                 "apparaîtra ici en prisme. "
+                 + data.get("height_note", ""))
+    truncated = data.get("truncated", 0)
+    if truncated:
+        intro += (f" {truncated} territoire(s) supplémentaire(s) non "
+                  "affiché(s) pour borner la géométrie.")
+    return (
+        _head("Carte territoriale en relief", "Les territoires en relief",
+              intro + " " + data.get("note", ""), notice, error)
+        + _scene(
+            "relief", data, items,
+            "Carte 3D en relief des territoires impériaux, prismes "
+            "symboliques à hauteur neutre. Équivalent texte complet "
+            "ci-dessous.",
+            "Clavier, canvas focalisé : flèches pour orbiter, + et − "
+            "pour zoomer, 0 pour recentrer. Rouge : alerte réelle "
+            "enregistrée ; or : capitale ; bleu : territoire sans alerte."))
+
+
+def throne_page(user, csrf, data, notice="", error=""):
+    items = [{"id": s["id"], "label": s["label"], "status": "Écran réel",
+              "detail": s.get("detail", "")}
+             for s in data.get("screens", [])]
+    items.append({
+        "id": "trone", "label": "Trône impérial (symbolique)",
+        "status": "Spectacle",
+        "detail": "Le trône, les piliers et le sol sont un décor "
+                  "symbolique : aucune donnée fictive. Seuls les écrans "
+                  "affichent des compteurs réels."})
+    return (
+        _head("Salle du trône 3D", "La salle du trône",
+              "Déplacez-vous au clavier (ZQSD ou flèches, canvas "
+              "focalisé) ou avec les boutons ; faites glisser pour "
+              "regarder autour de vous ; cliquez un écran pour son "
+              "compteur réel. " + data.get("note", ""), notice, error)
+        + _scene(
+            "trone", data, items,
+            "Salle du trône 3D navigable, décor symbolique : piliers, "
+            "trône et écrans aux compteurs réels. Équivalent texte "
+            "complet ci-dessous.",
+            "Déplacement borné à la salle. Cliquez un écran lumineux "
+            "pour afficher son compteur réel dans le panneau.",
+            throne_controls=True))
+
+# Moteur 3D maison, statique : aucune donnée interpolée (les données
+# arrivent par le bloc JSON voisin). WebGL1, shaders minimaux, matrices
+# écrites à la main. Bornes : sphère 36x24, points <= 160, étiquettes
+# <= 24, DPR <= 2, boucle suspendue hors écran / onglet caché.
+_JS3D = r"""
+<script>
+(function () {
+  "use strict";
+  var section = document.querySelector("[data-v3d-scene]");
+  if (!section) { return; }
+  var scene = section.getAttribute("data-v3d-scene");
+  var canvas = section.querySelector("[data-v3d-canvas]");
+  var labelsBox = section.querySelector("[data-v3d-labels]");
+  var fallback = section.querySelector("[data-v3d-fallback]");
+  var panelTitle = section.querySelector("[data-v3d-panel-title]");
+  var panelStatus = section.querySelector("[data-v3d-panel-status]");
+  var panelDetail = section.querySelector("[data-v3d-panel-detail]");
+  var data = {};
+  try {
+    data = JSON.parse(section.querySelector("[data-v3d-data]").textContent);
+  } catch (e) { data = {}; }
+  var reduced = window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  var GOLD = [0.83, 0.69, 0.22], PALE = [0.95, 0.90, 0.74];
+  var BLUE = [0.35, 0.55, 0.85], GREY = [0.45, 0.50, 0.60];
+  var RED = [0.85, 0.30, 0.25], GREEN = [0.35, 0.75, 0.45];
+  var DARK = [0.10, 0.13, 0.22];
+
+  // ---- construction de la scène : lignes, triangles, points cliquables
+  var lines = [], tris = [], points = [], labelDefs = [];
+  function line(a, b, c) { lines.push(a[0],a[1],a[2],c[0],c[1],c[2],
+                                        b[0],b[1],b[2],c[0],c[1],c[2]); }
+  function tri(a, b, c, col) {
+    tris.push(a[0],a[1],a[2],col[0],col[1],col[2],
+              b[0],b[1],b[2],col[0],col[1],col[2],
+              c[0],c[1],c[2],col[0],col[1],col[2]);
+  }
+  function shade(col, f) { return [col[0]*f, col[1]*f, col[2]*f]; }
+  function box(cx, cy, cz, w, h, d, col) {
+    var x0=cx-w/2, x1=cx+w/2, y0=cy, y1=cy+h, z0=cz-d/2, z1=cz+d/2;
+    var v = [[x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1],
+             [x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1]];
+    var faces = [[4,5,6,7,1.0],[0,1,5,4,0.55],[1,2,6,5,0.7],
+                 [2,3,7,6,0.45],[3,0,4,7,0.62]];
+    faces.forEach(function (f) {
+      var c = shade(col, f[4]);
+      tri(v[f[0]], v[f[1]], v[f[2]], c); tri(v[f[0]], v[f[2]], v[f[3]], c);
+    });
+    [[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]].forEach(function (e) {
+      line(v[e[0]], v[e[1]], shade(col, 1.25));
+    });
+    return [cx, y1, cz];
+  }
+  function addPoint(id, label, detail, status, pos, col, size, always) {
+    points.push({id: id, label: label, detail: detail, status: status,
+                 x: pos[0], y: pos[1], z: pos[2], col: col, size: size});
+    if (always && labelDefs.length < 24) {
+      labelDefs.push({id: id, text: label, x: pos[0], y: pos[1], z: pos[2]});
+    }
+  }
+
+  if (scene === "globe") {
+    var SEG = 36, RINGS = 12, MER = 18, i, j, a, b;
+    for (i = 1; i < RINGS; i++) {
+      var lat = -Math.PI/2 + Math.PI * i / RINGS;
+      for (j = 0; j < SEG; j++) {
+        a = j / SEG * Math.PI * 2; b = (j + 1) / SEG * Math.PI * 2;
+        line([Math.cos(lat)*Math.cos(a), Math.sin(lat),
+              Math.cos(lat)*Math.sin(a)],
+             [Math.cos(lat)*Math.cos(b), Math.sin(lat),
+              Math.cos(lat)*Math.sin(b)],
+             i === RINGS/2 ? GOLD : shade(BLUE, 0.8));
+      }
+    }
+    for (i = 0; i < MER; i++) {
+      var lon = i / MER * Math.PI * 2;
+      for (j = 0; j < 24; j++) {
+        a = -Math.PI/2 + Math.PI * j / 24;
+        b = -Math.PI/2 + Math.PI * (j + 1) / 24;
+        line([Math.cos(a)*Math.cos(lon), Math.sin(a),
+              Math.cos(a)*Math.sin(lon)],
+             [Math.cos(b)*Math.cos(lon), Math.sin(b),
+              Math.cos(b)*Math.sin(lon)], shade(BLUE, 0.55));
+      }
+    }
+    (data.markers || []).forEach(function (m) {
+      var col = m.kind === "capitale" ? GOLD :
+                (m.alert ? RED : (m.kind === "departement" ? GREEN : BLUE));
+      addPoint(m.id, m.label,
+        m.detail + (m.director ? " Directeur : " + m.director + "." : "") +
+        (m.governor ? " Gouverneur : " + m.governor + "." : "") +
+        (m.alert ? " Alerte : " + m.alert : "") +
+        " Position symbolique (lat. " + m.lat + ", lon. " + m.lon + ").",
+        m.status, [m.x, m.y, m.z], col,
+        m.kind === "capitale" ? 3.4 : 2.2, m.kind !== "territoire");
+    });
+  } else if (scene === "hierarchie") {
+    var byId = {};
+    (data.nodes || []).forEach(function (n) { byId[n.id] = n; });
+    (data.edges || []).forEach(function (e) {
+      var n1 = byId[e.from], n2 = byId[e.to];
+      if (n1 && n2) {
+        line([n1.x, n1.y, n1.z], [n2.x, n2.y, n2.z],
+             e.kind === "cooperation" ? RED :
+             (e.kind === "autorite" ? GOLD : shade(BLUE, 0.9)));
+      }
+    });
+    (data.nodes || []).forEach(function (n) {
+      var col = n.kind === "empereur" ? GOLD :
+                n.kind === "ordinateur" ? GREEN :
+                n.kind === "chancelier" ? (n.vacant ? GREY : PALE) :
+                n.kind === "gardien" ? BLUE : shade(GOLD, 0.75);
+      addPoint(n.id, n.label, n.detail, n.status || n.kind,
+               [n.x, n.y, n.z], col, n.size || 1.8, true);
+    });
+  } else if (scene === "regnes") {
+    var prev = null;
+    (data.points || []).forEach(function (p) {
+      if (prev) { line(prev, [p.x, p.y, p.z], shade(BLUE, 0.5)); }
+      prev = [p.x, p.y, p.z];
+      var col = p.current ? PALE : p.validated ? GOLD :
+                p.status === "À VÉRIFIER" ? GREY : BLUE;
+      addPoint(p.id, p.number + "e règne — " + p.label, p.detail,
+               p.status, [p.x, p.y, p.z], col,
+               p.current ? 3.6 : (p.size || 1.4),
+               p.validated || p.current);
+    });
+  } else if (scene === "relief") {
+    var bars = data.bars || [];
+    var extent = 1;
+    bars.forEach(function (bar) {
+      extent = Math.max(extent, Math.abs(bar.x), Math.abs(bar.z));
+    });
+    var e = extent + 1;
+    line([-e,0,-e],[e,0,-e],shade(BLUE,0.6)); line([e,0,-e],[e,0,e],shade(BLUE,0.6));
+    line([e,0,e],[-e,0,e],shade(BLUE,0.6)); line([-e,0,e],[-e,0,-e],shade(BLUE,0.6));
+    bars.forEach(function (bar) {
+      var isCapital = bar.label.toLowerCase().indexOf("capitale") === 0;
+      var col = bar.alerting ? RED : isCapital ? GOLD : BLUE;
+      var top = box(bar.x, 0, bar.z, 0.85, bar.height, 0.85, col);
+      addPoint(bar.id, bar.label,
+        bar.kind + " — " + bar.governor + ". " + (bar.detail || "") +
+        (bar.alert ? " Alerte : " + bar.alert
+                   : " Aucune alerte enregistrée.") +
+        " Hauteur neutre symbolique, position symbolique.",
+        bar.status, top, PALE, 1.6, bars.length <= 24);
+    });
+  } else if (scene === "trone") {
+    var gx, gz;
+    for (gx = -5; gx <= 5; gx++) {
+      line([gx,-1.6,-6],[gx,-1.6,8], shade(GOLD, gx === 0 ? 0.9 : 0.35));
+    }
+    for (gz = -6; gz <= 8; gz++) {
+      line([-5,-1.6,gz],[5,-1.6,gz], shade(BLUE, 0.4));
+    }
+    [-4.2, 4.2].forEach(function (px) {
+      [-4, -1, 2, 5].forEach(function (pz) {
+        box(px, -1.6, pz, 0.7, 4.6, 0.7, shade(PALE, 0.55));
+        box(px, 3.0, pz, 1.0, 0.35, 1.0, GOLD);
+      });
+    });
+    box(0, -1.6, -5.2, 3.4, 0.5, 1.8, shade(GOLD, 0.6));   // estrade
+    box(0, -1.1, -5.5, 1.3, 0.9, 0.9, shade(RED, 0.7));    // assise
+    box(0, -0.2, -5.95, 1.3, 2.6, 0.35, shade(GOLD, 0.85)); // dossier
+    box(0, 2.4, -5.95, 1.7, 0.4, 0.45, GOLD);              // couronne
+    addPoint("trone", "Trône impérial (symbolique)",
+      "Décor symbolique : aucune donnée fictive. Seuls les écrans " +
+      "affichent des compteurs réels.", "Spectacle", [0, 0.6, -5.5],
+      GOLD, 2.0, true);
+    var screens = data.screens || [];
+    var spots = [[-4.75, 0.8, -2.5, 0], [4.75, 0.8, -2.5, 0],
+                 [-4.75, 0.8, 0.5, 0], [4.75, 0.8, 0.5, 0],
+                 [0, 1.6, -6.4, 1]];
+    screens.slice(0, 5).forEach(function (s, idx) {
+      var sp = spots[idx];
+      if (sp[3]) { box(sp[0], sp[1] - 0.8, sp[2], 3.2, 1.6, 0.15, GREEN); }
+      else { box(sp[0], sp[1] - 0.8, sp[2], 0.15, 1.6, 2.2, GREEN); }
+      addPoint(s.id, s.label, s.detail, "Écran réel",
+               [sp[0], sp[1], sp[2]], PALE, 2.0, true);
+    });
+  }
+
+  // ---- état caméra
+  var throne = scene === "trone";
+  var rotX = scene === "relief" ? 0.65 : 0.25, rotY = 0.6;
+  var dist = scene === "regnes" ? 6.4 : scene === "relief" ? 7.0 : 4.6;
+  var cam = {x: 0, y: 0.2, z: 6.5, yaw: 0, pitch: -0.05};
+  var home = {rotX: rotX, rotY: rotY, dist: dist};
+  var autoRotate = !reduced && !throne;
+  var userPaused = false, visible = true, raf = null, selected = null;
+
+  function select(id) {
+    var found = null;
+    points.forEach(function (p) { if (p.id === id) { found = p; } });
+    if (!found) { return; }
+    selected = found;
+    panelTitle.textContent = found.label;
+    panelStatus.textContent = found.status || "";
+    panelDetail.textContent = found.detail || "";
+    drawOnce();
+  }
+  section.querySelectorAll("[data-v3d-select]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      select(btn.getAttribute("data-v3d-select"));
+    });
+  });
+  var pauseBtn = section.querySelector("[data-v3d-pause]");
+  if (pauseBtn) {
+    if (reduced) {
+      pauseBtn.textContent = "Rotation automatique désactivée " +
+        "(animations réduites)";
+      pauseBtn.setAttribute("aria-pressed", "true");
+    }
+    pauseBtn.addEventListener("click", function () {
+      userPaused = !userPaused;
+      pauseBtn.setAttribute("aria-pressed", userPaused ? "true" : "false");
+      pauseBtn.textContent = userPaused ? "Reprendre la rotation"
+                                        : "Mettre la rotation en pause";
+      schedule();
+    });
+  }
+  var resetBtn = section.querySelector("[data-v3d-reset]");
+  if (resetBtn) {
+    resetBtn.addEventListener("click", function () {
+      rotX = home.rotX; rotY = home.rotY; dist = home.dist;
+      cam = {x: 0, y: 0.2, z: 6.5, yaw: 0, pitch: -0.05};
+      drawOnce();
+    });
+  }
+  function move(dir) {
+    var step = 0.45, s = Math.sin(cam.yaw), c = Math.cos(cam.yaw);
+    if (dir === "avant") { cam.x -= s * step; cam.z -= c * step; }
+    if (dir === "arriere") { cam.x += s * step; cam.z += c * step; }
+    if (dir === "gauche") { cam.x -= c * step; cam.z += s * step; }
+    if (dir === "droite") { cam.x += c * step; cam.z -= s * step; }
+    cam.x = Math.max(-4, Math.min(4, cam.x));
+    cam.z = Math.max(-3.4, Math.min(7.4, cam.z));
+    drawOnce();
+  }
+  section.querySelectorAll("[data-v3d-move]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      move(btn.getAttribute("data-v3d-move"));
+    });
+  });
+
+  // ---- matrices (column-major, écrites à la main)
+  function perspective(fov, aspect, near, far) {
+    var f = 1 / Math.tan(fov / 2), nf = 1 / (near - far);
+    return [f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1,
+            0,0,2*far*near*nf,0];
+  }
+  function multiply(a, b) {
+    var out = new Array(16), col, row, k;
+    for (col = 0; col < 4; col++) {
+      for (row = 0; row < 4; row++) {
+        var sum = 0;
+        for (k = 0; k < 4; k++) { sum += a[k*4+row] * b[col*4+k]; }
+        out[col*4+row] = sum;
+      }
+    }
+    return out;
+  }
+  function rotXm(a) { var c=Math.cos(a), s=Math.sin(a);
+    return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]; }
+  function rotYm(a) { var c=Math.cos(a), s=Math.sin(a);
+    return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]; }
+  function transM(x, y, z) { return [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]; }
+  function mvp() {
+    var aspect = canvas.width / Math.max(1, canvas.height);
+    var proj = perspective(0.9, aspect, 0.1, 60);
+    if (throne) {
+      return multiply(proj, multiply(rotXm(cam.pitch),
+        multiply(rotYm(cam.yaw), transM(-cam.x, -cam.y, -cam.z))));
+    }
+    return multiply(proj, multiply(transM(0, 0, -dist),
+      multiply(rotXm(rotX), rotYm(rotY))));
+  }
+  function project(p, m) {
+    var x=p.x, y=p.y, z=p.z;
+    var cx=m[0]*x+m[4]*y+m[8]*z+m[12], cy=m[1]*x+m[5]*y+m[9]*z+m[13];
+    var cz=m[2]*x+m[6]*y+m[10]*z+m[14], cw=m[3]*x+m[7]*y+m[11]*z+m[15];
+    if (cw <= 0.01) { return null; }
+    var rect = canvas.getBoundingClientRect();
+    return {sx: (cx/cw*0.5+0.5) * rect.width,
+            sy: (0.5-cy/cw*0.5) * rect.height,
+            behind: cz/cw < -1 || cz/cw > 1};
+  }
+
+  // ---- WebGL
+  var gl = null, program = null, buffers = {};
+  function initGL() {
+    try {
+      gl = canvas.getContext("webgl", {antialias: true}) ||
+           canvas.getContext("experimental-webgl");
+    } catch (e) { gl = null; }
+    if (!gl) { return false; }
+    var vs = "attribute vec3 aPos; attribute vec3 aCol; attribute float aSize;" +
+      "uniform mat4 uMvp; uniform float uPoint; varying vec3 vCol;" +
+      "void main(){ vCol=aCol; vec4 mv=uMvp*vec4(aPos,1.0);" +
+      "gl_Position=mv;" +
+      "gl_PointSize = uPoint>0.5 ? clamp(aSize*160.0/max(1.0,-mv.z),2.0,42.0)" +
+      " : 1.0; }";
+    var fs = "precision mediump float; varying vec3 vCol; uniform float uPoint;" +
+      "void main(){ if(uPoint>0.5){ vec2 d=gl_PointCoord-vec2(0.5);" +
+      "if(dot(d,d)>0.25) discard; } gl_FragColor=vec4(vCol,1.0); }";
+    function shader(type, src) {
+      var sh = gl.createShader(type);
+      gl.shaderSource(sh, src); gl.compileShader(sh);
+      return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null;
+    }
+    var vsh = shader(gl.VERTEX_SHADER, vs), fsh = shader(gl.FRAGMENT_SHADER, fs);
+    if (!vsh || !fsh) { return false; }
+    program = gl.createProgram();
+    gl.attachShader(program, vsh); gl.attachShader(program, fsh);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) { return false; }
+    gl.useProgram(program);
+    gl.enable(gl.DEPTH_TEST);
+    function makeBuffer(dataArr) {
+      var buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dataArr),
+                    gl.STATIC_DRAW);
+      return {buf: buf, count: dataArr.length / 6};
+    }
+    buffers.lines = makeBuffer(lines);
+    buffers.tris = makeBuffer(tris);
+    buffers.points = gl.createBuffer();
+    return true;
+  }
+  function bindAttribs(withSize) {
+    var stride = withSize ? 28 : 24;
+    var aPos = gl.getAttribLocation(program, "aPos");
+    var aCol = gl.getAttribLocation(program, "aCol");
+    var aSize = gl.getAttribLocation(program, "aSize");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(aCol);
+    gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, stride, 12);
+    if (withSize) {
+      gl.enableVertexAttribArray(aSize);
+      gl.vertexAttribPointer(aSize, 1, gl.FLOAT, false, stride, 24);
+    } else if (aSize >= 0) {
+      gl.disableVertexAttribArray(aSize);
+      gl.vertexAttrib1f(aSize, 1.0);
+    }
+  }
+  function drawGL() {
+    var m = mvp();
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(DARK[0], DARK[1], DARK[2], 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.uniformMatrix4fv(gl.getUniformLocation(program, "uMvp"),
+                        false, m);
+    var uPoint = gl.getUniformLocation(program, "uPoint");
+    gl.uniform1f(uPoint, 0);
+    if (buffers.tris.count) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffers.tris.buf);
+      bindAttribs(false);
+      gl.drawArrays(gl.TRIANGLES, 0, buffers.tris.count);
+    }
+    if (buffers.lines.count) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffers.lines.buf);
+      bindAttribs(false);
+      gl.drawArrays(gl.LINES, 0, buffers.lines.count);
+    }
+    var arr = [];
+    points.forEach(function (p) {
+      arr.push(p.x, p.y, p.z, p.col[0], p.col[1], p.col[2], p.size * 3);
+    });
+    if (selected) {
+      arr.push(selected.x, selected.y, selected.z, 1, 1, 1,
+               selected.size * 5.2);
+    }
+    gl.uniform1f(uPoint, 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers.points);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr),
+                  gl.DYNAMIC_DRAW);
+    bindAttribs(true);
+    gl.drawArrays(gl.POINTS, 0, arr.length / 7);
+    updateLabels(m);
+  }
+
+  // ---- repli 2D honnête (WebGL indisponible)
+  function draw2D() {
+    var ctx = canvas.getContext("2d");
+    if (!ctx) { return; }
+    var w = canvas.width, h = canvas.height;
+    ctx.fillStyle = "#101827"; ctx.fillRect(0, 0, w, h);
+    var m = mvp();
+    function px(p) {
+      var pr = project(p, m);
+      if (!pr) { return null; }
+      var rect = canvas.getBoundingClientRect();
+      return [pr.sx / rect.width * w, pr.sy / rect.height * h];
+    }
+    ctx.strokeStyle = "rgba(120,160,220,0.55)"; ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (var i = 0; i + 11 < lines.length; i += 12) {
+      var a = px({x: lines[i], y: lines[i+1], z: lines[i+2]});
+      var b = px({x: lines[i+6], y: lines[i+7], z: lines[i+8]});
+      if (a && b) { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+    }
+    ctx.stroke();
+    points.forEach(function (p) {
+      var s = px(p);
+      if (!s) { return; }
+      ctx.fillStyle = "rgb(" + Math.round(p.col[0]*255) + "," +
+        Math.round(p.col[1]*255) + "," + Math.round(p.col[2]*255) + ")";
+      ctx.beginPath();
+      ctx.arc(s[0], s[1], Math.max(2.5, p.size * 2), 0, Math.PI * 2);
+      ctx.fill();
+    });
+    updateLabels(m);
+  }
+
+  // ---- étiquettes HTML superposées
+  var labelEls = labelDefs.map(function (def) {
+    var el = document.createElement("span");
+    el.className = "v3d-label";
+    el.textContent = def.text;
+    labelsBox.appendChild(el);
+    return {def: def, el: el};
+  });
+  function updateLabels(m) {
+    labelEls.forEach(function (item) {
+      var pr = project(item.def, m);
+      if (!pr || pr.behind) { item.el.style.display = "none"; return; }
+      item.el.style.display = "";
+      item.el.style.left = pr.sx + "px";
+      item.el.style.top = pr.sy + "px";
+    });
+  }
+
+  // ---- boucle bornée : pause hors écran, onglet caché, bouton pause
+  var glOk = initGL();
+  if (!glOk) { fallback.hidden = false; }
+  function resize() {
+    var rect = canvas.getBoundingClientRect();
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.max(50, Math.round(rect.width * dpr));
+    canvas.height = Math.max(50, Math.round(rect.height * dpr));
+    drawOnce();
+  }
+  function drawOnce() { if (glOk) { drawGL(); } else { draw2D(); } }
+  function loop() {
+    raf = null;
+    if (!visible || document.hidden) { return; }
+    if (autoRotate && !userPaused) { rotY += 0.0035; }
+    drawOnce();
+    if (autoRotate && !userPaused) { raf = requestAnimationFrame(loop); }
+  }
+  function schedule() {
+    if (raf === null && visible && !document.hidden) {
+      raf = requestAnimationFrame(loop);
+    }
+  }
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver(function (entries) {
+      visible = entries[0].isIntersecting;
+      if (visible) { schedule(); }
+    }).observe(canvas);
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { schedule(); }
+  });
+  window.addEventListener("resize", resize);
+
+  // ---- interactions : glisser, molette, pincement, clic de sélection
+  var pointers = {}, dragMoved = 0, lastX = 0, lastY = 0, pinchDist = 0;
+  canvas.addEventListener("pointerdown", function (ev) {
+    pointers[ev.pointerId] = {x: ev.clientX, y: ev.clientY};
+    lastX = ev.clientX; lastY = ev.clientY; dragMoved = 0;
+    canvas.setPointerCapture(ev.pointerId);
+  });
+  canvas.addEventListener("pointermove", function (ev) {
+    if (!pointers[ev.pointerId]) { return; }
+    pointers[ev.pointerId] = {x: ev.clientX, y: ev.clientY};
+    var ids = Object.keys(pointers);
+    if (ids.length === 2 && !throne) {
+      var p1 = pointers[ids[0]], p2 = pointers[ids[1]];
+      var d = Math.hypot(p1.x - p2.x, p1.y - p2.y);
+      if (pinchDist > 0 && d > 0) {
+        dist = Math.max(2.2, Math.min(10, dist * pinchDist / d));
+      }
+      pinchDist = d; dragMoved = 99; drawOnce(); return;
+    }
+    var dx = ev.clientX - lastX, dy = ev.clientY - lastY;
+    lastX = ev.clientX; lastY = ev.clientY;
+    dragMoved += Math.abs(dx) + Math.abs(dy);
+    if (throne) {
+      cam.yaw -= dx * 0.004;
+      cam.pitch = Math.max(-0.9, Math.min(0.9, cam.pitch - dy * 0.004));
+    } else {
+      rotY += dx * 0.006;
+      rotX = Math.max(-1.4, Math.min(1.4, rotX + dy * 0.006));
+    }
+    drawOnce();
+  });
+  function endPointer(ev) {
+    var wasDrag = dragMoved > 6;
+    delete pointers[ev.pointerId];
+    if (Object.keys(pointers).length < 2) { pinchDist = 0; }
+    if (wasDrag) { return; }
+    var rect = canvas.getBoundingClientRect();
+    var mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+    var m = mvp(), best = null, bestD = 30;
+    points.forEach(function (p) {
+      if (scene === "globe") {
+        // marqueur au dos du globe : non cliquable
+        var cy = Math.cos(rotY), sy = Math.sin(rotY);
+        var cx = Math.cos(rotX), sx = Math.sin(rotX);
+        var z1 = -p.x * sy + p.z * cy;
+        var y1 = p.y * cx - z1 * sx;
+        var z2 = p.y * sx + z1 * cx;
+        if (z2 < 0.12) { return; }
+        void y1;
+      }
+      var pr = project(p, m);
+      if (!pr || pr.behind) { return; }
+      var d = Math.hypot(pr.sx - mx, pr.sy - my);
+      if (d < bestD) { bestD = d; best = p; }
+    });
+    if (best) { select(best.id); }
+  }
+  canvas.addEventListener("pointerup", endPointer);
+  canvas.addEventListener("pointercancel", function (ev) {
+    delete pointers[ev.pointerId]; pinchDist = 0;
+  });
+  canvas.addEventListener("wheel", function (ev) {
+    if (throne) { return; }
+    ev.preventDefault();
+    dist = Math.max(2.2, Math.min(10,
+      dist * (ev.deltaY > 0 ? 1.1 : 0.9)));
+    drawOnce();
+  }, {passive: false});
+  canvas.addEventListener("keydown", function (ev) {
+    var key = ev.key;
+    if (throne) {
+      var k = key.toLowerCase();
+      if (key === "ArrowUp" || k === "z" || k === "w") { move("avant"); }
+      else if (key === "ArrowDown" || k === "s") { move("arriere"); }
+      else if (key === "ArrowLeft" || k === "q" || k === "a") { move("gauche"); }
+      else if (key === "ArrowRight" || k === "d") { move("droite"); }
+      else { return; }
+      ev.preventDefault(); return;
+    }
+    if (key === "ArrowLeft") { rotY -= 0.12; }
+    else if (key === "ArrowRight") { rotY += 0.12; }
+    else if (key === "ArrowUp") { rotX = Math.max(-1.4, rotX - 0.1); }
+    else if (key === "ArrowDown") { rotX = Math.min(1.4, rotX + 0.1); }
+    else if (key === "+" || key === "=") { dist = Math.max(2.2, dist * 0.9); }
+    else if (key === "-") { dist = Math.min(10, dist * 1.1); }
+    else if (key === "0") { rotX = home.rotX; rotY = home.rotY; dist = home.dist; }
+    else { return; }
+    ev.preventDefault();
+    drawOnce();
+  });
+
+  resize();
+  schedule();
+})();
+</script>
+"""

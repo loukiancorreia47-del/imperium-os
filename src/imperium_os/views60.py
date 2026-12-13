@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from urllib.parse import urlencode
 
-from .empire60 import FAVORITE_KINDS, KIND_LABELS, LIST_MODULES
+from .empire60 import (COMMENT_KINDS, FAVORITE_KINDS, KIND_LABELS,
+                       LIST_MODULES)
 from .views import esc
 
 
@@ -81,6 +82,38 @@ def _fav_form(csrf, kind, ref_id, is_favorite, label=None, suffix=""):
             f'<input type="hidden" name="ref_id" value="{esc(ref_id)}">'
             f'<button type="submit" class="btn ghost small">'
             f'{esc(text)}</button></form>')
+
+
+def fiche_actions_html(csrf, kind, ref_id, state):
+    """Boutons favori + commentaire branchés sur une ancienne fiche
+    (décision, archive, personnel, département, objectif…), en
+    réutilisant les POST V6 existants. ``state`` vient de
+    V60Service.fiche_states ; None (objet invisible) = rien affiché,
+    aucune fuite. Le commentaire se publie sur place (retour à la
+    fiche via Referer validé côté web60), le fil complet reste sur
+    la fiche V6.0."""
+    if not state:
+        return ""
+    comments = state.get("comments", 0)
+    label = (f"Commentaires ({comments})" if comments
+             else "Commenter")
+    return (
+        '<div class="fiche-actions">'
+        + _fav_form(csrf, kind, ref_id, bool(state.get("favorite")))
+        + f'<a class="btn ghost small" '
+          f'href="/v60/objets/{esc(kind)}/{int(ref_id)}#discussion">'
+          f'{esc(label)}</a>'
+        + f'<details class="fiche-commenter"><summary>'
+          f'Ajouter un commentaire</summary>'
+          f'<form method="post" action="/v60/commentaires">{_csrf(csrf)}'
+          f'<input type="hidden" name="kind" value="{esc(kind)}">'
+          f'<input type="hidden" name="ref_id" value="{int(ref_id)}">'
+          f'<label for="comment-{esc(kind)}-{int(ref_id)}">'
+          f'Votre commentaire</label>'
+          f'<textarea id="comment-{esc(kind)}-{int(ref_id)}" '
+          f'name="body" rows="3" required maxlength="4000"></textarea>'
+          f'<button class="btn small" type="submit">Publier</button>'
+          f'</form></details></div>')
 
 
 # --------------------------------------------------------------------- hub
@@ -249,7 +282,9 @@ _FIELD_LABELS = {
     "due_at": "Échéance", "project": "Projet", "progress": "Progression",
     "target_date": "Échéance", "created_at": "Créé le",
     "created_by": "Créé par", "updated_at": "Modifié le",
-    "updated_by": "Modifié par",
+    "updated_by": "Modifié par", "function": "Fonction",
+    "rank": "Grade", "director": "Directeur",
+    "position": "Position", "description": "Description",
 }
 _BODY_FIELDS = ("body", "content", "notes", "description")
 
@@ -289,8 +324,8 @@ def object_page(user, csrf, detail, notice="", error=""):
             body += (f'<pre class="doc">{esc(fields[key])}</pre>')
             break
     body += "</section>"
-    if kind in ("decision", "document"):
-        body += '<section><h2>Discussion</h2>'
+    if kind in COMMENT_KINDS:
+        body += '<section id="discussion"><h2>Discussion</h2>'
         if detail["comments"]:
             for comment in detail["comments"]:
                 body += _comment_html(user, csrf, comment, kind, ref_id)
@@ -656,9 +691,41 @@ def trash_page(user, csrf, trash, notice="", error=""):
         f'{" selected" if trash["direction"] == "asc" else ""}>'
         f'Croissant</option></select>'
         f'<button type="submit" class="btn">Filtrer</button></form>')
+    total_all = trash.get("total_all", trash["total"])
+    if total_all:
+        body += (
+            '<section class="card danger-zone"><h2>Purge définitive'
+            '</h2><p class="muted">Supprime définitivement les '
+            f'{total_all} élément(s) de la corbeille (toutes '
+            'origines, filtre ignoré), leurs versions, leurs '
+            'commentaires et les copies de corbeille (payloads, '
+            'y compris restaurés). Irréversible. Double validation : '
+            'tapez '
+            'PURGER et cochez la case ; le serveur revérifie aussi '
+            'que l\'effectif n\'a pas changé depuis cet affichage.'
+            '</p>'
+            f'<form method="post" action="/v60/corbeille/purger" '
+            f'data-confirm="Purger définitivement {total_all} '
+            f'élément(s) de la corbeille ? Cette suppression est '
+            f'irréversible, Votre Majesté.">{_csrf(csrf)}'
+            f'<input type="hidden" name="expected_count" '
+            f'value="{total_all}">'
+            '<label for="purge-confirmation">Tapez PURGER pour '
+            'confirmer</label>'
+            '<input id="purge-confirmation" name="confirmation" '
+            'required autocomplete="off" '
+            'placeholder="PURGER">'
+            '<label class="switch"><input type="checkbox" '
+            'name="acknowledged" value="1" required> Je reconnais '
+            'que cette purge est définitive et irréversible.'
+            '</label>'
+            '<button class="btn danger-solid" type="submit">'
+            'Purger la corbeille</button></form></section>')
     if not trash["items"]:
         body += _empty("La corbeille est vide : tout est en ordre, "
-                       "Votre Majesté.")
+                       "Votre Majesté." if not total_all else
+                       "Aucun élément pour ce filtre ; la purge "
+                       "ci-dessus concerne toute la corbeille.")
         return body
     body += ('<section class="card"><div class="table-wrap"><table>'
              '<thead><tr><th>Élément</th><th>Type</th><th>Supprimé le'

@@ -48,8 +48,20 @@ def _render(app, handler, user, csrf, path, notice="", error="",
                               v5.maintenance_kpis(), v5.integrity_report(),
                               notice, error)
     elif path == "/goals":
-        body = views50.goals_page(user, csrf, v5.list_goals(),
-                                  user.can("goals.manage"), notice, error)
+        goals = v5.list_goals()
+        actions = {}
+        try:
+            from . import web60 as _web60
+            states = _web60.get_service(app).fiche_states(
+                user, "objectif", [g["id"] for g in goals])
+            actions = {ref: _web60.views60.fiche_actions_html(
+                csrf, "objectif", ref, state)
+                for ref, state in states.items()}
+        except Exception:
+            actions = {}
+        body = views50.goals_page(user, csrf, goals,
+                                  user.can("goals.manage"), notice,
+                                  error, actions_by_id=actions)
     elif path == "/maintenance":
         body = views50.maintenance_page(
             user, csrf, v5.list_equipment(), v5.list_interventions(),

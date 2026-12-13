@@ -51,8 +51,8 @@ class V60Base(unittest.TestCase):
 class TestSchemaV8(V60Base):
     def test_migration_idempotente_sans_perte(self):
         decision = self.decision()
-        self.assertEqual(migrate_v8(self.db), 8)
-        self.assertEqual(migrate_v8(self.db), 8)  # rejouable
+        self.assertGreaterEqual(migrate_v8(self.db), 8)
+        self.assertGreaterEqual(migrate_v8(self.db), 8)  # rejouable
         ensure_schema(self.db)
         tables = {r[0] for r in self.db.query(
             "SELECT name FROM sqlite_master WHERE type='table'")}

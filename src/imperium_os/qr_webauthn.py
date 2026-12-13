@@ -43,8 +43,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import struct
+from urllib.parse import urlparse
 
 __all__ = [
     "qr_svg",
@@ -806,9 +808,66 @@ def _webauthn_error(reason: str) -> ValueError:
     return ValueError(f"Vérification WebAuthn échouée : {reason}")
 
 
+def _is_loopback_hostname(hostname: str) -> bool:
+    """Hôtes pour lesquels HTTP reste un contexte sécurisé (WebAuthn)."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_expected_origin(expected_origin: str, rp_id: str = "") -> str:
+    """Valide l'origine attendue et sa cohérence avec le RP ID.
+
+    Seules sont acceptées : ``https://hôte[:port]`` (tout hôte) et
+    ``http://hôte-loopback[:port]`` (contexte sécurisé navigateur).
+    Ni chemin, ni requête, ni fragment, ni identifiants, ni port par
+    défaut explicite (la sérialisation d'origine du navigateur l'omet :
+    ``https://hôte:443`` ne correspondrait jamais au clientDataJSON).
+    Si ``rp_id`` est fourni, il doit être l'hôte de l'origine ou un
+    domaine parent de celui-ci. Retourne l'origine normalisée.
+    """
+    if not isinstance(expected_origin, str) or not expected_origin \
+            or len(expected_origin) > 512 \
+            or any(ord(c) < 33 or ord(c) == 127 for c in expected_origin):
+        raise _webauthn_error("origine attendue invalide")
+    parsed = urlparse(expected_origin)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if scheme not in ("http", "https") or not hostname \
+            or parsed.username or parsed.password \
+            or parsed.path not in ("",) or parsed.query or parsed.fragment:
+        raise _webauthn_error("origine attendue invalide")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise _webauthn_error("origine attendue invalide") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise _webauthn_error("origine attendue invalide")
+    if (scheme == "https" and port == 443) \
+            or (scheme == "http" and port == 80):
+        raise _webauthn_error(
+            "origine attendue incohérente (port par défaut explicite)")
+    if scheme == "http" and not _is_loopback_hostname(hostname):
+        raise _webauthn_error(
+            "origine HTTP non loopback refusée (HTTPS requis)")
+    if rp_id:
+        rp = str(rp_id).strip().lower().rstrip(".")
+        if not rp or (hostname != rp and not hostname.endswith("." + rp)):
+            raise _webauthn_error("origine incohérente avec le RP ID")
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{host_part}" + (f":{port}" if port else "")
+
+
 def _parse_client_data(client_data_json: bytes, expected_type: str,
                        expected_challenge_b64url: str,
-                       expected_origin: str) -> None:
+                       expected_origin: str, rp_id: str = "") -> None:
+    # L'origine attendue elle-même est validée : un appelant ne peut pas
+    # faire accepter http://hôte-public ou une origine incohérente.
+    expected_origin = validate_expected_origin(expected_origin, rp_id)
     try:
         client_data = json.loads(client_data_json.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -817,7 +876,7 @@ def _parse_client_data(client_data_json: bytes, expected_type: str,
         raise _webauthn_error("données client illisibles")
     if client_data.get("type") != expected_type:
         raise _webauthn_error("type d'opération inattendu")
-    if client_data.get("crossOrigin") is True:
+    if client_data.get("crossOrigin") not in (False, None):
         raise _webauthn_error("origine croisée refusée")
     challenge = client_data.get("challenge")
     if not isinstance(challenge, str):
@@ -869,7 +928,7 @@ def verify_registration(attestation_object_b64url: str,
         raise _webauthn_error("encodage base64url invalide") from None
     _parse_client_data(
         client_data_json, "webauthn.create",
-        expected_challenge_b64url, expected_origin,
+        expected_challenge_b64url, expected_origin, rp_id,
     )
     try:
         attestation = cbor_decode(attestation_object)
@@ -947,7 +1006,7 @@ def verify_assertion(public_key_x: int, public_key_y: int,
         raise _webauthn_error("encodage base64url invalide") from None
     _parse_client_data(
         client_data_json, "webauthn.get",
-        expected_challenge_b64url, expected_origin,
+        expected_challenge_b64url, expected_origin, rp_id,
     )
     _flags, sign_count, _offset = _parse_auth_data(auth_data, rp_id)
     if not (sign_count == 0 and stored_sign_count == 0):

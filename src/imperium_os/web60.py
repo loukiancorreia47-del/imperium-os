@@ -47,7 +47,8 @@ NAV_ITEMS = (
 )
 
 _OBJECT_RE = re.compile(
-    r"^/v60/objets/(decision|document|objectif|tache)/(\d+)$")
+    r"^/v60/objets/(decision|document|objectif|tache|personnel|"
+    r"departement)/(\d+)$")
 _LIST_RE = re.compile(r"^/v60/listes/([a-z]+)$")
 _IMPORT_RE = re.compile(r"^/v60/import/(\d+)$")
 _IMPORT_ACTION_RE = re.compile(
@@ -73,6 +74,7 @@ _POST_PERMISSION = {
     "/v60/vues/supprimer": "savedviews.use",
     "/v60/import/apercu": "v60.view",
     "/v60/corbeille/restaurer": "trash.manage",
+    "/v60/corbeille/purger": "trash.manage",
 }
 _TITLES = {
     "/v60": "Centre V6.0", "/v60/favoris": "Vos favoris",
@@ -426,8 +428,11 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
             service.add_comment(
                 user, kind, ref_id, form.get("body", ""),
                 _int(form, "parent_id") if parent else None, ip)
+            # Retour à la fiche d'origine (ancienne fiche ou fiche
+            # V6.0) : Referer interne validé, jamais d'URL externe.
             return _redirect(
-                handler, f"/v60/objets/{kind}/{ref_id}",
+                handler,
+                _back_path(handler, f"/v60/objets/{kind}/{ref_id}"),
                 notice="Commentaire publié.")
         if path == "/v60/commentaires/supprimer":
             service.delete_comment(user, _int(form, "comment_id"), ip)
@@ -459,6 +464,15 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
             preview = service.start_import(
                 user, form.get("target", ""), fmt, payload, ip)
             return _redirect(handler, f"/v60/import/{preview['id']}")
+        if path == "/v60/corbeille/purger":
+            result = service.purge_trash(
+                user, form.get("confirmation", ""),
+                acknowledged=form.get("acknowledged") == "1",
+                expected_count=form.get("expected_count"), ip=ip)
+            return _redirect(
+                handler, "/v60/corbeille",
+                notice=f"Corbeille purgée définitivement : "
+                       f"{result['purged']} élément(s) supprimé(s).")
         if path == "/v60/corbeille/restaurer":
             result = service.restore_trash_item(
                 user, form.get("source", ""),
@@ -479,15 +493,19 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
             "/v60/vues/supprimer": "/v60/vues",
             "/v60/import/apercu": "/v60/import",
             "/v60/corbeille/restaurer": "/v60/corbeille",
+            "/v60/corbeille/purger": "/v60/corbeille",
             "/v60/commentaires/supprimer": "/v60",
         }
         if path == "/v60/commentaires":
             kind = form.get("kind", "")
             ref_id = form.get("ref_id", "")
-            if kind in ("decision", "document") and \
+            if kind in ("decision", "document", "objectif", "tache",
+                        "personnel", "departement") and \
                     str(ref_id).isdigit():
                 return _redirect(
-                    handler, f"/v60/objets/{kind}/{ref_id}",
+                    handler,
+                    _back_path(handler,
+                               f"/v60/objets/{kind}/{ref_id}"),
                     error=str(exc))
             return _redirect(handler, "/v60", error=str(exc))
         return _redirect(

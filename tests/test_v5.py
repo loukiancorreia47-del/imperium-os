@@ -15,7 +15,10 @@ from imperium_os.identity import IdentityService
 
 class V5Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self._tmpdir = tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True)
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp = self._tmpdir.name
         self.db = Database(os.path.join(self.tmp, "t.db"))
         self.identity = IdentityService(self.db)
         self.user = self.identity.create_emperor(
@@ -153,15 +156,17 @@ class TestWebhooks(V5Base):
 
 class TestMigration(unittest.TestCase):
     def test_v5_vers_v6_sans_perte(self):
-        tmp = tempfile.mkdtemp()
-        path = os.path.join(tmp, "t.db")
+        tmpdir = tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True)
+        self.addCleanup(tmpdir.cleanup)
+        path = os.path.join(tmpdir.name, "t.db")
         db = Database(path)
         identity = IdentityService(db)
         identity.create_emperor("empereur", "Sa Majesté",
                                 "motdepasse-tres-long-1")
         db.execute("PRAGMA user_version = 5")
         db2 = Database(path)  # réouverture = migration v6
-        self.assertEqual(db2.schema_version(), 8)
+        self.assertEqual(db2.schema_version(), 9)
         users = db2.query("SELECT username FROM users")
         self.assertEqual(users[0]["username"], "empereur")
         v5 = V5Service(db2)
@@ -177,8 +182,8 @@ class StreamingV5Tests(unittest.TestCase):
         from imperium_os.assistant import AssistantService
         db = Database(":memory:")
         identity = IdentityService(db)
-        emp = identity.create_emperor("empereur", "MotDePasse!2026",
-                                      "Sa Majesté")
+        emp = identity.create_emperor("empereur", "Sa Majesté",
+                                      "MotDePasse-Imperial!2026")
         return db, AssistantService(db, stream_transport=stream_transport), emp
 
     def test_flux_fragments_puis_done(self):

@@ -18,6 +18,9 @@ Index de la documentation. Pour Sa Majesté, dans l'ordre d'utilité :
 
 ## Comprendre (architecture par version)
 
+- [ARCHITECTURE_V65.md](ARCHITECTURE_V65.md) — V6.5 intelligence, 3D, sécurité maximale (schéma v9).
+- [SECURITE_V65.md](SECURITE_V65.md) — audit de sécurité, durcissement, limites.
+- [ARCHITECTURE_V6.md](ARCHITECTURE_V6.md) — V6.0 profondeur produit (schéma v8).
 - [ARCHITECTURE_V5_5.md](ARCHITECTURE_V5_5.md) — V5.5 « Sans relâche »
   (version 5.5.0, schéma v7), limites honnêtes.
 - [ARCHITECTURE_V5.md](ARCHITECTURE_V5.md) — V5.

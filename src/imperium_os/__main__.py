@@ -12,8 +12,11 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .hardening55 import (HardeningError, generate_self_signed_cert,
-                          https_setup_instructions, tls_diagnostic)
+
+# hardening55 (TLS/certificats) n'est importé que sur les chemins
+# --make-cert/--check-tls/--cert : le démarrage ordinaire ne paie
+# pas son import (mesuré : démarrage complet ~0,29 s, voir rapport
+# V6.5 interface).
 
 
 def _env_port() -> int:
@@ -27,6 +30,9 @@ def _env_port() -> int:
 
 
 def _make_cert(directory: str, force: bool) -> int:
+    from .hardening55 import (HardeningError,
+                              generate_self_signed_cert,
+                              https_setup_instructions)
     folder = Path(directory)
     cert = folder / "imperium-cert.pem"
     key = folder / "imperium-key.pem"
@@ -45,6 +51,7 @@ def _make_cert(directory: str, force: bool) -> int:
 
 
 def _check_tls(cert: str, key: str, host: str) -> int:
+    from .hardening55 import tls_diagnostic
     if not cert or not key:
         print("--check-tls exige --cert et --key.", file=sys.stderr)
         return 2
@@ -113,6 +120,7 @@ def main() -> None:
     # Valider la paire TLS AVANT d'ouvrir le port : erreur claire plutôt
     # qu'un traceback après liaison du socket.
     if args.cert:
+        from .hardening55 import tls_diagnostic
         report = tls_diagnostic(args.cert, args.key,
                                 hostnames=["localhost", "127.0.0.1", args.host])
         for warning in report["warnings"]:
@@ -158,20 +166,28 @@ def main() -> None:
             raise SystemExit(2)
         scheme = "https"
 
-    # Auto-vérification d'intégrité au démarrage (V5).
-    report = None
-    try:
-        from .empire50 import V5Service
-        report = V5Service(server.app.db).integrity_report()
-    except Exception:
-        report = None
     print(f"IMPERIUM OS v{__version__} — Ordinateur Impérial 7874 en ligne.")
-    if report is not None:
-        print("Intégrité de la base : "
-              + ("saine." if report["ok"] else
-                 "POINTS À VÉRIFIER — ouvrez Qualité et intégrité."))
     print(f"Interface : {scheme}://{args.host}:{args.port}/  (base : {args.db})")
     print("Ctrl+C pour arrêter.")
+    # Auto-vérification d'intégrité (V5) en parallèle du service :
+    # lecture seule, Database est thread-safe (connexion par
+    # opération) ; elle ne retarde plus la première réponse, ce qui
+    # compte sur une grosse base (integrity_check linéaire). Le
+    # résultat s'affiche dès qu'il est prêt, sans rien masquer.
+    def _integrity_in_background():
+        try:
+            from .empire50 import V5Service
+            report = V5Service(server.app.db).integrity_report()
+        except Exception:
+            return
+        print("Intégrité de la base : "
+              + ("saine." if report["ok"] else
+                 "POINTS À VÉRIFIER — ouvrez Qualité et intégrité."),
+              flush=True)
+
+    import threading
+    threading.Thread(target=_integrity_in_background,
+                     name="imperium-integrite", daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

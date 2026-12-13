@@ -379,7 +379,7 @@ class TestIntegrity(CoreBase):
         self.assertTrue(self.db.startup_integrity["ok"])
         report = self.db.verify_integrity()
         self.assertTrue(report["ok"])
-        self.assertEqual(report["schema_version"], 8)
+        self.assertEqual(report["schema_version"], 9)
         self.assertEqual(report["tables"]["missing"], [])
         self.assertTrue(all("name" in c and "ok" in c and "detail" in c
                             for c in report["checks"]))

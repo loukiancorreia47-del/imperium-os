@@ -74,7 +74,8 @@ def v5_hub(user, csrf, stats, kpis, integrity, notice="", error=""):
 
 
 # ---------------------------------------------------------------- objectifs
-def goals_page(user, csrf, goals, can_manage, notice="", error=""):
+def goals_page(user, csrf, goals, can_manage, notice="", error="",
+               actions_by_id=None):
     body = _head("V5 · Objectifs", "Objectifs impériaux",
                  "Vos cinq projets au même niveau, des étapes cochables, "
                  "une progression calculée — pas déclarée.", notice, error)
@@ -93,7 +94,8 @@ def goals_page(user, csrf, goals, can_manage, notice="", error=""):
         <p class="muted">{esc(goal['project'])}{(' · échéance ' + esc(goal['target_date'])) if goal['target_date'] else ''}
         · {goal['steps_done']}/{len(goal['steps'])} étape(s) · {goal['progress']} %</p>
         {_bar(goal['progress'])}
-        {('<p>' + esc(goal['description']) + '</p>') if goal['description'] else ''}'''
+        {('<p>' + esc(goal['description']) + '</p>') if goal['description'] else ''}
+        {(actions_by_id or {}).get(goal['id'], '')}'''
         if goal["steps"]:
             body += '<ul class="checklist">'
             for step in goal["steps"]:

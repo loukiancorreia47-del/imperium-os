@@ -365,7 +365,10 @@ class RateLimiterTests(unittest.TestCase):
 
 class AssistantRobustnessTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self._tmpdir = tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True)
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp = self._tmpdir.name
         self.db = Database(os.path.join(self.tmp, "t.db"))
         identity = IdentityService(self.db)
         self.emperor = identity.create_emperor(

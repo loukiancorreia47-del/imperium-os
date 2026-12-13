@@ -23,7 +23,10 @@ from imperium_os.identity import IdentityService
 
 class V55Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self._tmpdir = tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True)
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp = self._tmpdir.name
         self.db = Database(os.path.join(self.tmp, "t.db"))
         self.identity = IdentityService(self.db)
         self.empereur = self.identity.create_emperor(

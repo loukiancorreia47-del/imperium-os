@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from .db import Database, iso, utcnow
 from .hardening60 import ConcurrencyGate, Hardening60Error
+from .security_audit import maybe_detect_anomalies
 from .security import (hash_password, hash_recovery_code, hash_token, new_recovery_codes,
                        new_token, new_totp_secret, totp_counter_for, totp_uri,
                        validate_username, verify_password, verify_totp)
@@ -29,7 +30,9 @@ _READ_MODULES = {"departments.view", "decisions.view", "archives.view",
                  "reports.view", "transfer.use", "activity.view",
                  "help.view", "guardians.queue.view", "v60.view",
                  "favorites.use", "comments.use", "savedviews.use",
-                 "events.stream"}
+                 "events.stream", "v65.view", "suggestions.view",
+                 "semantic.view", "recurrence.use", "reminders.use",
+                 "presentation.view"}
 PERMISSIONS: dict[str, frozenset[str]] = {
     "EMPEREUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "users.create", "users.revoke",
@@ -48,6 +51,7 @@ PERMISSIONS: dict[str, frozenset[str]] = {
         "maintenance.manage", "calendar.manage", "automations.manage",
         "quality.manage", "webhooks.manage", "export.manage",
         "journal.manage", "remote.view", "guardians.queue.manage",
+        "recurrence.manage",
     }),
     "ADMINISTRATEUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "audit.view", "system.view",
@@ -56,6 +60,7 @@ PERMISSIONS: dict[str, frozenset[str]] = {
         "guardians.manage", "council.manage", "intel.view",
         "goals.manage", "maintenance.manage", "calendar.manage",
         "journal.manage", "remote.view", "guardians.queue.manage",
+        "recurrence.manage",
     }),
     "AGENT": frozenset(_READ_MODULES | {"dashboard.view"}),
 }
@@ -155,7 +160,7 @@ class IdentityService:
         if role not in ROLES:
             raise IdentityError("Rôle inconnu.")
         try:
-            password_hash = hash_password(password)
+            password_hash = hash_password(password, username)
         except ValueError as exc:
             raise IdentityError(str(exc)) from exc
         try:
@@ -262,6 +267,7 @@ class IdentityService:
         if not ok:
             self.db.audit("connexion.echec", row["id"] if row else None, username,
                           "Échec de connexion.", ip)
+            maybe_detect_anomalies(self.db)
             raise IdentityError(generic)
         return row
 
@@ -386,6 +392,7 @@ class IdentityService:
             " last_login_at = ? WHERE id = ?", (iso(now), user.id))
         self.db.audit("connexion.reussie", user.id, user.username,
                       "Connexion réussie.", ip)
+        maybe_detect_anomalies(self.db)
         return token
 
     def user_for_token(self, token: str) -> User | None:
@@ -410,11 +417,15 @@ class IdentityService:
                         new_password: str, keep_token: str = "",
                         ip: str = "") -> User:
         row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
-        if row is None or not verify_password(current_password or "",
-                                              row["password_hash"]):
+        if row is None:
+            raise IdentityError("Mot de passe actuel incorrect.")
+        # V6.5 : échecs comptés/verrouillés comme la connexion.
+        try:
+            self.verify_current_password(user, current_password or "", ip)
+        except IdentityError:
             raise IdentityError("Mot de passe actuel incorrect.")
         try:
-            password_hash = hash_password(new_password)
+            password_hash = hash_password(new_password, user.username)
         except ValueError as exc:
             raise IdentityError(str(exc)) from exc
         if verify_password(new_password, row["password_hash"]):
@@ -445,7 +456,8 @@ class IdentityService:
         if target.id == actor.id:
             raise IdentityError("Utilisez « Mon compte » pour changer votre propre mot de passe.")
         try:
-            password_hash = hash_password(temporary_password)
+            password_hash = hash_password(temporary_password,
+                                          target.username)
         except ValueError as exc:
             raise IdentityError(str(exc)) from exc
         self.db.execute(
@@ -460,44 +472,125 @@ class IdentityService:
                       "(temporaire, changement obligatoire à la connexion).", ip)
         return self.get_user(user_id)
 
-    def begin_totp_enrollment(self, user: User) -> dict:
-        """Prépare un secret TOTP (non actif tant qu'il n'est pas confirmé)."""
+    def verify_current_password(self, user: User, password: str,
+                                ip: str = "") -> None:
+        """Reconfirmation du mot de passe avant enrôlement d'un facteur.
+
+        Une session volée ne suffit plus à enregistrer un TOTP ou une clé
+        WebAuthn (persistance). Mêmes bornes que la connexion : porte de
+        concurrence PBKDF2, échecs comptés dans login_attempts (blocage
+        après MAX_FAILURES sur la fenêtre) et audit sans le mot de passe.
+        """
+        username = (user.username or "")[:128] if user else ""
+        if user is None or not user.is_active:
+            raise IdentityError("Mot de passe incorrect.")
+        if self._recent_failures(username, ip) >= MAX_FAILURES \
+                or self._recent_ip_failures(ip) >= MAX_FAILURES_PER_IP:
+            self.db.audit("compte.reconfirmation_bloquee", user.id, username,
+                          "Trop de reconfirmations de mot de passe échouées.",
+                          ip)
+            raise IdentityError(
+                "Trop de tentatives. Veuillez réessayer dans quelques minutes.")
+        row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
+        try:
+            with self._login_gate.slot((username, ip)):
+                if row is None or not row["is_active"]:
+                    verify_password(password or "", _DUMMY_HASH)
+                    ok = False
+                else:
+                    ok = verify_password(password or "", row["password_hash"])
+        except Hardening60Error:
+            raise IdentityError(
+                "Trop de tentatives simultanées. Veuillez réessayer "
+                "dans un instant.")
+        self.db.execute(
+            "INSERT INTO login_attempts(username, ip, success, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            (username, ip, 1 if ok else 0, iso(utcnow())))
+        if not ok:
+            self.db.audit("compte.reconfirmation_echec", user.id, username,
+                          "Reconfirmation du mot de passe refusée avant "
+                          "enrôlement d'un facteur d'authentification.", ip)
+            raise IdentityError(
+                "Mot de passe incorrect : la re-saisie du mot de passe "
+                "est exigée pour enregistrer un facteur d'authentification.")
+
+    def begin_totp_enrollment(self, user: User, password: str = "",
+                              ip: str = "") -> dict:
+        """Prépare un secret TOTP (non actif tant qu'il n'est pas confirmé).
+
+        Exige la re-saisie du mot de passe : le secret ne doit jamais être
+        révélé à une simple session (éventuellement volée)."""
+        self.verify_current_password(user, password, ip)
         if user.totp_enabled:
             raise IdentityError("La double authentification est déjà active.")
         secret = new_totp_secret()
-        self.db.execute("UPDATE users SET totp_secret = ? WHERE id = ?",
-                        (secret, user.id))
+        # Nouveau secret : l'ancien compteur anti-rejeu ne s'applique plus
+        # (le TOTP n'est pas actif ; confirm consommera son compteur).
+        updated = self.db.execute_rowcount(
+            "UPDATE users SET totp_secret = ?, last_totp_counter = -1"
+            " WHERE id = ? AND totp_enabled = 0", (secret, user.id))
+        if updated != 1:
+            raise IdentityError("La double authentification est déjà active.")
+        self.db.audit("compte.totp_enrolement_prepare", user.id, user.username,
+                      "Enrôlement TOTP préparé après reconfirmation du "
+                      "mot de passe (secret non actif).", ip)
         return {"secret": secret, "uri": totp_uri(secret, user.username)}
 
     def confirm_totp_enrollment(self, user: User, code: str,
-                                ip: str = "") -> list[str]:
-        """Active la double authentification ; retourne les codes de secours."""
+                                password: str = "", ip: str = "") -> list[str]:
+        """Active la double authentification ; retourne les codes de secours.
+
+        Exige aussi la re-saisie du mot de passe, et consomme le compteur
+        du code d'activation (last_totp_counter) : ce même code ne pourra
+        pas être rejoué immédiatement à la connexion."""
+        self.verify_current_password(user, password, ip)
         row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
         if row is None or row["totp_enabled"] or not row["totp_secret"]:
             raise IdentityError("Aucune activation de double authentification en cours.")
         counter = totp_counter_for(row["totp_secret"], code or "")
         if counter is None:
             raise IdentityError("Code incorrect : vérifiez l'heure de votre appareil.")
+        last_counter = row["last_totp_counter"] \
+            if "last_totp_counter" in row.keys() else -1
+        if counter <= (last_counter if last_counter is not None else -1):
+            raise IdentityError(
+                "Code déjà utilisé : attendez le code suivant de votre "
+                "application d'authentification.")
         codes = new_recovery_codes(8)
-        self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user.id,))
         now = iso(utcnow())
-        for code_value in codes:
-            self.db.execute(
-                "INSERT INTO recovery_codes(user_id, code_hash, created_at)"
-                " VALUES (?, ?, ?)",
-                (user.id, hash_recovery_code(code_value), now))
-        self.db.execute("UPDATE users SET totp_enabled = 1 WHERE id = ?",
-                        (user.id,))
-        self.db.audit("compte.totp_active", user.id, user.username,
-                      "Double authentification TOTP activée ; 8 codes de secours émis.", ip)
+        with self.db.transaction():
+            # Garde atomique : activation unique, secret inchangé depuis la
+            # lecture, compteur strictement nouveau (anti-rejeu en course).
+            updated = self.db.execute_rowcount(
+                "UPDATE users SET totp_enabled = 1, last_totp_counter = ?"
+                " WHERE id = ? AND totp_enabled = 0 AND totp_secret = ?"
+                " AND last_totp_counter < ?",
+                (counter, user.id, row["totp_secret"], counter))
+            if updated != 1:
+                raise IdentityError(
+                    "Code déjà utilisé ou activation déjà effectuée : "
+                    "recommencez l'enrôlement.")
+            self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?",
+                            (user.id,))
+            for code_value in codes:
+                self.db.execute(
+                    "INSERT INTO recovery_codes(user_id, code_hash, created_at)"
+                    " VALUES (?, ?, ?)",
+                    (user.id, hash_recovery_code(code_value), now))
+            self.db.audit("compte.totp_active", user.id, user.username,
+                          "Double authentification TOTP activée après "
+                          "reconfirmation du mot de passe ; code d'activation "
+                          "consommé (non rejouable) ; 8 codes de secours émis.",
+                          ip)
         return codes
 
     def disable_totp(self, user: User, password: str, ip: str = "") -> User:
-        row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
-        if row is None or not verify_password(password or "", row["password_hash"]):
-            raise IdentityError("Mot de passe incorrect.")
+        # V6.5 : reconfirmation comptée/verrouillée comme la connexion.
+        self.verify_current_password(user, password or "", ip)
         self.db.execute(
-            "UPDATE users SET totp_enabled = 0, totp_secret = '' WHERE id = ?",
+            "UPDATE users SET totp_enabled = 0, totp_secret = '',"
+            " last_totp_counter = -1 WHERE id = ?",
             (user.id,))
         self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user.id,))
         self.db.audit("compte.totp_desactive", user.id, user.username,
@@ -514,7 +607,8 @@ class IdentityService:
         if target.id == actor.id:
             raise IdentityError("Utilisez « Mon compte » pour gérer votre double authentification.")
         self.db.execute(
-            "UPDATE users SET totp_enabled = 0, totp_secret = '' WHERE id = ?",
+            "UPDATE users SET totp_enabled = 0, totp_secret = '',"
+            " last_totp_counter = -1 WHERE id = ?",
             (user_id,))
         self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
         self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))

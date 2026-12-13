@@ -11,7 +11,9 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, guide, views, views25, web30, web50, web55, web60
+from . import (__version__, guide, views, views25, views_security, web3d,
+               web30, web50, web55, web60, web65)
+from .security_audit import run_security_audit
 from .empire30 import V3Service
 from .empire50 import V5Service
 from .assistant import AssistantError, AssistantService
@@ -22,7 +24,7 @@ from .modules import (ARCHIVE_CATEGORIES, DEPARTMENT_STATUSES,
                       PERSONNEL_STATUSES, RANKS, STATUSES, EmpireService)
 from .hardening60 import (host_allowed, parse_content_length,
                           safe_disposition_filename)
-from .security import new_token, tokens_match
+from .security import new_token, security_headers, tokens_match
 
 SESSION_COOKIE = "imperium_session"
 VAULT_COOKIE = "imperium_vault"
@@ -38,6 +40,20 @@ def _page_param(query) -> int:
         return min(100000, max(1, int((query or {}).get("page") or 1)))
     except (TypeError, ValueError):
         return 1
+
+
+def _fiche_actions(app, user, csrf, kind, ids):
+    """Boutons favori/commentaire V6 pour une ancienne fiche :
+    {id: html}, vide si le service V6 est indisponible (jamais
+    d'erreur 500 pour un bouton)."""
+    try:
+        service = web60.get_service(app)
+        states = service.fiche_states(user, kind, ids)
+    except Exception:
+        return {}
+    return {ref: web60.views60.fiche_actions_html(csrf, kind, ref,
+                                                  state)
+            for ref, state in states.items()}
 
 
 _ICON_CACHE: dict[int, bytes] = {}
@@ -105,7 +121,7 @@ class Application:
                             " WHERE type='table' AND name='users'"
                         ).fetchone()[0]
                         valid = (integrity == "ok" and tables == 1
-                                 and version <= 8)
+                                 and version <= 9)
                     finally:
                         probe.close()
                 except Exception:
@@ -141,6 +157,8 @@ class Application:
         web60.register(self)
         from .empire60 import migrate_v8 as _migrate_v8
         _migrate_v8(self.db)  # schéma v8 (tables v60_*), sans perte
+        web65.register(self)  # schéma v9 additif (tables v65_*), sans perte
+        web3d.register(self)
         self.db_path = db_path
 
 
@@ -173,19 +191,23 @@ def make_handler(app: Application):
             return (token, False) if token else (new_token(), True)
 
         def _security_headers(self):
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Referrer-Policy", "no-referrer")
-            # v2.0 : JS/CSS inline pour l'intro et le chat, favicon data URI,
-            # fetch même origine. Aucune source externe, aucun eval.
-            # Voir docs/ARCHITECTURE_V2_0.md (compromis documenté).
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'none'; script-src 'unsafe-inline'; "
-                "style-src 'unsafe-inline'; img-src data: 'self'; "
-                "connect-src 'self'; form-action 'self'; "
-                "manifest-src 'self'; worker-src 'self'; "
-                "base-uri 'none'; frame-ancestors 'none'")
+            # V6.5 : en-têtes resserrés au maximum compatible avec le
+            # JS/CSS inline existant (voir security.security_headers :
+            # CSP sans source externe, object/frame/base/form
+            # verrouillés, COOP/COEP/CORP, Permissions-Policy fermée,
+            # no-store ; HSTS uniquement sous TLS réel). Émis sur
+            # HTML, JSON, redirections, erreurs, santé, téléchargements
+            # et flux — tous les chemins passent par ici.
+            is_tls = type(getattr(self, "connection", None)).__name__ \
+                == "SSLSocket"
+            sent = getattr(self, "_security_headers_sent", None)
+            if sent is None:
+                sent = self._security_headers_sent = set()
+            for name, value in security_headers(is_tls).items():
+                if name in sent:
+                    continue  # jamais de doublon (ex. Cache-Control flux)
+                sent.add(name)
+                self.send_header(name, value)
 
         def _write(self, data: bytes) -> None:
             """Écrit la réponse ; un navigateur qui abandonne (rafraîchissement,
@@ -600,8 +622,7 @@ def make_handler(app: Application):
             self.send_header("Content-Type",
                              "application/x-ndjson; charset=utf-8")
             self.send_header("Transfer-Encoding", "chunked")
-            self.send_header("Cache-Control", "no-store")
-            self._security_headers()
+            self._security_headers()  # inclut Cache-Control: no-store
             self.end_headers()
 
             def emit(event):
@@ -961,9 +982,14 @@ def make_handler(app: Application):
             if path == "/departments":
                 if not user.can("departments.view"):
                     return self.forbidden(user)
+                departments = emp.list_departments(user)
                 return self.page(user, csrf, "Départements", views.departments_page(
-                    user, emp.list_departments(user), csrf,
-                    statuses=DEPARTMENT_STATUSES), cookies=cookies)
+                    user, departments, csrf,
+                    statuses=DEPARTMENT_STATUSES,
+                    actions_by_id=_fiche_actions(
+                        app, user, csrf, "departement",
+                        [d["id"] for d in departments])),
+                    cookies=cookies)
             if path == "/decisions":
                 if not user.can("decisions.view"):
                     return self.forbidden(user)
@@ -993,7 +1019,12 @@ def make_handler(app: Application):
                                                          statuses=STATUSES),
                                      cookies=cookies)
                 return self.page(user, csrf, decision["title"],
-                                 views.decision_detail(user, decision, csrf),
+                                 views.decision_detail(
+                                     user, decision, csrf,
+                                     _fiche_actions(
+                                         app, user, csrf, "decision",
+                                         [decision["id"]]).get(
+                                             decision["id"], "")),
                                  cookies=cookies)
             if path == "/archives":
                 if not user.can("archives.view"):
@@ -1028,14 +1059,25 @@ def make_handler(app: Application):
                                                          statuses=STATUSES),
                                      cookies=cookies)
                 return self.page(user, csrf, document["title"],
-                                 views.document_detail(user, document, csrf),
+                                 views.document_detail(
+                                     user, document, csrf,
+                                     _fiche_actions(
+                                         app, user, csrf, "document",
+                                         [document["id"]]).get(
+                                             document["id"], "")),
                                  cookies=cookies)
             if path == "/personnel":
                 if not user.can("personnel.view"):
                     return self.forbidden(user)
+                people = emp.list_personnel(user)
+                page = _page_param(query)
+                visible = people[(page - 1) * 50:page * 50]
                 return self.page(user, csrf, "Personnel", views.personnel_page(
-                    user, emp.list_personnel(user), emp.grand_chancellor(user),
-                    csrf, page=_page_param(query)), cookies=cookies)
+                    user, people, emp.grand_chancellor(user),
+                    csrf, page=page,
+                    actions_by_id=_fiche_actions(
+                        app, user, csrf, "personnel",
+                        [p["id"] for p in visible])), cookies=cookies)
             if path == "/personnel/new":
                 if not user.can("personnel.manage"):
                     return self.forbidden(user)
@@ -1104,6 +1146,26 @@ def make_handler(app: Application):
                                  guide.render_help(query.get("q", ""),
                                                    query.get("sujet", "")),
                                  cookies=cookies)
+            if path == "/securite":
+                if user.role != "EMPEREUR":
+                    return self.forbidden(user)
+                is_tls = type(getattr(self, "connection", None)).__name__ \
+                    == "SSLSocket"
+                bind_host = ""
+                try:
+                    bind_host = str(self.server.server_address[0])
+                except Exception:
+                    bind_host = ""
+                report = run_security_audit(app.db, bind_host=bind_host,
+                                            is_tls=is_tls)
+                return self.page(
+                    user, csrf, "Audit de sécurité",
+                    views_security.security_audit_page(user, csrf, report),
+                    cookies=cookies)
+            if web65.handle_get(app, self, user, csrf, path, query, cookies):
+                return
+            if web3d.handle_get(app, self, user, csrf, path, query, cookies):
+                return
             if web30.handle_get(app, self, user, csrf, path, query, cookies):
                 return
             if web50.handle_get(app, self, user, csrf, path, query, cookies):
@@ -1189,6 +1251,8 @@ def make_handler(app: Application):
                     return
                 if web60.handle_post(app, self, user, csrf, path, form, files):
                     return
+                if web65.handle_post(app, self, user, csrf, path, form, files):
+                    return
                 return self.not_found(user, csrf)
             form = self.form()
             if not self.check_csrf(form):
@@ -1271,14 +1335,16 @@ def make_handler(app: Application):
                                      notice="Mot de passe modifié. Vos autres sessions ont été fermées.")
             if path == "/account/totp/begin":
                 try:
-                    setup = app.identity.begin_totp_enrollment(user)
+                    setup = app.identity.begin_totp_enrollment(
+                        user, form.get("password", ""), ip=self.ip)
                 except IdentityError as exc:
                     return self._account(user, csrf, error=str(exc))
                 return self._account(user, csrf, totp_setup=setup)
             if path == "/account/totp/confirm":
                 try:
                     codes = app.identity.confirm_totp_enrollment(
-                        user, form.get("code", ""), ip=self.ip)
+                        user, form.get("code", ""),
+                        form.get("password", ""), ip=self.ip)
                 except IdentityError as exc:
                     return self._account(user, csrf, error=str(exc))
                 return self._account(app.identity.get_user(user.id), csrf,
@@ -1349,9 +1415,13 @@ def make_handler(app: Application):
                     notice, error = "Département mis à jour.", ""
                 except IdentityError as exc:
                     notice, error = "", str(exc)
+                departments = emp.list_departments(user)
                 return self.page(user, csrf, "Départements", views.departments_page(
-                    user, emp.list_departments(user), csrf, error=error,
-                    notice=notice, statuses=DEPARTMENT_STATUSES),
+                    user, departments, csrf, error=error,
+                    notice=notice, statuses=DEPARTMENT_STATUSES,
+                    actions_by_id=_fiche_actions(
+                        app, user, csrf, "departement",
+                        [d["id"] for d in departments])),
                     HTTPStatus.BAD_REQUEST if error else HTTPStatus.OK)
 
             # -- décisions
@@ -1823,6 +1893,8 @@ def make_handler(app: Application):
             if web55.handle_post(app, self, user, csrf, path, form):
                 return
             if web60.handle_post(app, self, user, csrf, path, form):
+                return
+            if web65.handle_post(app, self, user, csrf, path, form):
                 return
             return self.not_found(user, csrf)
 

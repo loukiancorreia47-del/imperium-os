@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from datetime import timedelta
@@ -237,9 +238,9 @@ class TestImportRobuste(V6Base):
 
 class TestIdentiteV6(V6Base):
     def _enroll(self):
-        info = self.identity.begin_totp_enrollment(self.emp)
+        info = self.identity.begin_totp_enrollment(self.emp, PASSWORD)
         codes = self.identity.confirm_totp_enrollment(
-            self.emp, totp_code(info["secret"]))
+            self.emp, totp_code(info["secret"]), PASSWORD)
         return info["secret"], codes
 
     def test_rejeu_parallele_totp_et_secours(self):
@@ -248,7 +249,7 @@ class TestIdentiteV6(V6Base):
             self.identity.begin_login("empereur", PASSWORD,
                                       ip="10.0.0.1")["challenge"]
             for _ in range(2)]
-        code = totp_code(secret)
+        code = totp_code(secret, time.time() + 30)  # activation consommée
         outcomes = []
 
         def attempt(challenge, value):
@@ -285,9 +286,11 @@ class TestIdentiteV6(V6Base):
                                            ip="10.0.0.1")
         # L'EMPEREUR réinitialise le mot de passe d'un compte avec TOTP :
         # ici auto-réinitialisation interdite, on passe par l'agent.
-        info = self.identity.begin_totp_enrollment(self.agent)
+        info = self.identity.begin_totp_enrollment(
+            self.agent, "motdepasse-agent-123")
         self.identity.confirm_totp_enrollment(
-            self.agent, totp_code(info["secret"]))
+            self.agent, totp_code(info["secret"]),
+            "motdepasse-agent-123")
         agent_login = self.identity.begin_login(
             "agent1", "motdepasse-agent-123", ip="10.0.0.2")
         self.identity.reset_password(self.emp, self.agent.id,

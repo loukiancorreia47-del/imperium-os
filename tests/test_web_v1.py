@@ -3,6 +3,7 @@ import http.client
 import re
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from pathlib import Path
@@ -165,10 +166,12 @@ class TestWebV1(unittest.TestCase):
         self.assertEqual(status, 200)
 
         # Double authentification de bout en bout (compte EMPEREUR)
-        status, _h, body = c.post_form("/account", "/account/totp/begin", {})
+        status, _h, body = c.post_form("/account", "/account/totp/begin",
+                                       {"password": PASSWORD})
         secret = re.search(r"Secret : <code[^>]*>([A-Z2-7]+)</code>", body).group(1)
         status, _h, body = c.request("POST", "/account/totp/confirm", {
-            "csrf": c.csrf(body), "code": totp_code(secret)})
+            "csrf": c.csrf(body), "password": PASSWORD,
+            "code": totp_code(secret)})
         self.assertIn("codes de secours", body)
         _s, _h, body = c.request("GET", "/dashboard")
         c.request("POST", "/logout", {"csrf": c.csrf(body)})
@@ -183,7 +186,9 @@ class TestWebV1(unittest.TestCase):
         self.assertEqual(status, 401)
         _s, _h, body = c.request("GET", "/login/totp")
         _s, headers, _b = c.request("POST", "/login/totp", {
-            "csrf": c.csrf(body), "code": totp_code(secret)})
+            "csrf": c.csrf(body),
+            # code d'activation consommé : période suivante
+            "code": totp_code(secret, time.time() + 30)})
         self.assertEqual(headers["Location"], "/dashboard")
 
 

@@ -7,9 +7,11 @@ lecture revérifie la visibilité de l'objet côté serveur.
 
 Fonctionnalités :
 - Favoris et épingles par utilisateur (décisions, documents d'archives,
-  objectifs, tâches, pages internes connues), ordre personnel.
-- Commentaires et fils de discussion sur décisions et documents
-  d'archives : réponse, suppression par l'auteur ou l'EMPEREUR
+  objectifs, tâches, personnel, départements, pages internes connues),
+  ordre personnel. Boutons branchés aussi sur les anciennes fiches.
+- Commentaires et fils de discussion sur décisions, documents
+  d'archives, objectifs, tâches, personnel et départements :
+  réponse, suppression par l'auteur ou l'EMPEREUR
   (suppression douce : le fil reste lisible), notification ciblée.
 - Historique d'activité par objet : audit existant + commentaires +
   dates de l'objet, fusionnés chronologiquement. L'audit historique ne
@@ -19,7 +21,8 @@ Fonctionnalités :
 - Vues enregistrées et filtres persistants par utilisateur sur les
   listes V6.0 (recherche, statut, tri, sens), réapplicables en un clic.
 - Import CSV/JSON avec aperçu et correspondance de colonnes
-  (décisions, tâches, personnel, équipements de maintenance) :
+  (décisions, documents d'archives, objectifs, tâches, personnel,
+  équipements de maintenance) :
   validation ligne par ligne, rapport d'erreurs et d'avertissements,
   aucune écriture dans les registres cibles avant confirmation
   explicite. L'aperçu est stocké temporairement côté serveur
@@ -30,7 +33,8 @@ Fonctionnalités :
   polling existant (salle de contrôle) est inchangé.
 - Corbeille globale unifiée : éléments ``trash_items`` existants plus
   les suppressions douces orphelines (décisions, documents, tâches,
-  notes), restauration transactionnelle.
+  notes), restauration transactionnelle, purge définitive à double
+  validation serveur (mot « PURGER » + case + effectif attendu).
 - Listes triables/filtrables côté serveur (tri sur liste blanche,
   jamais d'identifiant SQL venu de l'utilisateur).
 
@@ -52,8 +56,8 @@ import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
 from .db import iso, utcnow
-from .modules import (CONFIDENTIAL_CATEGORY, PERSONNEL_STATUSES,
-                      RANKS, STATUSES)
+from .modules import (ARCHIVE_CATEGORIES, CONFIDENTIAL_CATEGORY,
+                      PERSONNEL_STATUSES, RANKS, STATUSES)
 
 SCHEMA_VERSION_60 = 8
 
@@ -62,7 +66,8 @@ CREATE TABLE IF NOT EXISTS v60_favorites (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN
-        ('decision','document','objectif','tache','page')),
+        ('decision','document','objectif','tache','personnel',
+         'departement','page')),
     ref_id TEXT NOT NULL,
     pinned INTEGER NOT NULL DEFAULT 0,
     position INTEGER NOT NULL DEFAULT 0,
@@ -71,7 +76,9 @@ CREATE TABLE IF NOT EXISTS v60_favorites (
 );
 CREATE TABLE IF NOT EXISTS v60_comments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL CHECK (kind IN ('decision','document')),
+    kind TEXT NOT NULL CHECK (kind IN
+        ('decision','document','objectif','tache','personnel',
+         'departement')),
     ref_id INTEGER NOT NULL,
     parent_id INTEGER REFERENCES v60_comments(id) ON DELETE SET NULL,
     author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -130,14 +137,19 @@ PAGE_SIZE_DEFAULT = 25
 PAGE_SIZE_MAX = 100
 IMPORT_SESSION_TTL_HOURS = 24
 
-FAVORITE_KINDS = ("decision", "document", "objectif", "tache", "page")
-COMMENT_KINDS = ("decision", "document")
+FAVORITE_KINDS = ("decision", "document", "objectif", "tache",
+                  "personnel", "departement", "page")
+COMMENT_KINDS = ("decision", "document", "objectif", "tache",
+                 "personnel", "departement")
+# Projets d'objectifs (miroir empire50.PROJECTS, sans import croisé).
+GOAL_PROJECTS = ("IMPERIUM OS", "NOVA OS", "ENTRE LES CENDRES",
+                 "BTS MSP", "Univers Impérial", "Personnel", "Autre")
 
 KIND_LABELS = {
     "decision": "Décision", "document": "Document d'archives",
     "objectif": "Objectif", "tache": "Tâche", "page": "Page",
     "note": "Note", "personnel": "Personnel",
-    "equipement": "Équipement",
+    "departement": "Département", "equipement": "Équipement",
 }
 
 # Pages internes épinglables : liste blanche fermée (chemin -> libellé,
@@ -189,9 +201,68 @@ class V60Error(ValueError):
     """Erreur métier V6.0, message affichable en français."""
 
 
+# Tables v60 dont le CHECK « kind » a été élargi après la V6.0
+# (personnel/département/objectif/tâche commentables et favorisables).
+# Une base V6.0 existante garde l'ancien CHECK : on reconstruit la
+# table à l'identique (colonnes, données, index) avec le nouveau.
+_KIND_TABLES = {
+    "v60_favorites": (
+        "CREATE TABLE v60_favorites_new ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " user_id INTEGER NOT NULL REFERENCES users(id)"
+        " ON DELETE CASCADE,"
+        " kind TEXT NOT NULL CHECK (kind IN ('decision','document',"
+        "'objectif','tache','personnel','departement','page')),"
+        " ref_id TEXT NOT NULL,"
+        " pinned INTEGER NOT NULL DEFAULT 0,"
+        " position INTEGER NOT NULL DEFAULT 0,"
+        " created_at TEXT NOT NULL,"
+        " UNIQUE(user_id, kind, ref_id))",
+        "id, user_id, kind, ref_id, pinned, position, created_at"),
+    "v60_comments": (
+        "CREATE TABLE v60_comments_new ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " kind TEXT NOT NULL CHECK (kind IN ('decision','document',"
+        "'objectif','tache','personnel','departement')),"
+        " ref_id INTEGER NOT NULL,"
+        " parent_id INTEGER REFERENCES v60_comments_new(id)"
+        " ON DELETE SET NULL,"
+        " author_id INTEGER NOT NULL REFERENCES users(id)"
+        " ON DELETE CASCADE,"
+        " author_name TEXT NOT NULL DEFAULT '',"
+        " body TEXT NOT NULL,"
+        " created_at TEXT NOT NULL,"
+        " deleted_at TEXT,"
+        " deleted_by TEXT NOT NULL DEFAULT '')",
+        "id, kind, ref_id, parent_id, author_id, author_name, body,"
+        " created_at, deleted_at, deleted_by"),
+}
+
+
+def _widen_kind_checks(db):
+    """Reconstruit v60_favorites/v60_comments si leur CHECK est
+    l'ancien (base V6.0). Sans perte, idempotent : une table déjà
+    élargie (ou absente, créée ensuite par SCHEMA_V8) est laissée."""
+    for table, (ddl, columns) in _KIND_TABLES.items():
+        row = db.query_one(
+            "SELECT sql FROM sqlite_master WHERE type = 'table'"
+            " AND name = ?", (table,))
+        if row is None or "'personnel'" in (row[0] or ""):
+            continue
+        with db.transaction():
+            db.execute(ddl)
+            db.execute(
+                f"INSERT INTO {table}_new({columns})"
+                f" SELECT {columns} FROM {table}")
+            db.execute(f"DROP TABLE {table}")
+            db.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+
+
 def ensure_schema(db):
-    """Crée les tables v8 (v60_*) si absentes. Idempotent, sans perte,
-    ne touche pas à PRAGMA user_version (voir migrate_v8)."""
+    """Crée les tables v8 (v60_*) si absentes, élargit les CHECK
+    « kind » d'une base V6.0 existante. Idempotent, sans perte, ne
+    touche pas à PRAGMA user_version (voir migrate_v8)."""
+    _widen_kind_checks(db)
     for statement in SCHEMA_V8.split(";"):
         statement = statement.strip()
         if statement:
@@ -316,7 +387,7 @@ LIST_MODULES = {
         "statuses": PERSONNEL_STATUSES, "status_col": "status",
         "search_cols": ("name", "function", "rank"),
         "extra_where": "1 = 1",
-        "link": "",
+        "link": "/v60/objets/personnel/{id}",
     },
     "equipements": {
         "label": "Équipements (maintenance)",
@@ -349,6 +420,35 @@ IMPORT_TARGETS = {
              ("corps", "body", "detail", "description", "texte",
               "contenu")),
             ("auteur", "Auteur", False, ("auteur", "author", "par")),
+        ),
+    },
+    "documents": {
+        "label": "Documents d'archives",
+        "permission": "archives.manage",
+        "fields": (
+            ("titre", "Titre", True, ("titre", "title", "document",
+                                      "intitule", "nom")),
+            ("categorie", "Catégorie d'archive (nom ou n° 01-12)",
+             False, ("categorie", "category", "classement", "dossier")),
+            ("statut", "Statut", False, ("statut", "status", "etat")),
+            ("contenu", "Contenu", False,
+             ("contenu", "content", "texte", "corps", "detail")),
+        ),
+    },
+    "objectifs": {
+        "label": "Objectifs impériaux", "permission": "goals.manage",
+        "fields": (
+            ("titre", "Titre", True, ("titre", "title", "objectif",
+                                      "intitule", "nom")),
+            ("projet", "Projet", False,
+             ("projet", "project", "domaine", "programme")),
+            ("statut", "Statut", False, ("statut", "status", "etat")),
+            ("progression", "Progression (0-100)", False,
+             ("progression", "progress", "avancement", "pourcentage")),
+            ("echeance", "Échéance (AAAA-MM-JJ)", False,
+             ("echeance", "due", "targetdate", "datecible", "date")),
+            ("description", "Description", False,
+             ("description", "detail", "notes", "texte")),
         ),
     },
     "taches": {
@@ -490,11 +590,58 @@ class V60Service:
             return self.db.query_one(
                 "SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL",
                 (ref_id,))
+        if kind == "personnel":
+            if not user.can("personnel.view"):
+                return None
+            return self.db.query_one(
+                "SELECT * FROM personnel WHERE id = ?", (ref_id,))
+        if kind == "departement":
+            if not user.can("departments.view"):
+                return None
+            return self.db.query_one(
+                "SELECT * FROM departments WHERE id = ?", (ref_id,))
         return None
 
     @staticmethod
     def _object_title(kind, row):
-        return row["title"] if row is not None else ""
+        if row is None:
+            return ""
+        return row["name"] if kind in ("personnel", "departement") \
+            else row["title"]
+
+    def fiche_states(self, user, kind, ref_ids):
+        """État favori/commentaires pour brancher les boutons V6 sur
+        les anciennes fiches : {id: {favorite, comments}} en deux
+        requêtes (pas de N+1), objets invisibles simplement absents
+        (aucune fuite : ni titre, ni existence)."""
+        self._require(user, "favorites.use")
+        if kind not in FAVORITE_KINDS or kind == "page":
+            raise V60Error("Type d'objet inconnu.")
+        ids = []
+        for ref in ref_ids or ():
+            value = _bounded_int(ref, 0, 0, 10 ** 9)
+            if value and value not in ids:
+                ids.append(value)
+        states = {}
+        for ref in ids[:500]:
+            if self._object_row(user, kind, ref) is not None:
+                states[ref] = {"favorite": False, "comments": 0}
+        if not states:
+            return states
+        marks = ",".join("?" * len(states))
+        for row in self.db.query(
+                "SELECT ref_id FROM v60_favorites WHERE user_id = ?"
+                f" AND kind = ? AND ref_id IN ({marks})",
+                (user.id, kind, *(str(i) for i in states))):
+            states[int(row[0])]["favorite"] = True
+        if kind in COMMENT_KINDS:
+            for row in self.db.query(
+                    "SELECT ref_id, COUNT(*) FROM v60_comments"
+                    f" WHERE kind = ? AND deleted_at IS NULL"
+                    f" AND ref_id IN ({marks}) GROUP BY ref_id",
+                    (kind, *states)):
+                states[row[0]]["comments"] = int(row[1])
+        return states
 
     def object_detail(self, user, kind, ref_id):
         """Fiche V6.0 d'un objet : champs, favori, commentaires (si le
@@ -507,6 +654,10 @@ class V60Service:
             raise V60Error("Objet introuvable ou accès non autorisé.")
         detail = dict(row)
         detail.pop("content_hash", None)
+        if kind == "personnel" and not user.can("personnel.manage"):
+            # Les notes de fiche ne sont visibles que dans le
+            # formulaire de gestion : la fiche V6 ne les élargit pas.
+            detail.pop("notes", None)
         favorite = self.db.query_one(
             "SELECT * FROM v60_favorites WHERE user_id = ? AND kind = ?"
             " AND ref_id = ?", (user.id, kind, str(row["id"])))
@@ -712,8 +863,8 @@ class V60Service:
         corps masqué, pour ne pas casser les réponses."""
         self._require(user, "comments.use")
         if kind not in COMMENT_KINDS:
-            raise V60Error("Les commentaires concernent les décisions "
-                           "et les documents d'archives.")
+            raise V60Error("Ce type d'élément n'accepte pas de "
+                           "commentaires.")
         if self._object_row(user, kind, ref_id) is None:
             raise V60Error("Objet introuvable ou accès non autorisé.")
         rows = self.db.query(
@@ -749,8 +900,8 @@ class V60Service:
                     ip=""):
         self._require(user, "comments.use")
         if kind not in COMMENT_KINDS:
-            raise V60Error("Les commentaires concernent les décisions "
-                           "et les documents d'archives.")
+            raise V60Error("Ce type d'élément n'accepte pas de "
+                           "commentaires.")
         row = self._object_row(user, kind, ref_id)
         if row is None:
             raise V60Error("Objet introuvable ou accès non autorisé.")
@@ -855,8 +1006,12 @@ class V60Service:
                      "corbeille."),
         "document": ("archive.", "v60.commentaire.", "v60.favori.",
                      "corbeille."),
-        "objectif": ("objectif.", "v60.favori."),
-        "tache": ("tache.", "v60.favori.", "corbeille."),
+        "objectif": ("objectif.", "v60.commentaire.", "v60.favori."),
+        "tache": ("tache.", "v60.commentaire.", "v60.favori.",
+                  "corbeille."),
+        "personnel": ("personnel.", "v60.commentaire.", "v60.favori."),
+        "departement": ("departement.", "v60.commentaire.",
+                        "v60.favori."),
     }
 
     def object_history(self, user, kind, ref_id, limit=100):
@@ -987,7 +1142,8 @@ class V60Service:
             (user.id,))}
         kind_by_module = {"decisions": "decision",
                           "documents": "document",
-                          "taches": "tache", "objectifs": "objectif"}
+                          "taches": "tache", "objectifs": "objectif",
+                          "personnel": "personnel"}
         items = []
         for row in rows:
             item = dict(row)
@@ -1354,16 +1510,28 @@ class V60Service:
                 "lines": lines}
 
     def _existing_import_keys(self, target):
+        # Clé de doublon : titre seul, sauf documents (titre+catégorie)
+        # et objectifs (titre+projet) où l'homonyme d'un autre
+        # classement n'est pas un doublon.
         queries = {
-            "decisions": "SELECT title FROM decisions"
+            "decisions": "SELECT title, '' FROM decisions"
                          " WHERE deleted_at IS NULL",
-            "taches": "SELECT title FROM tasks WHERE deleted_at IS NULL",
-            "personnel": "SELECT name FROM personnel",
-            "equipements": "SELECT name FROM equipment",
+            "documents": "SELECT title, category FROM documents"
+                         " WHERE deleted_at IS NULL",
+            "objectifs": "SELECT title, project FROM goals",
+            "taches": "SELECT title, '' FROM tasks"
+                      " WHERE deleted_at IS NULL",
+            "personnel": "SELECT name, '' FROM personnel",
+            "equipements": "SELECT name, '' FROM equipment",
         }
+        if target == "equipements":
+            # Code prioritaire s'il existe (même règle que la ligne).
+            queries[target] = ("SELECT CASE WHEN code != '' THEN code"
+                               " ELSE name END, '' FROM equipment")
         try:
-            return {_norm_key(r[0]) for r in
-                    self.db.query(queries[target])}
+            return {_norm_key(r[0]) + ("|" + _norm_key(r[1])
+                                       if r[1] else "")
+                    for r in self.db.query(queries[target])}
         except sqlite3.Error:
             return set()
 
@@ -1392,6 +1560,97 @@ class V60Service:
             out["corps"] = v["corps"][:20000]
             out["auteur"] = (v["auteur"] or user.username)[:120]
             out["_key"] = _norm_key(out["titre"])
+        elif target == "documents":
+            if not v["titre"]:
+                errors.append("Titre manquant.")
+            out["titre"] = v["titre"][:200]
+            categorie = v["categorie"]
+            if not categorie:
+                categorie = ARCHIVE_CATEGORIES[-1]
+                warnings.append(
+                    "Catégorie absente : classé en "
+                    f"« {categorie} » à valider.")
+            else:
+                match = next(
+                    (c for c in ARCHIVE_CATEGORIES
+                     if _norm_key(c) == _norm_key(categorie)), None)
+                if match is None and categorie.strip().isdigit():
+                    numero = int(categorie.strip())
+                    if 1 <= numero <= len(ARCHIVE_CATEGORIES):
+                        match = ARCHIVE_CATEGORIES[numero - 1]
+                if match is None:
+                    errors.append(
+                        f"Catégorie inconnue « {v['categorie']} » "
+                        "(nom exact des 12 catégories, ou n° 01-12).")
+                    match = ARCHIVE_CATEGORIES[-1]
+                categorie = match
+            if categorie == CONFIDENTIAL_CATEGORY and \
+                    not user.can("archives.confidential"):
+                # Jamais de reclassement silencieux : ligne refusée.
+                errors.append(
+                    "Catégorie 11 confidentielle : votre rôle ne "
+                    "peut pas y importer de document.")
+            out["categorie"] = categorie
+            statut = v["statut"].upper() or "PROPOSÉ"
+            if statut not in STATUSES:
+                errors.append(f"Statut inconnu « {v['statut']} » "
+                              f"({', '.join(STATUSES)}).")
+            out["statut"] = statut if statut in STATUSES else "PROPOSÉ"
+            out["contenu"] = v["contenu"][:100000]
+            if not out["contenu"]:
+                warnings.append("Contenu vide : document créé sans "
+                                "texte.")
+            out["_key"] = (_norm_key(out["titre"]) + "|"
+                           + _norm_key(out["categorie"]))
+        elif target == "objectifs":
+            if not v["titre"]:
+                errors.append("Titre manquant.")
+            out["titre"] = v["titre"][:200]
+            projet = v["projet"] or "Autre"
+            match = next((pr for pr in GOAL_PROJECTS
+                          if _norm_key(pr) == _norm_key(projet)), None)
+            if match is None:
+                errors.append(
+                    f"Projet inconnu « {v['projet']} » "
+                    f"({', '.join(GOAL_PROJECTS)}).")
+                match = "Autre"
+            out["projet"] = match
+            statut = v["statut"].upper() or "EN COURS"
+            match_s = next((st for st in GOAL_STATUSES
+                            if _norm_key(st) == _norm_key(statut)), None)
+            if match_s is None:
+                errors.append(f"Statut inconnu « {v['statut']} » "
+                              f"({', '.join(GOAL_STATUSES)}).")
+                match_s = "EN COURS"
+            out["statut"] = match_s
+            progression = 0
+            if v["progression"]:
+                brut = v["progression"].strip().rstrip("%").strip()
+                try:
+                    progression = int(float(brut.replace(",", ".")))
+                    if not 0 <= progression <= 100:
+                        raise ValueError
+                except ValueError:
+                    errors.append(
+                        f"Progression invalide « {v['progression']} » "
+                        "(nombre de 0 à 100).")
+                    progression = 0
+            out["progression"] = progression
+            if match_s == "TERMINÉ" and progression < 100:
+                warnings.append(
+                    "Statut TERMINÉ avec progression < 100 % : "
+                    "conservé tel quel, à harmoniser.")
+            if v["echeance"]:
+                parsed = _valid_date(v["echeance"])
+                if not parsed:
+                    errors.append(f"Échéance invalide "
+                                  f"« {v['echeance']} » (AAAA-MM-JJ).")
+                out["echeance"] = parsed or ""
+            else:
+                out["echeance"] = ""
+            out["description"] = v["description"][:2000]
+            out["_key"] = (_norm_key(out["titre"]) + "|"
+                           + _norm_key(out["projet"]))
         elif target == "taches":
             if not v["titre"]:
                 errors.append("Titre manquant.")
@@ -1564,6 +1823,21 @@ class V60Service:
                 " updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (v["titre"], v["date"], v["corps"], v["statut"],
                  v["auteur"], now, user.username, now, user.username))
+        if target == "documents":
+            return self.db.execute(
+                "INSERT INTO documents(title, category, status,"
+                " content, created_at, created_by, updated_at,"
+                " updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (v["titre"], v["categorie"], v["statut"], v["contenu"],
+                 now, user.username, now, user.username))
+        if target == "objectifs":
+            return self.db.execute(
+                "INSERT INTO goals(title, description, project, status,"
+                " progress, target_date, created_at, created_by,"
+                " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (v["titre"], v["description"], v["projet"], v["statut"],
+                 v["progression"], v["echeance"], now, user.username,
+                 now))
         if target == "taches":
             return self.db.execute(
                 "INSERT INTO tasks(title, category, due_at, priority,"
@@ -1714,6 +1988,7 @@ class V60Service:
         paging = _paginate(len(items), page, per_page)
         start = paging["offset"]
         return {"items": items[start:start + per_page],
+                "total_all": len(self._trash_rows(user)),
                 "kind": kind, "q": _clean(q, 120), "sort": sort,
                 "direction": "asc" if direction == "asc" else "desc",
                 "kinds": [(k, KIND_LABELS[k])
@@ -1774,3 +2049,106 @@ class V60Service:
                 f"Restauré depuis la corbeille unifiée "
                 f"[{kind_out}#{ref_out}] : {title}", ip)
         return {"kind": kind_out, "ref_id": ref_out, "title": title}
+
+    PURGE_WORD = "PURGER"
+
+    def purge_trash(self, user, confirmation="", acknowledged=False,
+                    expected_count=None, ip=""):
+        """Purge DÉFINITIVE de toute la corbeille unifiée.
+
+        Double validation renforcée côté serveur (le navigateur ne
+        suffit jamais) : permission trash.manage (EMPEREUR seul dans
+        la matrice existante) + mot « PURGER » saisi + case de
+        reconnaissance cochée + effectif attendu égal à l'effectif
+        réel au moment de l'exécution (page périmée = refus, rien
+        n'est supprimé). Transactionnel : lignes supprimées
+        doucement, entrées trash_items, versions des documents
+        purgés, commentaires et favoris pointant dessus. Audit par
+        compteurs uniquement — aucun titre (confidentiel compris)
+        n'est recopié dans le journal."""
+        self._require(user, "trash.manage")
+        if _clean(confirmation, 20).upper() != self.PURGE_WORD:
+            raise V60Error(
+                "Purge refusée : tapez exactement PURGER pour "
+                "confirmer la suppression définitive.")
+        if not acknowledged:
+            raise V60Error(
+                "Purge refusée : cochez la case reconnaissant que "
+                "la suppression est définitive et irréversible.")
+        try:
+            expected = int(expected_count)
+        except (TypeError, ValueError):
+            raise V60Error(
+                "Purge refusée : effectif attendu illisible, "
+                "rechargez la corbeille.")
+        items = self._trash_rows(user)
+        if expected != len(items):
+            raise V60Error(
+                f"Purge refusée : la corbeille contient "
+                f"{len(items)} élément(s), pas {expected} — elle a "
+                "changé depuis l'affichage, rechargez la page et "
+                "revérifiez avant de purger.")
+        if not items:
+            raise V60Error("La corbeille est déjà vide : rien à "
+                           "purger.")
+        counts = {}
+        with self.db.transaction():
+            # Recompte dans la transaction : aucun élément arrivé
+            # entre le contrôle et la suppression n'est purgé en
+            # silence (et inversement).
+            fresh = self._trash_rows(user)
+            if len(fresh) != expected:
+                raise V60Error(
+                    "Purge refusée : la corbeille vient de changer, "
+                    "rien n'a été supprimé.")
+            # Copies dérivées : index mémoire (FTS suit par trigger)
+            # et payloads de corbeille, y compris restaurés — sinon
+            # le contenu « purgé » survivrait dans une copie.
+            memory_kinds = {"decision": "Décision",
+                            "document": "Archive", "tache": "Tâche",
+                            "note": "Note"}
+            for kind, table in self._TRASH_TABLES.items():
+                ids = [r[0] for r in self.db.query(
+                    f"SELECT id FROM {table}"
+                    " WHERE deleted_at IS NOT NULL")]
+                if not ids:
+                    continue
+                marks = ",".join("?" * len(ids))
+                if kind == "document":
+                    self.db.execute(
+                        "DELETE FROM document_versions"
+                        f" WHERE document_id IN ({marks})", tuple(ids))
+                if kind in COMMENT_KINDS:
+                    self.db.execute(
+                        "DELETE FROM v60_comments WHERE kind = ?"
+                        f" AND ref_id IN ({marks})", (kind, *ids))
+                    self.db.execute(
+                        "DELETE FROM v60_favorites WHERE kind = ?"
+                        " AND ref_id IN ("
+                        + ",".join("?" * len(ids)) + ")",
+                        (kind, *(str(i) for i in ids)))
+                try:
+                    self.db.execute(
+                        "DELETE FROM memory_index WHERE kind = ?"
+                        f" AND ref_id IN ({marks})",
+                        (memory_kinds[kind], *ids))
+                except sqlite3.Error:
+                    pass  # base partielle sans index mémoire
+                self.db.execute(
+                    f"DELETE FROM {table}"
+                    " WHERE deleted_at IS NOT NULL")
+                counts[kind] = len(ids)
+            removed_entries = self._count(
+                "SELECT COUNT(*) FROM trash_items")
+            self.db.execute("DELETE FROM trash_items")
+            detail = ", ".join(
+                f"{KIND_LABELS.get(k, k)} : {n}"
+                for k, n in sorted(counts.items())) or "aucune ligne"
+            self.db.audit(
+                "v60.corbeille.purge", user.id, user.username,
+                f"Purge définitive de la corbeille : {expected} "
+                f"élément(s) ({detail} ; {removed_entries} "
+                "entrée(s) de corbeille). Double validation "
+                "serveur vérifiée.", ip)
+        return {"purged": expected, "counts": counts,
+                "entries": removed_entries}

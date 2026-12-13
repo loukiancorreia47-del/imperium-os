@@ -6,17 +6,21 @@ dans le service v3.0. Aucune ressource externe.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import secrets
+import ssl
 from http import HTTPStatus
 from pathlib import Path
 
 from . import views, views30
 from .empire30 import V3Error
 from .identity import IdentityError
+from .hardening60 import host_allowed
 from .qr_webauthn import (b64url_decode, b64url_encode, qr_svg,
-                          verify_assertion, verify_registration)
+                          validate_expected_origin, verify_assertion,
+                          verify_registration)
 from .security import hash_token
 
 # chemin -> (permission de lecture, constructeur de données)
@@ -486,15 +490,18 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
 
 # -- WebAuthn (JSON, défi éphémère) -------------------------------------------
 
-def _challenge(app, handler, purpose: str) -> str:
+def _challenge(app, handler, purpose: str, user_id=None) -> str:
     token = secrets.token_urlsafe(32)
     challenge = b64url_encode(secrets.token_bytes(32))
     # Purge des défis expirés (> 10 min) : pas de gonflement de la base.
     app.db.execute(
         "DELETE FROM settings WHERE key LIKE 'webauthn_%'"
         " AND updated_at < datetime('now', '-10 minutes')")
+    # Défi d'enregistrement lié au compte : un défi émis pour un compte
+    # ne peut pas servir à enregistrer une clé sur un autre compte.
+    stored = f"{user_id}:{challenge}" if user_id is not None else challenge
     app.v3.set_setting(_SystemActor(), f"webauthn_{purpose}_{hash_token(token)}",
-                       challenge)
+                       stored)
     handler._webauthn_cookie = token
     return challenge
 
@@ -503,32 +510,105 @@ class _SystemActor:
     username = "systeme"
 
 
-def _pop_challenge(app, handler, purpose: str) -> str:
+def _pop_challenge(app, handler, purpose: str, user_id=None) -> str:
     token = handler.cookies().get("imperium_webauthn", "")
     key = f"webauthn_{purpose}_{hash_token(token)}"
-    challenge = app.v3.setting(key)
+    stored = app.v3.setting(key)
     app.db.execute("DELETE FROM settings WHERE key = ?", (key,))
-    return challenge
+    if user_id is not None:
+        prefix, sep, challenge = (stored or "").partition(":")
+        if not sep or prefix != str(user_id):
+            return ""
+        return challenge
+    return stored
+
+
+def _is_tls(handler) -> bool:
+    """Vrai si la connexion réelle est TLS (jamais un en-tête forwardé :
+    X-Forwarded-Proto/Host sont falsifiables, aucun proxy de confiance
+    n'est configuré — ils sont donc ignorés)."""
+    connection = getattr(handler, "connection", None)
+    return isinstance(connection, ssl.SSLSocket) \
+        or type(connection).__name__ == "SSLSocket"
 
 
 def _origin_rp(handler) -> tuple[str, str]:
-    host = handler.headers.get("Host", "localhost")
-    rp_id = host.split(":")[0]
-    return f"http://{host}", rp_id
+    """Origine WebAuthn attendue + RP ID, dérivés de la requête réelle.
+
+    - HTTPS (socket TLS) : ``https://hôte[:port]`` — l'ancien code
+      forçait ``http://`` et rendait WebAuthn inutilisable sous HTTPS.
+    - HTTP : uniquement loopback (localhost, *.localhost, 127.0.0.0/8,
+      ::1), seul contexte sécurisé navigateur sans TLS ; un hôte LAN ou
+      .local en HTTP clair est refusé proprement.
+    - Port par défaut (443/80) omis, comme la sérialisation d'origine
+      du navigateur dans clientDataJSON.
+    - En-tête Origin présent mais différent de l'origine dérivée :
+      refus (origine incohérente). Absent : toléré (clients non
+      navigateur), le clientDataJSON signé reste vérifié exactement.
+    Lève ValueError (refus propre 400 côté handle_webauthn).
+    """
+    host_header = (handler.headers.get("Host") or "").strip()
+    if not host_allowed(host_header):
+        raise ValueError("Hôte WebAuthn refusé.")
+    host = host_header.lower()
+    if host.startswith("["):
+        end = host.find("]")
+        hostname, rest = host[1:end], host[end + 1:]
+        port = int(rest[1:]) if rest else None
+    elif host.count(":") == 1:
+        hostname, _, port_text = host.partition(":")
+        port = int(port_text)
+    else:
+        hostname, port = host, None
+    hostname = hostname.rstrip(".")
+    scheme = "https" if _is_tls(handler) else "http"
+    if scheme == "http":
+        loopback = hostname == "localhost" \
+            or hostname.endswith(".localhost")
+        if not loopback:
+            try:
+                loopback = ipaddress.ip_address(hostname).is_loopback
+            except ValueError:
+                loopback = False
+        if not loopback:
+            raise ValueError(
+                "WebAuthn exige HTTPS, ou HTTP sur localhost uniquement.")
+    if (scheme == "https" and port == 443) \
+            or (scheme == "http" and port == 80):
+        port = None
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    origin = f"{scheme}://{host_part}" + (f":{port}" if port else "")
+    origin = validate_expected_origin(origin, hostname)
+    origin_header = handler.headers.get("Origin")
+    if origin_header is not None \
+            and origin_header.strip().lower() != origin:
+        raise ValueError("Origine WebAuthn incohérente : refusée.")
+    return origin, hostname
 
 
 def handle_webauthn(app, handler, user, path, payload: dict) -> bool:
     """Endpoints JSON WebAuthn. user peut être None pour la connexion."""
-    origin, rp_id = _origin_rp(handler)
+    # Mot de passe d'enrôlement extrait avant fusion de "response" :
+    # il ne doit ni être écrasé par le payload imbriqué, ni journalisé.
+    enrollment_password = payload.get("password", "")
+    if not isinstance(enrollment_password, str):
+        enrollment_password = ""
     if isinstance(payload.get("response"), dict):
         payload = {**payload, **payload["response"]}
+    payload.pop("password", None)
     try:
+        origin, rp_id = _origin_rp(handler)
         if path == "/webauthn/register/options":
             if user is None:
                 handler.send_json({"error": "Connexion requise."},
                                   HTTPStatus.UNAUTHORIZED)
                 return True
-            challenge = _challenge(app, handler, "register")
+            # Enrôlement = re-saisie du mot de passe exigée, dès l'émission
+            # du défi : une session volée ne peut pas enregistrer sa clé.
+            app.identity.verify_current_password(
+                user, enrollment_password, handler.ip)
+            challenge = _challenge(app, handler, "register",
+                                   user_id=user.id)
             _send_json_with_challenge_cookie(handler, {
                 "challenge": challenge,
                 "rp": {"id": rp_id, "name": "IMPERIUM OS"},
@@ -545,7 +625,12 @@ def handle_webauthn(app, handler, user, path, payload: dict) -> bool:
                 handler.send_json({"error": "Connexion requise."},
                                   HTTPStatus.UNAUTHORIZED)
                 return True
-            challenge = _pop_challenge(app, handler, "register")
+            # Re-vérifié à l'enregistrement même (le défi seul ne suffit
+            # pas), avant de consommer le défi pour permettre un réessai.
+            app.identity.verify_current_password(
+                user, enrollment_password, handler.ip)
+            challenge = _pop_challenge(app, handler, "register",
+                                       user_id=user.id)
             result = verify_registration(
                 payload.get("attestationObject", ""),
                 payload.get("clientDataJSON", ""), challenge, origin, rp_id)
@@ -612,6 +697,7 @@ def _send_json_with_challenge_cookie(handler, payload: dict) -> None:
         handler.send_header(
             "Set-Cookie",
             f"imperium_webauthn={token}; Path=/; Max-Age=300; "
-            "HttpOnly; SameSite=Lax")
+            "HttpOnly; SameSite=Lax"
+            + ("; Secure" if _is_tls(handler) else ""))
     handler.end_headers()
     handler._write(body)

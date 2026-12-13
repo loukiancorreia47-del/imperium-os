@@ -17,7 +17,7 @@ from imperium_os.modules import EmpireService
 
 def _empire(db):
     identity = IdentityService(db)
-    emp = identity.create_emperor("empereur", "MotDePasse!2026", "Sa Majesté")
+    emp = identity.create_emperor("empereur", "Sa Majesté", "MotDePasse-Imperial!2026")
     return identity, emp
 
 
@@ -34,7 +34,7 @@ class BackupRestoreTests(unittest.TestCase):
             restored_path = os.path.join(tmp, "restauree.db")
             Path(restored_path).write_bytes(data)
             restored = Database(restored_path)
-            self.assertEqual(restored.schema_version(), 8)
+            self.assertEqual(restored.schema_version(), 9)
             goals = V5Service(restored).list_goals()
             self.assertEqual([g["title"] for g in goals],
                              ["Objectif sauvegarde"])

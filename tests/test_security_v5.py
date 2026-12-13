@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -29,7 +30,10 @@ PASSWORD = "motdepasse-tres-long-1"
 
 class SecurityBase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self._tmpdir = tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True)
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp = self._tmpdir.name
         self.db = Database(os.path.join(self.tmp, "t.db"))
         self.identity = IdentityService(self.db)
         self.emperor = self.identity.create_emperor(
@@ -49,9 +53,9 @@ class SecurityBase(unittest.TestCase):
 
 class TestTotpBruteForce(SecurityBase):
     def _enroll(self):
-        info = self.identity.begin_totp_enrollment(self.emperor)
+        info = self.identity.begin_totp_enrollment(self.emperor, PASSWORD)
         codes = self.identity.confirm_totp_enrollment(
-            self.emperor, totp_code(info["secret"]))
+            self.emperor, totp_code(info["secret"]), PASSWORD)
         return info["secret"], codes
 
     def test_cinq_echecs_annulent_le_challenge(self):
@@ -72,11 +76,13 @@ class TestTotpBruteForce(SecurityBase):
         result = self.identity.begin_login("empereur", PASSWORD, ip="10.0.0.1")
         with self.assertRaises(IdentityError):
             self.identity.complete_totp_login(
-                result["challenge"], totp_code(secret), ip="10.0.0.99")
+                result["challenge"], totp_code(secret, time.time() + 30),
+                ip="10.0.0.99")
 
     def test_rejeu_totp_refuse(self):
         secret, _ = self._enroll()
-        code = totp_code(secret)
+        # Code d'activation consommé : on rejoue le code suivant.
+        code = totp_code(secret, time.time() + 30)
         first = self.identity.begin_login("empereur", PASSWORD, ip="10.0.0.1")
         user, _ = self.identity.complete_totp_login(
             first["challenge"], code, ip="10.0.0.1")

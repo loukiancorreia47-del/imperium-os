@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 from .db import Database, iso, utcnow
 from .identity import IdentityError, User
 from .modules import STATUSES, EmpireService
+from .security_audit import maybe_detect_anomalies
 from .security import (hash_token, new_token, vault_decrypt, vault_encrypt,
                        vault_setup, vault_unlock_keys)
 
@@ -113,6 +114,7 @@ class ControlService:
         self._vault_sessions: dict[str, dict] = {}
         self._vault_failures: dict[int, list[float]] = {}
         self._api_hits: dict[int, list[float]] = {}
+        self._api_failures: dict[str, list[float]] = {}
         self._lock = threading.Lock()
 
     @staticmethod
@@ -526,7 +528,17 @@ class ControlService:
             failures = [t for t in self._vault_failures.get(actor.id, [])
                         if now_ts - t < 900]
             self._vault_failures[actor.id] = failures
-        if len(failures) >= 5:
+        # V6.5 : compteur persisté via le journal d'audit (échecs
+        # depuis le dernier déverrouillage réussi, 15 min) — un
+        # redémarrage du serveur ne remet plus le compteur à zéro.
+        persisted = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM audit_log"
+            " WHERE event = 'coffre.echec' AND actor_id = ?"
+            " AND created_at >= ? AND id > COALESCE((SELECT MAX(id)"
+            " FROM audit_log WHERE event = 'coffre.deverrouille'"
+            " AND actor_id = ?), 0)",
+            (actor.id, iso(utcnow() - timedelta(minutes=15)), actor.id))
+        if max(len(failures), int(persisted["n"]) if persisted else 0) >= 5:
             self.db.audit("coffre.bloque", actor.id, actor.username,
                           "Déverrouillage du coffre temporairement bloqué "
                           "(trop d'échecs).", ip)
@@ -539,6 +551,7 @@ class ControlService:
                 self._vault_failures.setdefault(actor.id, []).append(now_ts)
             self.db.audit("coffre.echec", actor.id, actor.username,
                           "Échec de déverrouillage du coffre-fort.", ip)
+            maybe_detect_anomalies(self.db)
             raise ControlError("Mot de passe du coffre incorrect.")
         with self._lock:
             self._vault_failures.pop(actor.id, None)
@@ -684,13 +697,36 @@ class ControlService:
         """Authentifie une clé API ; lève ControlError si refus/rate-limit."""
         if not raw_key:
             raise ControlError("Clé API manquante.")
+        # V6.5 : 30 clés invalides / 15 min par IP = verrouillage
+        # (avant : seul le débit des clés valides était borné, la
+        # devinette de clés n'était ni comptée ni journalisée).
+        now_ts = time.time()
+        with self._lock:
+            api_failures = [x for x in self._api_failures.get(ip, [])
+                            if now_ts - x < 900]
+            self._api_failures[ip] = api_failures
+        if ip and len(api_failures) >= 30:
+            self.db.audit("api.bloquee", None, "",
+                          "Trop de clés API invalides depuis cette IP.", ip)
+            raise ControlError(
+                "Trop de clés invalides : API verrouillée 15 minutes"
+                " pour cette adresse.")
         row = self.db.query_one(
             "SELECT * FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
             (hash_token(raw_key),))
         if row is None:
+            if ip:
+                with self._lock:
+                    self._api_failures.setdefault(ip, []).append(now_ts)
+            self.db.audit("api.echec", None, "",
+                          "Clé API invalide ou révoquée présentée.", ip)
+            maybe_detect_anomalies(self.db)
             raise ControlError("Clé API invalide ou révoquée.")
         scopes = row["scopes"].split(",")
         if required_scope not in scopes:
+            self.db.audit("api.scope_refuse", None, row["name"],
+                          f"Scope « {required_scope} » refusé à la clé"
+                          f" « {row['name']} ».", ip)
             raise ControlError(
                 f"Périmètre insuffisant : « {required_scope} » requis.")
         now = time.time()

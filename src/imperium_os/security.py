@@ -4,25 +4,162 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
 import re
 import secrets
+import unicodedata
+from pathlib import Path
 
 PBKDF2_ITERATIONS = 600_000
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{3,40}$")
+
+# --- Politique de mots de passe (V6.5, durcissement) -------------------------
+# Règles effectives, appliquées à la création, au changement, à la
+# réinitialisation, au coffre et à la sauvegarde chiffrée :
+#   * 12 à 256 caractères ;
+#   * variété : au moins 3 classes (minuscules, majuscules, chiffres,
+#     symboles), OU phrase de passe d'au moins 18 caractères avec au
+#     moins 2 classes, OU au moins 24 caractères très variés ;
+#   * liste locale de mots de passe triviaux (français + anglais),
+#     comparée après normalisation (accents, séparateurs, leet-speak
+#     simple, suffixe numérique) : « Mot-de-Passe-123 » est refusé ;
+#   * pas de réutilisation de l'identifiant (égal, ou identifiant plus
+#     un petit suffixe trivial) ;
+#   * pas de répétition massive ni de suite clavier/alphabet évidente.
+# Limite honnête : une liste locale ne remplace pas un corpus de fuites
+# (type Have I Been Pwned) ; elle bloque les choix triviaux évidents.
+PASSWORD_MIN_LENGTH = 12
+PASSWORD_MAX_LENGTH = 256
+PASSWORD_PASSPHRASE_LENGTH = 18
 _COMMON_PASSWORDS = frozenset({
-    "motdepasse", "motdepasse123", "password123", "1234567890", "azertyuiop",
-    "qwertyuiop", "administrateur", "imperium123", "empereur123", "changeme123",
+    "motdepasse", "password", "passwd", "passw0rd", "azerty", "qwerty",
+    "azertyuiop", "qwertyuiop", "administrateur", "administrator", "admin",
+    "imperium", "empereur", "emperor", "changeme", "changezmoi", "bienvenue",
+    "welcome", "bonjour", "soleil", "lune", "etoile", "secret", "secrete",
+    "connexion", "identifiant", "utilisateur", "user", "root", "superadmin",
+    "letmein", "login", "master", "dragon", "football", "baseball", "monkey",
+    "shadow", "sunshine", "princess", "superman", "batman", "starwars",
+    "pokemon", "naruto", "lolilol", "doudou", "chouchou", "amour", "jetaime",
+    "marseille", "paris", "france", "liberte", "republique", "ordinateur",
+    "clavier", "souris", "ecran", "windows", "linux", "android", "iphone",
+    "samsung", "google", "facebook", "instagram", "youtube", "netflix",
+    "123456", "1234567", "12345678", "123456789", "1234567890", "0123456789",
+    "111111", "000000", "654321", "123123", "112233", "121212", "123321",
+    "abc123", "abcd1234", "1q2w3e4r", "q1w2e3r4", "azerty123", "qwerty123",
+    "motdepasse123", "password123", "imperium123", "empereur123",
+    "changeme123", "admin123", "root123", "test1234", "demo1234",
+    "password1", "motdepasse1", "p@ssw0rd", "passphrase", "phrasepasse",
 })
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+                       "7": "t", "@": "a", "$": "s", "!": "i"})
+_SEQUENCES = ("abcdefghijklmnopqrstuvwxyz", "0123456789",
+              "azertyuiopqsdfghjklmwxcvbn", "qwertyuiopasdfghjklzxcvbnm")
 
 
-def hash_password(password: str) -> str:
-    """Hache un mot de passe avec PBKDF2-HMAC-SHA256 et un sel aléatoire."""
-    if not isinstance(password, str) or len(password) < 10:
-        raise ValueError("Le mot de passe doit contenir au moins 10 caractères.")
-    if len(password) > 256:
-        raise ValueError("Le mot de passe est trop long (256 caractères maximum).")
-    if password.lower() in _COMMON_PASSWORDS:
-        raise ValueError("Ce mot de passe est trop courant : choisissez-en un unique.")
+def _normalize_password(value: str) -> str:
+    """Forme de comparaison : sans accents/séparateurs, leet simple."""
+    text = unicodedata.normalize("NFKD", (value or "").lower())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = text.translate(_LEET)
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def password_policy() -> dict:
+    """Politique effective, exposée à l'audit de sécurité intégré."""
+    return {
+        "min_length": PASSWORD_MIN_LENGTH,
+        "max_length": PASSWORD_MAX_LENGTH,
+        "passphrase_length": PASSWORD_PASSPHRASE_LENGTH,
+        "classes_required": 3,
+        "common_passwords_blocked": len(_COMMON_PASSWORDS),
+        "username_reuse_blocked": True,
+        "pbkdf2_iterations": PBKDF2_ITERATIONS,
+        "description": (
+            f"{PASSWORD_MIN_LENGTH} caractères minimum, 3 classes de "
+            f"caractères ou phrase de passe de "
+            f"{PASSWORD_PASSPHRASE_LENGTH} caractères et plus, liste "
+            "locale de mots de passe triviaux, identifiant interdit."),
+    }
+
+
+def validate_password_strength(password: str, username: str = "") -> None:
+    """Lève ValueError (message français affichable) si trop faible."""
+    if not isinstance(password, str) or len(password) < PASSWORD_MIN_LENGTH:
+        raise ValueError(
+            f"Le mot de passe doit contenir au moins "
+            f"{PASSWORD_MIN_LENGTH} caractères. Astuce : une phrase de "
+            "passe de plusieurs mots est plus sûre et plus facile à retenir.")
+    if len(password) > PASSWORD_MAX_LENGTH:
+        raise ValueError(
+            f"Le mot de passe est trop long "
+            f"({PASSWORD_MAX_LENGTH} caractères maximum).")
+    normalized = _normalize_password(password)
+    # Forme sans leet : « Mot-de-Passe-123 » -> base « motdepasse ».
+    plain = re.sub(r"[^a-z0-9]", "", unicodedata.normalize(
+        "NFKD", password.lower()).encode("ascii", "ignore").decode())
+    base = plain.rstrip("0123456789")
+    repeated = any(
+        len(base) >= 2 * size and base == base[:size] * (len(base) // size)
+        and len(base) % size == 0
+        for size in range(3, len(base) // 2 + 1))
+    if normalized in _COMMON_PASSWORDS or plain in _COMMON_PASSWORDS \
+            or base in _COMMON_PASSWORDS or repeated:
+        raise ValueError(
+            "Ce mot de passe est trop courant ou trop prévisible : "
+            "choisissez-en un unique, sans rapport avec l'Empire.")
+    user_norm = re.sub(r"[^a-z0-9]", "", unicodedata.normalize(
+        "NFKD", (username or "").lower()).encode(
+            "ascii", "ignore").decode())
+    if user_norm and len(user_norm) >= 3 and (
+            plain == user_norm or base == user_norm
+            or plain.startswith(user_norm)
+            or (user_norm in plain
+                and len(plain) <= len(user_norm) + 6)):
+        raise ValueError(
+            "Le mot de passe ne doit pas réutiliser votre identifiant, "
+            "même avec quelques chiffres ou symboles ajoutés.")
+    distinct = len(set(password))
+    if distinct < 6:
+        raise ValueError(
+            "Le mot de passe répète trop les mêmes caractères : "
+            "variez-le davantage.")
+    most_common = max(password.count(c) for c in set(password))
+    if most_common > max(4, len(password) * 2 // 5):
+        raise ValueError(
+            "Le mot de passe répète trop un même caractère : "
+            "variez-le davantage.")
+    lowered = normalized
+    for sequence in _SEQUENCES:
+        for start in range(len(sequence) - 5):
+            if sequence[start:start + 6] in lowered:
+                raise ValueError(
+                    "Le mot de passe contient une suite trop évidente "
+                    "(clavier ou alphabet) : choisissez autre chose.")
+    classes = sum((
+        any(c.islower() for c in password),
+        any(c.isupper() for c in password),
+        any(c.isdigit() for c in password),
+        any(not c.isalnum() for c in password),
+    ))
+    if classes >= 3:
+        return
+    if len(password) >= PASSWORD_PASSPHRASE_LENGTH and classes >= 2 \
+            and distinct >= 8:
+        return
+    if len(password) >= 24 and distinct >= 10:
+        return
+    raise ValueError(
+        "Le mot de passe manque de variété : mélangez minuscules, "
+        "majuscules, chiffres et symboles, ou choisissez une phrase "
+        f"de passe d'au moins {PASSWORD_PASSPHRASE_LENGTH} caractères.")
+
+
+def hash_password(password: str, username: str = "") -> str:
+    """Hache un mot de passe avec PBKDF2-HMAC-SHA256 et un sel aléatoire.
+
+    La politique renforcée est vérifiée ici même : aucun chemin de
+    création/changement/réinitialisation ne peut la contourner."""
+    validate_password_strength(password, username)
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
     return "pbkdf2_sha256${}${}${}".format(
@@ -216,11 +353,16 @@ def _vault_keys(password: str, salt: bytes, iterations: int) -> tuple[bytes, byt
 
 
 def vault_setup(password: str) -> dict:
-    """Prépare sel + vérificateur du coffre (aucune clé stockée)."""
-    if not isinstance(password, str) or len(password) < 12 \
-            or len(password) > 256:
+    """Prépare sel + vérificateur du coffre (aucune clé stockée).
+
+    Même politique renforcée que les comptes (V6.5) : le coffre et la
+    sauvegarde chiffrée ne doivent pas être le maillon faible."""
+    try:
+        validate_password_strength(password)
+    except ValueError as exc:
         raise ValueError(
-            "Le mot de passe du coffre doit contenir de 12 à 256 caractères.")
+            "Mot de passe du coffre / de la sauvegarde refusé. "
+            + str(exc)) from exc
     salt = secrets.token_bytes(16)
     _enc, mac_key = _vault_keys(password, salt, VAULT_ITERATIONS)
     verifier = hmac.new(mac_key, b"imperium-vault-verifier",
@@ -307,3 +449,180 @@ def vault_decrypt(keys: tuple[bytes, bytes], nonce_b64: str,
         return bytes(a ^ b for a, b in zip(ciphertext, stream)).decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+# -- En-têtes de sécurité HTTP (V6.5) ----------------------------------------
+#
+# Maximum compatible avec l'existant : le site utilise du JS/CSS inline
+# partout (intro, chat, palette, thèmes) et deux gestionnaires onclick
+# inline, donc 'unsafe-inline' reste nécessaire pour script/style.
+# Un nonce par requête exigerait de toucher chaque vue (toutes les
+# balises <script>/<style> et attributs style=) : chantier documenté
+# comme limite, pas un faux vert. Tout le reste est resserré :
+# aucune source externe, object/frame/base/form verrouillés, COOP/COEP/
+# CORP same-origin (aucune ressource cross-origin n'existe), politique
+# de permissions fermée sauf microphone/plein écran/WebAuthn (self),
+# HSTS + upgrade-insecure-requests uniquement sous TLS réel (en HTTP
+# loopback, HSTS serait ignoré et upgrade casserait l'accès local).
+
+def content_security_policy(is_tls: bool = False) -> str:
+    directives = [
+        "default-src 'none'",
+        "script-src 'unsafe-inline'",
+        "script-src-elem 'unsafe-inline'",
+        "script-src-attr 'unsafe-inline'",
+        "style-src 'unsafe-inline'",
+        "style-src-elem 'unsafe-inline'",
+        "style-src-attr 'unsafe-inline'",
+        "img-src 'self' data:",
+        "font-src 'self' data:",
+        "media-src 'self' data:",
+        "connect-src 'self'",
+        "manifest-src 'self'",
+        "worker-src 'self'",
+        "object-src 'none'",
+        "frame-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    ]
+    if is_tls:
+        directives.append("upgrade-insecure-requests")
+    return "; ".join(directives)
+
+
+def security_headers(is_tls: bool = False) -> dict:
+    """En-têtes émis sur les réponses HTML/JSON/redirections/erreurs."""
+    headers = {
+        "Content-Security-Policy": content_security_policy(is_tls),
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "X-Permitted-Cross-Domain-Policies": "none",
+        "Permissions-Policy": (
+            "camera=(), microphone=(self), geolocation=(), payment=(), "
+            "usb=(), bluetooth=(), serial=(), hid=(), midi=(), "
+            "display-capture=(), fullscreen=(self), autoplay=(), "
+            "publickey-credentials-get=(self), "
+            "publickey-credentials-create=(self)"),
+        "Cache-Control": "no-store",
+    }
+    if is_tls:
+        headers["Strict-Transport-Security"] = \
+            "max-age=31536000; includeSubDomains"
+    return headers
+
+
+# -- Scellement de champs secrets au repos (V6.5) ----------------------------
+#
+# Évaluation honnête (voir security_audit.at_rest_evaluation) : notes,
+# boîte de réception, documents et chat vivent en clair dans SQLite
+# parce que le serveur doit les chercher (FTS5/mémoire unifiée) et
+# qu'aucune clé utilisateur n'est disponible hors session ; les
+# chiffrer avec une clé stockée à côté de la base serait de
+# l'obfuscation présentée comme du chiffrement. En revanche les
+# SECRETS techniques (clé HMAC du Pont, secrets webhook) n'ont pas à
+# voyager en clair dans une copie de la base : ils sont scellés avec
+# une clé machine aléatoire 256 bits stockée dans un fichier séparé
+# (0600, à côté de la base, jamais dedans, donc absente des
+# sauvegardes de base). Une base volée/copiée seule ne livre plus ces
+# secrets. Limite : qui lit tout le dossier data/ lit aussi la clé —
+# la protection du dossier reste le profil Windows / les droits POSIX.
+# Construction : même Encrypt-then-MAC que le coffre (flux HMAC-SHA256
+# + MAC vérifié en temps constant), séparation de domaine par étiquette.
+# Migration : une valeur en clair héritée est scellée en place à la
+# première lecture authentifiée ; aucune perte, format préfixé.
+
+SEALED_PREFIX = "enc:v1:"
+_MACHINE_KEY_NAME = ".imperium-machine-key"
+_ephemeral_machine_keys: dict[str, bytes] = {}
+
+
+def _machine_key_path(db_path) -> Path | None:
+    if db_path is None or str(db_path) == ":memory:":
+        return None
+    return Path(db_path).parent / _MACHINE_KEY_NAME
+
+
+def machine_key(db_path, create: bool = True) -> bytes | None:
+    """Clé machine 256 bits ; None si absente et create=False.
+
+    Base :memory: (tests) : clé éphémère en mémoire du processus,
+    jamais écrite sur disque."""
+    path = _machine_key_path(db_path)
+    if path is None:
+        cache_key = str(db_path)
+        if cache_key not in _ephemeral_machine_keys:
+            if not create:
+                return None
+            _ephemeral_machine_keys[cache_key] = secrets.token_bytes(32)
+        return _ephemeral_machine_keys[cache_key]
+    try:
+        raw = path.read_bytes()
+        key = base64.b64decode(raw.strip(), validate=True)
+        if len(key) == 32:
+            return key
+    except (OSError, ValueError):
+        pass
+    if not create:
+        return None
+    key = secrets.token_bytes(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Création atomique exclusive : deux processus ne doivent pas
+    # générer deux clés différentes (la seconde écraserait la première
+    # et rendrait les champs scellés illisibles).
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return machine_key(db_path, create=False)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(base64.b64encode(key) + b"\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass  # Windows : les bits POSIX sont largement ignorés.
+    return key
+
+
+def _seal_keys(key: bytes, label: str) -> tuple[bytes, bytes]:
+    enc = hmac.new(key, f"imperium-field-enc:{label}".encode(),
+                   hashlib.sha256).digest()
+    mac = hmac.new(key, f"imperium-field-mac:{label}".encode(),
+                   hashlib.sha256).digest()
+    return enc, mac
+
+
+def seal_field(db_path, label: str, plaintext: str) -> str:
+    """Scelle un secret technique ; retourne la valeur stockable."""
+    if not isinstance(plaintext, str) or not plaintext:
+        return plaintext or ""
+    if plaintext.startswith(SEALED_PREFIX):
+        return plaintext
+    key = machine_key(db_path, create=True)
+    sealed = vault_encrypt(_seal_keys(key, label), plaintext)
+    return (SEALED_PREFIX + sealed["nonce"] + ":"
+            + sealed["ciphertext"] + ":" + sealed["mac"])
+
+
+def unseal_field(db_path, label: str, stored: str) -> str | None:
+    """Déchiffre un champ scellé ; valeur héritée en clair retournée
+    telle quelle (migration douce) ; None si intégrité/clé invalide."""
+    if not isinstance(stored, str) or not stored:
+        return stored or ""
+    if not stored.startswith(SEALED_PREFIX):
+        return stored
+    parts = stored[len(SEALED_PREFIX):].split(":")
+    if len(parts) != 3:
+        return None
+    key = machine_key(db_path, create=False)
+    if key is None:
+        return None
+    return vault_decrypt(_seal_keys(key, label), parts[0], parts[1],
+                         parts[2])
+
+
+def is_sealed(value) -> bool:
+    return isinstance(value, str) and value.startswith(SEALED_PREFIX)
