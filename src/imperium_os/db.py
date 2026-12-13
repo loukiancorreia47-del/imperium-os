@@ -18,13 +18,25 @@ Schéma versionné via PRAGMA user_version :
   calendrier, automatisations, journal de qualité, focus, webhooks,
   recherche plein texte FTS5, index de performance.
 Une base existante est migrée en place, sans perte.
+
+V5.5 (additif, schéma toujours v6 pour compatibilité) : helper
+transactionnel réutilisable (BEGIN IMMEDIATE + savepoints), pagination
+bornée validée, index de performance supplémentaires idempotents, index
+de mémoire unifiée (table memory_index pré-normalisée + FTS5 externe
+memory_fts, repli LIKE borné), vérification d'intégrité structurée avec
+réparations sûres guidées. Aucune table ni colonne existante modifiée.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -603,7 +615,206 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     kind, ref, title, body, status, tokenize='unicode61 remove_diacritics 2')
 """
 
+# --- V5.5 : index de mémoire unifiée -------------------------------------
+# Table régulière (métadonnées sourcées/datées/statutées + texte
+# pré-normalisé sans accents) et index FTS5 à contenu externe. La colonne
+# visibility ('public' | 'confidential' | 'intel') est filtrée à CHAQUE
+# lecture selon les permissions de l'acteur : l'index vit dans la même
+# base protégée (0600) que les sources, il ne crée pas de nouveau canal.
+SCHEMA_MEMORY_INDEX = """
+CREATE TABLE IF NOT EXISTS memory_index (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    entry_date TEXT NOT NULL DEFAULT '',
+    link TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'public'
+        CHECK (visibility IN ('public','confidential','intel')),
+    title_norm TEXT NOT NULL DEFAULT '',
+    body_norm TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
+    UNIQUE(kind, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_visibility
+    ON memory_index(visibility, kind);
+CREATE INDEX IF NOT EXISTS idx_memory_title_norm
+    ON memory_index(title_norm);
+CREATE TABLE IF NOT EXISTS memory_index_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    dirty INTEGER NOT NULL DEFAULT 1,
+    entries INTEGER NOT NULL DEFAULT 0,
+    built_at TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO memory_index_state(id, dirty) VALUES (1, 1);
+"""
+
+SCHEMA_MEMORY_FTS = """
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    title_norm, body_norm, content='memory_index', content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS memory_fts_ai AFTER INSERT ON memory_index BEGIN
+    INSERT INTO memory_fts(rowid, title_norm, body_norm)
+    VALUES (new.id, new.title_norm, new.body_norm);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_fts_ad AFTER DELETE ON memory_index BEGIN
+    INSERT INTO memory_fts(memory_fts, rowid, title_norm, body_norm)
+    VALUES ('delete', old.id, old.title_norm, old.body_norm);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_fts_au AFTER UPDATE ON memory_index BEGIN
+    INSERT INTO memory_fts(memory_fts, rowid, title_norm, body_norm)
+    VALUES ('delete', old.id, old.title_norm, old.body_norm);
+    INSERT INTO memory_fts(rowid, title_norm, body_norm)
+    VALUES (new.id, new.title_norm, new.body_norm);
+END;
+"""
+
+# Tables sources de la mémoire unifiée : toute écriture marque l'index
+# « à resynchroniser » (drapeau dirty), la recherche resynchronise alors
+# de façon incrémentale (hachages) avant de répondre. Quand rien n'a
+# changé, la recherche est un pur MATCH FTS5 indexé, sans balayage.
+MEMORY_SOURCE_TABLES = (
+    "decisions", "documents", "personnel", "departments", "reigns",
+    "tasks", "notes", "journal_entries", "constitution_articles",
+    "intel_dossiers",
+)
+
+# Index de performance V5.5 (idempotents, créés un par un : une table ou
+# colonne absente d'une base partielle n'empêche pas les autres).
+PERFORMANCE_INDEXES_V55 = (
+    "CREATE INDEX IF NOT EXISTS idx_decisions_live_date"
+    " ON decisions(deleted_at, decision_date DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_documents_live_updated"
+    " ON documents(deleted_at, updated_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_documents_live_category"
+    " ON documents(category, deleted_at, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_personnel_status_rank"
+    " ON personnel(status, rank, name)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_live_status_due"
+    " ON tasks(deleted_at, status, due_at)",
+    "CREATE INDEX IF NOT EXISTS idx_notes_live_id"
+    " ON notes(deleted_at, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_inbox_id ON inbox_items(id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_missions_status_id"
+    " ON guardian_missions(status, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_pending_status_id"
+    " ON pending_actions(status, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_trash_open_id"
+    " ON trash_items(restored_at, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_doc_versions_doc"
+    " ON document_versions(document_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_territories_kind_name"
+    " ON territories(kind, name)",
+    "CREATE INDEX IF NOT EXISTS idx_economy_entries_account"
+    " ON economy_entries(account_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_unit_orders_unit_id"
+    " ON unit_orders(unit_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_intel_updated"
+    " ON intel_dossiers(updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_amendments_status_id"
+    " ON amendments(status, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_bridge_conflicts_status"
+    " ON bridge_conflicts(status, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_bridge_exchanges_dir"
+    " ON bridge_exchanges(direction, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_attempts_fail_ip"
+    " ON login_attempts(success, ip, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_actor"
+    " ON audit_log(actor_username, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_official_personnel"
+    " ON official_documents(personnel_id)",
+    "CREATE INDEX IF NOT EXISTS idx_poll_options_poll"
+    " ON poll_options(poll_id, position)",
+    "CREATE INDEX IF NOT EXISTS idx_reigns_status ON reigns(status, number)",
+    "CREATE INDEX IF NOT EXISTS idx_webauthn_user"
+    " ON webauthn_credentials(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_interventions_status_date"
+    " ON interventions(status, planned_date)",
+    "CREATE INDEX IF NOT EXISTS idx_equipment_status"
+    " ON equipment(status, next_service)",
+    "CREATE INDEX IF NOT EXISTS idx_goals_project_status"
+    " ON goals(project, status)",
+    "CREATE INDEX IF NOT EXISTS idx_events_kind_start"
+    " ON calendar_events(kind, starts_at)",
+    "CREATE INDEX IF NOT EXISTS idx_action_log_open"
+    " ON action_log(undone_at, id DESC)",
+)
+
+# Tables attendues par la vérification d'intégrité (schéma v6 + V5.5).
+EXPECTED_TABLES = (
+    "users", "sessions", "audit_log", "login_attempts", "recovery_codes",
+    "login_challenges", "departments", "decisions", "documents", "personnel",
+    "settings", "chat_messages", "reigns", "official_documents", "polls",
+    "poll_options", "poll_votes", "vault_meta", "vault_documents",
+    "notifications", "api_keys", "tasks", "notes", "inbox_items",
+    "bridge_exchanges", "bridge_conflicts", "journal_entries",
+    "guardian_missions", "council_sessions", "pending_actions",
+    "trash_items", "document_versions", "action_log", "territories",
+    "economy_accounts", "economy_entries", "units", "unit_orders",
+    "intel_dossiers", "constitution_articles", "amendments", "sim_events",
+    "sim_citizens", "shared_files", "backups_log", "webauthn_credentials",
+    "goals", "goal_steps", "equipment", "interventions", "calendar_events",
+    "automations", "quality_log", "focus_sessions", "webhooks",
+    "memory_index", "memory_index_state",
+)
+
 _ROMAN = ("I", "II", "III", "IV", "V", "VI")
+
+
+def normalize_text(text: str) -> str:
+    """Pré-normalisation recherche : minuscules, accents retirés.
+
+    « Zéphyrine », « zephyrine » et « ZEPHYRINE » deviennent identiques.
+    Les ligatures que NFKD ne décompose pas sont traitées explicitement.
+    """
+    text = (text or "").lower()
+    text = (text.replace("œ", "oe").replace("æ", "ae")
+            .replace("ß", "ss").replace("’", "'"))
+    text = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
+def _coerce_page_int(value, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} invalide : entier attendu.")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+        return int(value.strip())
+    raise ValueError(f"{name} invalide : entier attendu.")
+
+
+def validate_pagination(limit=None, offset=0, *, default_limit: int = 50,
+                        max_limit: int = 500) -> tuple[int, int]:
+    """Valide/borne limit+offset (V5.5).
+
+    - limit None -> default_limit ; limit > max_limit -> borné à max_limit
+      (borne stricte, jamais de liste illimitée par ce chemin) ;
+    - limit < 1, offset < 0 ou offset démesuré, types non entiers
+      (booléens, flottants, texte non numérique) -> ValueError.
+    Les chaînes d'entiers (« 25 », paramètres d'URL) sont acceptées.
+    """
+    if limit is None:
+        limit = default_limit
+    limit = _coerce_page_int(limit, "limit")
+    offset = 0 if offset is None else _coerce_page_int(offset, "offset")
+    if limit < 1:
+        raise ValueError("limit invalide : au moins 1.")
+    if offset < 0 or offset > 10_000_000:
+        raise ValueError("offset invalide : entre 0 et 10 000 000.")
+    return min(limit, max_limit), offset
+
+
+def page_dict(items: list, total: int, limit: int, offset: int) -> dict:
+    """Enveloppe de pagination homogène (total + navigation)."""
+    return {
+        "items": items, "total": int(total), "limit": limit,
+        "offset": offset, "has_next": offset + len(items) < int(total),
+        "has_previous": offset > 0,
+    }
 
 
 def utcnow() -> datetime:
@@ -615,17 +826,39 @@ def iso(dt: datetime) -> str:
 
 
 class Database:
-    """Petite façade SQLite thread-safe (une connexion par opération)."""
+    """Petite façade SQLite thread-safe (une connexion par opération).
 
-    def __init__(self, path: str | Path):
+    V5.5 : `transaction()` ouvre une connexion dédiée BEGIN IMMEDIATE
+    réutilisée par query/execute du même fil (imbrication par savepoints) ;
+    hors transaction, le comportement historique est inchangé. Le verrou
+    est réentrant et tenu pendant toute la transaction : les autres fils
+    attendent, ce qui sérialise les écritures multi-étapes. Ne pas faire
+    d'appel réseau/fichier lent ni lancer de fil utilisant la base à
+    l'intérieur d'une transaction.
+    """
+
+    def __init__(self, path: str | Path, *, startup_check: bool = True):
         self.path = Path(path)
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._local = threading.local()
         self._memory = None
+        self._fts_cache: bool | None = None
+        # Rapport d'intégrité rapide au démarrage (jamais bloquant).
+        self.startup_integrity: dict | None = None
         if str(path) == ":memory:":
             self._memory = self._connect()
         self.initialize()
+        if startup_check:
+            try:
+                self.startup_integrity = self.verify_integrity(quick=True)
+            except Exception as exc:  # constaté, jamais fatal au démarrage
+                self.startup_integrity = {
+                    "ok": False, "checks": [{
+                        "name": "Vérification au démarrage", "ok": False,
+                        "detail": f"Vérification impossible : {exc}"}],
+                    "repairs": []}
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), check_same_thread=False,
@@ -692,7 +925,74 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
                         conn2.close()
             except Exception:
                 pass
+            # V5.5 additif : index de performance, mémoire unifiée indexée.
+            try:
+                self._ensure_v55_schema()
+            except Exception:
+                pass  # jamais fatal : la recherche a un repli, l'intégrité le signale
             self._harden_permissions()
+
+    def ensure_v55_schema(self) -> dict:
+        """Alias public de _ensure_v55_schema (réparation guidée)."""
+        return self._ensure_v55_schema()
+
+    def _ensure_v55_schema(self) -> dict:
+        """Crée (idempotent) index V5.5 + mémoire unifiée + déclencheurs.
+
+        Retourne un petit rapport {indexes, memory_index, fts, triggers}.
+        Chaque objet est tenté séparément : une base partielle ou un
+        SQLite sans FTS5 dégrade proprement, sans perte.
+        """
+        report = {"indexes": 0, "memory_index": False, "fts": False,
+                  "triggers": 0}
+        with self._lock:
+            conn = self._memory or self._connect()
+            try:
+                for sql in PERFORMANCE_INDEXES_V55:
+                    try:
+                        conn.execute(sql)
+                        report["indexes"] += 1
+                    except sqlite3.Error:
+                        pass
+                try:
+                    conn.executescript(SCHEMA_MEMORY_INDEX)
+                    existing = {row[1] for row in conn.execute(
+                        "PRAGMA table_info(memory_index_state)")}
+                    for column in ("counts_json", "contradictions_json"):
+                        if column not in existing:
+                            conn.execute(
+                                f"ALTER TABLE memory_index_state"
+                                f" ADD COLUMN {column}"
+                                " TEXT NOT NULL DEFAULT ''")
+                    report["memory_index"] = True
+                except sqlite3.Error:
+                    pass
+                if report["memory_index"]:
+                    try:
+                        conn.executescript(SCHEMA_MEMORY_FTS)
+                        report["fts"] = True
+                    except sqlite3.Error:
+                        report["fts"] = False
+                    # Drapeau dirty : toute écriture source resynchronise
+                    # l'index à la prochaine recherche (incrémental).
+                    for table in MEMORY_SOURCE_TABLES:
+                        for event in ("INSERT", "UPDATE", "DELETE"):
+                            name = f"memory_dirty_{table}_{event.lower()}"
+                            try:
+                                conn.execute(
+                                    f"CREATE TRIGGER IF NOT EXISTS {name}"
+                                    f" AFTER {event} ON {table} BEGIN"
+                                    " UPDATE memory_index_state SET dirty = 1"
+                                    " WHERE id = 1; END")
+                                report["triggers"] += 1
+                            except sqlite3.Error:
+                                pass
+                conn.commit()
+            finally:
+                if self._memory is None:
+                    conn.close()
+        self._fts_cache = None
+        return report
 
     def _harden_permissions(self) -> None:
         """Base et journaux WAL en 0600 quand l'OS le permet (V5).
@@ -848,8 +1148,73 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
         row = self.query_one("PRAGMA user_version")
         return int(row[0]) if row else 0
 
+    # -- transactions (V5.5) ---------------------------------------------------
+    def _tx_conn(self):
+        return getattr(self._local, "conn", None)
+
+    @contextlib.contextmanager
+    def transaction(self, *, immediate: bool = True):
+        """Transaction multi-étapes atomique, imbricable en sécurité.
+
+        Niveau externe : BEGIN IMMEDIATE, COMMIT à la sortie normale,
+        ROLLBACK complet sur toute exception (audit compris : une action
+        annulée ne laisse ni donnée ni trace d'audit mensongère).
+        Niveau imbriqué : SAVEPOINT — un échec interne rattrapé par
+        l'appelant annule seulement le bloc interne, le reste peut
+        continuer (ex. exécution d'action préparée qui échoue proprement).
+        query/execute/audit du même fil participent automatiquement.
+        immediate=False : BEGIN différé, pour regrouper des lectures sur
+        une seule connexion (instantané cohérent, pas de verrou d'écriture
+        pris d'avance).
+        """
+        with self._lock:
+            depth = getattr(self._local, "depth", 0)
+            if depth:
+                conn = self._local.conn
+                savepoint = f"imperium_sp_{depth}"
+                conn.execute(f"SAVEPOINT {savepoint}")
+                self._local.depth = depth + 1
+                try:
+                    yield conn
+                except BaseException:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    raise
+                else:
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                finally:
+                    self._local.depth = depth
+                return
+            conn = self._memory or self._connect()
+            previous_isolation = conn.isolation_level
+            conn.isolation_level = None  # contrôle explicite BEGIN/COMMIT
+            self._local.conn = conn
+            self._local.depth = 1
+            try:
+                conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            finally:
+                self._local.conn = None
+                self._local.depth = 0
+                conn.isolation_level = previous_isolation
+                if self._memory is None:
+                    conn.close()
+
+    def in_transaction(self) -> bool:
+        return bool(getattr(self._local, "depth", 0))
+
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         with self._lock:
+            active = self._tx_conn()
+            if active is not None:
+                return active.execute(sql, params).fetchall()
             conn = self._memory or self._connect()
             try:
                 return conn.execute(sql, params).fetchall()
@@ -863,14 +1228,64 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
 
     def execute(self, sql: str, params: tuple = ()) -> int:
         with self._lock:
+            active = self._tx_conn()
+            if active is not None:
+                # Pas de commit : la transaction englobante décide.
+                return active.execute(sql, params).lastrowid
             conn = self._memory or self._connect()
             try:
                 cur = conn.execute(sql, params)
                 conn.commit()
                 return cur.lastrowid
+            except BaseException:
+                conn.rollback()
+                raise
             finally:
                 if self._memory is None:
                     conn.close()
+
+    def executemany(self, sql: str, rows) -> int:
+        """Écritures en lot sur une seule connexion (transaction si active,
+        sinon transaction implicite unique : tout ou rien)."""
+        rows = list(rows)
+        if not rows:
+            return 0
+        with self._lock:
+            active = self._tx_conn()
+            if active is not None:
+                return active.executemany(sql, rows).rowcount
+            with self.transaction() as conn:
+                return conn.executemany(sql, rows).rowcount
+
+    # -- pagination bornée (V5.5) ----------------------------------------------
+    def paginated_query(self, sql: str, params: tuple = (), limit=None,
+                        offset=0, *, default_limit: int = 50,
+                        max_limit: int = 500) -> dict:
+        """Page bornée + total, pour un SELECT sans LIMIT.
+
+        Le total vient d'un COUNT(*) sur la même requête (sous-requête) :
+        mêmes filtres, aucun écart possible entre page et total.
+        """
+        limit, offset = validate_pagination(
+            limit, offset, default_limit=default_limit, max_limit=max_limit)
+        if self.in_transaction():
+            total_row = self.query_one(
+                f"SELECT COUNT(*) AS n FROM ({sql})", params)
+            items = self.query(sql + " LIMIT ? OFFSET ?",
+                               (*params, limit, offset))
+        else:
+            # Total + page sur une seule connexion, instantané cohérent.
+            with self.transaction(immediate=False):
+                total_row = self.query_one(
+                    f"SELECT COUNT(*) AS n FROM ({sql})", params)
+                items = self.query(sql + " LIMIT ? OFFSET ?",
+                                   (*params, limit, offset))
+        total = int(total_row["n"]) if total_row else 0
+        return page_dict(items, total, limit, offset)
+
+    def count(self, sql: str, params: tuple = ()) -> int:
+        row = self.query_one(sql, params)
+        return int(row[0]) if row else 0
 
     def audit(self, event: str, actor_id=None, actor_username: str = "",
               details: str = "", ip: str = "") -> None:
@@ -879,6 +1294,483 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
             " VALUES (?, ?, ?, ?, ?, ?)",
             (iso(utcnow()), actor_id, actor_username, event, details, ip),
         )
+
+    # -- mémoire unifiée indexée (V5.5) -----------------------------------------
+    def memory_fts_available(self) -> bool:
+        if self._fts_cache is None:
+            try:
+                row = self.query_one(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    " AND name = 'memory_fts'")
+                self._fts_cache = bool(row)
+            except sqlite3.Error:
+                self._fts_cache = False
+        return self._fts_cache
+
+    def memory_index_state(self) -> dict:
+        try:
+            row = self.query_one(
+                "SELECT dirty, entries, built_at FROM memory_index_state"
+                " WHERE id = 1")
+        except sqlite3.Error:
+            return {"dirty": True, "entries": 0, "built_at": "",
+                    "fts": False, "available": False}
+        if row is None:
+            return {"dirty": True, "entries": 0, "built_at": "",
+                    "fts": self.memory_fts_available(), "available": True}
+        return {"dirty": bool(row["dirty"]), "entries": int(row["entries"]),
+                "built_at": row["built_at"],
+                "fts": self.memory_fts_available(), "available": True}
+
+    def sync_memory_index(self, entries: list[dict]) -> dict:
+        """Resynchronisation incrémentale par hachage, en une transaction.
+
+        `entries` : dicts kind/ref/title/body/status/date/link/source/
+        visibility construits par le domaine (empire30). Seules les
+        entrées nouvelles/modifiées sont réécrites (pré-normalisation
+        accents ici), les disparues sont retirées. Retourne les compteurs.
+        """
+        prepared = {}
+        for entry in entries:
+            kind = str(entry.get("kind", ""))[:60]
+            ref = str(entry.get("ref", ""))[:60]
+            if not kind or not ref:
+                continue
+            title = str(entry.get("title", ""))[:500]
+            body = str(entry.get("body", "") or "")[:20000]
+            status = str(entry.get("status", ""))[:60]
+            date_ = str(entry.get("date", ""))[:10]
+            link = str(entry.get("link", ""))[:200]
+            source = str(entry.get("source", ""))[:300]
+            visibility = entry.get("visibility", "public")
+            if visibility not in ("public", "confidential", "intel"):
+                visibility = "public"
+            digest = hashlib.sha256("\x1f".join(
+                (kind, ref, title, body, status, date_, link, source,
+                 visibility)).encode("utf-8")).hexdigest()
+            prepared[(kind, ref)] = (
+                kind, ref, title, body, status, date_, link, source,
+                visibility, normalize_text(title), normalize_text(body),
+                digest)
+        with self.transaction():
+            existing = {
+                (row["kind"], row["ref_id"]): (row["id"], row["content_hash"])
+                for row in self.query(
+                    "SELECT id, kind, ref_id, content_hash FROM memory_index")}
+            upserts = [values for key, values in prepared.items()
+                       if existing.get(key, (None, None))[1] != values[-1]]
+            stale_ids = [row_id for key, (row_id, _h) in existing.items()
+                         if key not in prepared]
+            if upserts:
+                self.executemany(
+                    "INSERT INTO memory_index(kind, ref_id, title, body,"
+                    " status, entry_date, link, source, visibility,"
+                    " title_norm, body_norm, content_hash)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(kind, ref_id) DO UPDATE SET"
+                    " title = excluded.title, body = excluded.body,"
+                    " status = excluded.status,"
+                    " entry_date = excluded.entry_date,"
+                    " link = excluded.link, source = excluded.source,"
+                    " visibility = excluded.visibility,"
+                    " title_norm = excluded.title_norm,"
+                    " body_norm = excluded.body_norm,"
+                    " content_hash = excluded.content_hash",
+                    upserts)
+            for start in range(0, len(stale_ids), 500):
+                chunk = stale_ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                self.execute(
+                    f"DELETE FROM memory_index WHERE id IN ({marks})",
+                    tuple(chunk))
+            counts, contradictions = self._memory_aggregates()
+            now = iso(utcnow())
+            self.execute(
+                "INSERT INTO memory_index_state(id, dirty, entries, built_at,"
+                " counts_json, contradictions_json)"
+                " VALUES (1, 0, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
+                " dirty = 0, entries = excluded.entries,"
+                " built_at = excluded.built_at,"
+                " counts_json = excluded.counts_json,"
+                " contradictions_json = excluded.contradictions_json",
+                (len(prepared), now,
+                 json.dumps(counts, ensure_ascii=False),
+                 json.dumps(contradictions, ensure_ascii=False)))
+        return {"added_or_updated": len(upserts), "removed": len(stale_ids),
+                "total": len(prepared), "built_at": now}
+
+    @staticmethod
+    def _visibility_clause(visibilities) -> tuple[str, tuple]:
+        allowed = [v for v in ("public", "confidential", "intel")
+                   if v in set(visibilities or ("public",))]
+        if not allowed:
+            allowed = ["public"]
+        return ("m.visibility IN (%s)" % ",".join("?" * len(allowed)),
+                tuple(allowed))
+
+    def search_memory_index(self, tokens, phrase: str = "",
+                            visibilities=("public",), limit=8,
+                            offset=0) -> dict:
+        """Recherche indexée : FTS5 MATCH si disponible, sinon LIKE borné
+        sur le texte pré-normalisé. Résultats sourcés/datés/statutés,
+        visibilité filtrée, bornes strictes. Aucun balayage Python."""
+        limit, offset = validate_pagination(
+            limit, offset, default_limit=8, max_limit=50)
+        clean_tokens = []
+        for token in tokens or ():
+            token = normalize_text(str(token))
+            if re.fullmatch(r"[a-z0-9]{2,40}", token) \
+                    and token not in clean_tokens:
+                clean_tokens.append(token)
+        clean_tokens = clean_tokens[:12]
+        if not clean_tokens:
+            return {"rows": [], "total": 0, "engine": "aucun",
+                    "limit": limit, "offset": offset}
+        clause, clause_params = self._visibility_clause(visibilities)
+        phrase_norm = normalize_text(phrase or "")
+        if self.memory_fts_available():
+            terms = " OR ".join(f'"{t}"*' for t in clean_tokens)
+            if len(clean_tokens) > 1 and phrase_norm:
+                safe_phrase = re.sub(r"[^a-z0-9 ]+", " ", phrase_norm).strip()
+                safe_phrase = re.sub(r"\s+", " ", safe_phrase)
+                match = f'("{safe_phrase}") OR ({terms})' \
+                    if safe_phrase else f"({terms})"
+            else:
+                match = f"({terms})"
+            try:
+                # bm25() est incompatible avec COUNT(*) OVER () : total et
+                # page en 2 requêtes, regroupées sur une connexion.
+                def _run():
+                    total = self.count(
+                        "SELECT COUNT(*) FROM memory_fts"
+                        " JOIN memory_index m ON m.id = memory_fts.rowid"
+                        f" WHERE memory_fts MATCH ? AND {clause}",
+                        (match, *clause_params))
+                    rows = self.query(
+                        "SELECT m.kind, m.ref_id AS ref, m.title, m.body,"
+                        " m.status, m.entry_date AS date, m.link, m.source,"
+                        " -bm25(memory_fts, 10.0, 1.0) AS score"
+                        " FROM memory_fts"
+                        " JOIN memory_index m ON m.id = memory_fts.rowid"
+                        f" WHERE memory_fts MATCH ? AND {clause}"
+                        " ORDER BY bm25(memory_fts, 10.0, 1.0) ASC,"
+                        " m.entry_date DESC, m.id DESC LIMIT ? OFFSET ?",
+                        (match, *clause_params, limit, offset))
+                    return rows, total
+                if self.in_transaction():
+                    rows, total = _run()
+                else:
+                    with self.transaction(immediate=False):
+                        rows, total = _run()
+                return {"rows": rows, "total": total, "engine": "fts5",
+                        "limit": limit, "offset": offset}
+            except sqlite3.Error:
+                pass  # repli LIKE borné ci-dessous, jamais d'échec sec
+        conditions, params = [], []
+        title_score, score_params = [], []
+        for token in clean_tokens:
+            like = "%" + token.replace("\\", "\\\\").replace(
+                "%", "\\%").replace("_", "\\_") + "%"
+            conditions.append(
+                "(m.title_norm LIKE ? ESCAPE '\\'"
+                " OR m.body_norm LIKE ? ESCAPE '\\')")
+            params.extend((like, like))
+            title_score.append(
+                "CASE WHEN m.title_norm LIKE ? ESCAPE '\\' THEN 3 ELSE 0 END"
+                " + CASE WHEN m.body_norm LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END")
+            score_params.extend((like, like))
+        where = f"{clause} AND ({' OR '.join(conditions)})"
+        rows = self.query(
+            "SELECT m.kind, m.ref_id AS ref, m.title, m.body, m.status,"
+            " m.entry_date AS date, m.link, m.source,"
+            f" ({' + '.join(title_score)}) AS score,"
+            " COUNT(*) OVER () AS _total"
+            f" FROM memory_index m WHERE {where}"
+            " ORDER BY score DESC, m.entry_date DESC, m.id DESC"
+            " LIMIT ? OFFSET ?",
+            (*score_params, *clause_params, *params, limit, offset))
+        if rows:
+            total = int(rows[0]["_total"])
+        else:
+            total = self.count(
+                f"SELECT COUNT(*) FROM memory_index m WHERE {where}",
+                (*clause_params, *params))
+        return {"rows": rows, "total": total, "engine": "like-borne",
+                "limit": limit, "offset": offset}
+
+    def memory_counts(self, visibilities=("public",)) -> dict:
+        cached = self._cached_aggregates()
+        if cached is not None:
+            return dict(cached[0].get(
+                self._visibility_key(visibilities), {}))
+        clause, params = self._visibility_clause(visibilities)
+        return {row["kind"]: int(row["n"]) for row in self.query(
+            f"SELECT m.kind, COUNT(*) AS n FROM memory_index m"
+            f" WHERE {clause} GROUP BY m.kind", params)}
+
+    def memory_entries_page(self, visibilities=("public",), limit=None,
+                            offset=0) -> dict:
+        """Entrées de l'index (visibilité filtrée), paginées si demandé.
+        limit=None : tout (compatibilité historique de knowledge_entries)."""
+        clause, params = self._visibility_clause(visibilities)
+        sql = ("SELECT m.kind, m.ref_id AS ref, m.title, m.body, m.status,"
+               " m.entry_date AS date, m.link, m.source"
+               f" FROM memory_index m WHERE {clause} ORDER BY m.kind, m.id")
+        if limit is None:
+            rows = self.query(sql, params)
+            return page_dict(rows, len(rows), len(rows), 0)
+        return self.paginated_query(sql, params, limit, offset,
+                                    default_limit=100, max_limit=1000)
+
+    @staticmethod
+    def _visibility_key(visibilities) -> str:
+        return "+".join(v for v in ("public", "confidential", "intel")
+                        if v in set(visibilities or ("public",)))
+
+    _VISIBILITY_COMBOS = (
+        ("public",), ("public", "confidential"), ("public", "intel"),
+        ("public", "confidential", "intel"))
+
+    def _memory_aggregates(self) -> tuple[dict, dict]:
+        """Compteurs + contradictions par combinaison de visibilité,
+        précalculés à la synchronisation (lus ensuite en O(1))."""
+        counts, contradictions = {}, {}
+        for combo in self._VISIBILITY_COMBOS:
+            key = self._visibility_key(combo)
+            clause, params = self._visibility_clause(combo)
+            counts[key] = {row["kind"]: int(row["n"])
+                           for row in self.query(
+                               "SELECT m.kind, COUNT(*) AS n"
+                               f" FROM memory_index m WHERE {clause}"
+                               " GROUP BY m.kind", params)}
+            contradictions[key] = self._contradictions_sql(combo, 20)
+        return counts, contradictions
+
+    def _cached_aggregates(self) -> tuple[dict, dict] | None:
+        try:
+            row = self.query_one(
+                "SELECT dirty, counts_json, contradictions_json"
+                " FROM memory_index_state WHERE id = 1")
+        except sqlite3.Error:
+            return None
+        if not row or row["dirty"] or not row["counts_json"]:
+            return None
+        try:
+            return (json.loads(row["counts_json"]),
+                    json.loads(row["contradictions_json"] or "{}"))
+        except (ValueError, TypeError):
+            return None
+
+    def memory_contradictions(self, visibilities=("public",),
+                              limit: int = 20) -> list[dict]:
+        """Même titre normalisé, statuts divergents : calculé en SQL
+        (GROUP BY indexé), borné, visibilité filtrée.
+
+        Deux temps : les titres candidats d'abord (HAVING), puis les
+        statuts de ces seuls titres — pas de sous-requête corrélée
+        évaluée pour chaque titre de la base.
+        """
+        limit, _ = validate_pagination(limit, 0, default_limit=20,
+                                       max_limit=100)
+        if limit <= 20:
+            cached = self._cached_aggregates()
+            if cached is not None:
+                return cached[1].get(
+                    self._visibility_key(visibilities), [])[:limit]
+        return self._contradictions_sql(visibilities, limit)
+
+    def _contradictions_sql(self, visibilities, limit: int) -> list[dict]:
+        clause, params = self._visibility_clause(visibilities)
+        candidates = self.query(
+            f"SELECT m.title_norm, COUNT(*) AS n FROM memory_index m"
+            f" WHERE {clause} GROUP BY m.title_norm"
+            " HAVING COUNT(*) > 1 AND COUNT(DISTINCT m.status) > 1"
+            " ORDER BY n DESC LIMIT ?", (*params, limit))
+        if not candidates:
+            return []
+        norms = [row["title_norm"] for row in candidates]
+        marks = ",".join("?" * len(norms))
+        details = self.query(
+            "SELECT m.title_norm, MIN(m.title) AS subject, m.status"
+            f" FROM memory_index m WHERE {clause}"
+            f" AND m.title_norm IN ({marks})"
+            " GROUP BY m.title_norm, m.status",
+            (*params, *norms))
+        by_norm: dict[str, dict] = {}
+        for row in details:
+            entry = by_norm.setdefault(
+                row["title_norm"],
+                {"subject": row["subject"], "statuses": set()})
+            entry["statuses"].add(row["status"])
+        return [{
+            "subject": by_norm[norm]["subject"],
+            "detail": "Statuts divergents dans la base unifiée : " +
+                      ", ".join(sorted(by_norm[norm]["statuses"])) +
+                      ". Arbitrage impérial requis, rien n'est tranché"
+                      " en silence.",
+        } for norm in norms if norm in by_norm]
+
+    # -- intégrité au démarrage + réparations sûres (V5.5) ----------------------
+    def verify_integrity(self, *, repair: bool = False,
+                         vacuum: bool = False, quick: bool = False) -> dict:
+        """Vérification structurée, réparations sûres guidées sans perte.
+
+        Contrôles : integrity_check (ou quick_check), clés étrangères,
+        tables attendues, version de schéma, journal WAL, index mémoire.
+        repair=True : recrée les objets additifs manquants (index/tables
+        V5.5), REINDEX + ANALYZE, reconstruit l'index FTS mémoire et
+        marque la mémoire à resynchroniser. vacuum=True (et repair) :
+        VACUUM seulement si l'intégrité est saine et l'espace libre
+        significatif (> 20 % des pages). Aucune donnée métier supprimée,
+        jamais.
+        """
+        def run_checks() -> tuple[list[dict], dict]:
+            checks: list[dict] = []
+            info: dict = {}
+            pragma = "quick_check" if quick else "integrity_check"
+            try:
+                messages = [row[0] for row in
+                            self.query(f"PRAGMA {pragma}")]
+                ok = messages == ["ok"]
+                checks.append({
+                    "name": f"Intégrité SQLite ({pragma})", "ok": ok,
+                    "detail": "Base saine." if ok
+                    else "; ".join(str(m) for m in messages[:5])})
+                info["integrity_ok"] = ok
+            except sqlite3.Error as exc:
+                checks.append({"name": f"Intégrité SQLite ({pragma})",
+                               "ok": False, "detail": str(exc)})
+                info["integrity_ok"] = False
+            try:
+                fk = self.query("PRAGMA foreign_key_check")
+                checks.append({
+                    "name": "Clés étrangères", "ok": not fk,
+                    "detail": "Aucune référence cassée." if not fk
+                    else f"{len(fk)} référence(s) cassée(s) : "
+                         + ", ".join(sorted({str(r[0]) for r in fk[:5]}))})
+            except sqlite3.Error as exc:
+                checks.append({"name": "Clés étrangères", "ok": False,
+                               "detail": str(exc)})
+            present = {row[0] for row in self.query(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            missing = [t for t in EXPECTED_TABLES if t not in present]
+            info["tables_present"] = len(present & set(EXPECTED_TABLES))
+            info["tables_missing"] = missing
+            checks.append({
+                "name": "Tables attendues", "ok": not missing,
+                "detail": f"{info['tables_present']}/{len(EXPECTED_TABLES)}"
+                          " tables présentes."
+                          + (f" Manquantes : {', '.join(missing)}."
+                             if missing else "")})
+            version = self.schema_version()
+            info["schema_version"] = version
+            checks.append({
+                "name": "Version du schéma", "ok": version == SCHEMA_VERSION,
+                "detail": f"Schéma v{version} (attendu v{SCHEMA_VERSION})."})
+            try:
+                mode = str(self.query_one("PRAGMA journal_mode")[0]).lower()
+            except (sqlite3.Error, TypeError, IndexError):
+                mode = "inconnu"
+            info["journal_mode"] = mode
+            checks.append({
+                "name": "Journal WAL",
+                "ok": mode == "wal" or str(self.path) == ":memory:",
+                "detail": f"Mode actuel : {mode}."})
+            state = self.memory_index_state()
+            info["memory_index"] = state
+            checks.append({
+                "name": "Index mémoire unifiée",
+                "ok": state["available"],
+                "detail": (f"{state['entries']} entrée(s), moteur "
+                           f"{'FTS5' if state['fts'] else 'LIKE borné'}"
+                           + (", resynchronisation en attente."
+                              if state["dirty"] else ", à jour."))
+                if state["available"] else
+                "Table memory_index absente (réparation possible)."})
+            try:
+                pages = self.count("SELECT page_count FROM pragma_page_count()")
+                free = self.count(
+                    "SELECT freelist_count FROM pragma_freelist_count()")
+            except sqlite3.Error:
+                pages, free = 0, 0
+            info["page_count"], info["freelist_count"] = pages, free
+            return checks, info
+
+        checks, info = run_checks()
+        repairs: list[dict] = []
+        if repair:
+            def attempt(action: str, fn) -> None:
+                try:
+                    detail = fn() or "Fait."
+                    repairs.append({"action": action, "ok": True,
+                                    "detail": str(detail)})
+                except Exception as exc:
+                    repairs.append({"action": action, "ok": False,
+                                    "detail": str(exc)})
+
+            attempt("Objets additifs V5.5 (index, mémoire unifiée)",
+                    lambda: f"{self._ensure_v55_schema()['indexes']} index"
+                            " vérifiés/créés.")
+            if info.get("integrity_ok"):
+                attempt("REINDEX", lambda: (self.execute("REINDEX"), "Index reconstruits.")[1])
+                attempt("ANALYZE (statistiques optimiseur)",
+                        lambda: (self.execute("ANALYZE"), "Statistiques recalculées.")[1])
+                attempt("PRAGMA optimize",
+                        lambda: (self.execute("PRAGMA optimize"), "Optimisation appliquée.")[1])
+                if self.memory_fts_available():
+                    attempt(
+                        "Reconstruction index FTS mémoire",
+                        lambda: (self.execute(
+                            "INSERT INTO memory_fts(memory_fts)"
+                            " VALUES ('rebuild')"),
+                            "Index FTS reconstruit.")[1])
+                attempt(
+                    "Mémoire marquée à resynchroniser",
+                    lambda: (self.execute(
+                        "UPDATE memory_index_state SET dirty = 1 WHERE id = 1"),
+                        "Resynchronisation à la prochaine recherche.")[1])
+                pages, free = info.get("page_count", 0), \
+                    info.get("freelist_count", 0)
+                if vacuum and pages and free / pages > 0.20 \
+                        and str(self.path) != ":memory:":
+                    def _vacuum():
+                        with self._lock:
+                            conn = self._connect()
+                            try:
+                                conn.isolation_level = None
+                                conn.execute("VACUUM")
+                            finally:
+                                conn.close()
+                        return (f"VACUUM effectué ({free}/{pages} pages"
+                                " libres récupérées).")
+                    attempt("VACUUM conditionnel", _vacuum)
+                elif vacuum:
+                    repairs.append({
+                        "action": "VACUUM conditionnel", "ok": True,
+                        "detail": "Non nécessaire : espace libre faible"
+                                  " (seuil 20 % des pages)."})
+            else:
+                repairs.append({
+                    "action": "Réparations structurelles", "ok": False,
+                    "detail": "Refusées : intégrité SQLite non saine."
+                              " Restaurez une sauvegarde vérifiée ; aucune"
+                              " écriture de réparation tentée."})
+            checks, info = run_checks()
+        return {
+            "ok": all(check["ok"] for check in checks),
+            "schema_version": info.get("schema_version"),
+            "expected_schema_version": SCHEMA_VERSION,
+            "journal_mode": info.get("journal_mode"),
+            "tables": {"present": info.get("tables_present"),
+                       "expected": len(EXPECTED_TABLES),
+                       "missing": info.get("tables_missing", [])},
+            "memory_index": info.get("memory_index"),
+            "page_count": info.get("page_count"),
+            "freelist_count": info.get("freelist_count"),
+            "db_bytes": self.size_bytes(),
+            "checks": checks,
+            "repairs": repairs,
+        }
 
     def size_bytes(self) -> int:
         if str(self.path) == ":memory:":
@@ -894,7 +1786,8 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
     def export_bytes(self) -> bytes:
         """Copie cohérente de la base (API backup SQLite), pour sauvegarde."""
         with self._lock:
-            source = self._memory or self._connect()
+            active = self._tx_conn()
+            source = active or self._memory or self._connect()
             fd, tmp_name = tempfile.mkstemp(suffix=".db")
             os.close(fd)
             try:
@@ -907,5 +1800,5 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
                     return handle.read()
             finally:
                 os.unlink(tmp_name)
-                if self._memory is None:
+                if self._memory is None and active is None:
                     source.close()

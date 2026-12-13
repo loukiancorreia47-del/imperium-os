@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from http import HTTPStatus
+from urllib.parse import quote
 
 from . import views50
 from .empire50 import V5Error
@@ -130,7 +131,8 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
     if not user.can(permission):
         handler.forbidden(user)
         return True
-    return _render(app, handler, user, csrf, path, query=query)
+    return _render(app, handler, user, csrf, path, query=query,
+                   notice=str(query.get("notice", ""))[:300])
 
 
 def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:

@@ -22,7 +22,11 @@ _READ_MODULES = {"departments.view", "decisions.view", "archives.view",
                  "constitution.view", "simulation.view", "weather.view",
                  "throne.view", "atelier.view", "nova.view",
                  "goals.view", "maintenance.view", "calendar.view",
-                 "stats.view", "focus.view", "wall.view", "v5.view"}
+                 "stats.view", "focus.view", "wall.view", "v5.view",
+                 "v55.view", "messages.use", "files.use", "richdocs.use",
+                 "dashboard.customize", "theme.customize", "rules.use",
+                 "reports.view", "transfer.use", "activity.view",
+                 "help.view", "guardians.queue.view"}
 PERMISSIONS: dict[str, frozenset[str]] = {
     "EMPEREUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "users.create", "users.revoke",
@@ -40,7 +44,7 @@ PERMISSIONS: dict[str, frozenset[str]] = {
         "security30.manage", "remote.manage", "goals.manage",
         "maintenance.manage", "calendar.manage", "automations.manage",
         "quality.manage", "webhooks.manage", "export.manage",
-        "journal.manage", "remote.view",
+        "journal.manage", "remote.view", "guardians.queue.manage",
     }),
     "ADMINISTRATEUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "audit.view", "system.view",
@@ -48,7 +52,7 @@ PERMISSIONS: dict[str, frozenset[str]] = {
         "personnel.manage", "tasks.manage", "notes.manage", "inbox.manage",
         "guardians.manage", "council.manage", "intel.view",
         "goals.manage", "maintenance.manage", "calendar.manage",
-        "journal.manage", "remote.view",
+        "journal.manage", "remote.view", "guardians.queue.manage",
     }),
     "AGENT": frozenset(_READ_MODULES | {"dashboard.view"}),
 }

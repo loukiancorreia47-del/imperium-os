@@ -1,4 +1,4 @@
-"""IMPERIUM OS V5 — environnement informatique impérial.
+"""IMPERIUM OS V5.5 « Sans relâche » — environnement informatique impérial.
 
 V5 : objectifs, maintenance, calendrier, statistiques, automatisations,
 qualité et intégrité, concentration, écran mural, recherche plein texte,
@@ -8,4 +8,4 @@ externe. Ordinateur Impérial 7874 — « Comprendre. Analyser. Organiser.
 Exécuter. Vérifier. Archiver. »
 """
 
-__version__ = "5.0.0"
+__version__ = "5.5.0"

@@ -80,7 +80,7 @@ class TestWebV25(unittest.TestCase):
     def test_a_v25_flow(self):
         c = Client(self.port)
         status, _h, body = c.request("GET", "/health")
-        self.assertEqual(json.loads(body)["version"], "5.0.0")
+        self.assertEqual(json.loads(body)["version"], "5.5.0")
 
         # PWA publique : manifest, service worker, icônes, hors-ligne
         status, headers, body = c.request("GET", "/manifest.webmanifest")
@@ -247,7 +247,7 @@ class TestWebV25(unittest.TestCase):
             "GET", "/api/v1/etat",
             headers={"Authorization": f"Bearer {api_key}"})
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "5.0.0")
+        self.assertEqual(json.loads(body)["version"], "5.5.0")
         status, _h, body = anon.request(
             "POST", "/api/v1/decisions",
             headers={"Authorization": f"Bearer {api_key}",
@@ -301,7 +301,7 @@ class TestWebV25(unittest.TestCase):
         # Le serveur répond toujours normalement ensuite.
         status, _h, body = emperor.request("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "5.0.0")
+        self.assertEqual(json.loads(body)["version"], "5.5.0")
 
 
 if __name__ == "__main__":

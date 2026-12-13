@@ -4,6 +4,30 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## V5.5 « Sans relâche » — nuit du 2026-12-13
+
+Reprise immédiate après sanction impériale sur la V5 jugée
+insuffisante : boucles audit → correction → fonctionnalités →
+vérification. Détail : `docs/ARCHITECTURE_V5_5.md`.
+
+- **Nouveaux modules /v55** : messagerie interne, fichiers gérés
+  (quotas, signatures, SHA-256), documents riches Markdown sûr
+  versionnés, tableau de bord personnalisable (glisser-déposer +
+  clavier), thèmes personnalisés globaux (contraste AA imposé),
+  automatisations visuelles sans `eval`, rapports PDF stdlib,
+  graphiques SVG, import/export universel, journal filtrable,
+  centre d'aide cherchable, file des Gardiens avec runner Ollama
+  réel ou attente honnête.
+- **Restes V5 fermés** : pagination données + UI branchée,
+  transactions multi-étapes avec savepoints, palette Ctrl+K modale
+  accessible, Post/Redirect/Get, labels serveur, recherche mémoire
+  indexée FTS5 (×57 mesuré), HTTPS local guidé (certificat ECDSA
+  stdlib, `--make-cert`/`--check-tls`), signature de mise à jour
+  HMAC branchée, assistant d'installation `/install-guide`.
+- **Robustesse** : fuzzing ≈ 4 700 cas sans crash, intégrité au
+  démarrage, récupération après crash, contrastes AA vérifiés.
+- Migration automatique V5 → V5.5 (schéma v7) sans perte, testée.
+
 ## V5 — livrée localement (nuit du 2026-12-13)
 
 Sur ordre de Sa Majesté : nouvelles fonctionnalités, stabilisation et

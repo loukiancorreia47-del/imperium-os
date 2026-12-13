@@ -33,13 +33,23 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, encoded: str) -> bool:
-    """Vérifie un mot de passe en temps constant ; False si format invalide."""
+    """Vérifie un mot de passe en temps constant ; False si format invalide.
+
+    Bornes V5.5 : types vérifiés, mot de passe borné (anti-DoS par
+    hachage d'une entrée géante), sel/empreinte de tailles plausibles,
+    itérations bornées si la base a été altérée."""
+    if not isinstance(password, str) or not isinstance(encoded, str):
+        return False
+    if len(password) > 1024 or len(encoded) > 512:
+        return False
     try:
         algorithm, iterations, salt_b64, digest_b64 = encoded.split("$", 3)
         if algorithm != "pbkdf2_sha256":
             return False
         salt = base64.b64decode(salt_b64.encode("ascii"), validate=True)
         expected = base64.b64decode(digest_b64.encode("ascii"), validate=True)
+        if not 8 <= len(salt) <= 64 or len(expected) != 32:
+            return False
         rounds = int(iterations)
         if not 100_000 <= rounds <= 2_000_000:
             return False  # borne anti-DoS si la base a été altérée
@@ -52,7 +62,11 @@ def verify_password(password: str, encoded: str) -> bool:
 
 
 def validate_username(username: str) -> str:
-    username = (username or "").strip()
+    if not isinstance(username, str):
+        raise ValueError(
+            "Identifiant invalide : 3 à 40 caractères (lettres, chiffres, . _ -)."
+        )
+    username = username.strip()
     if not _USERNAME_RE.match(username):
         raise ValueError(
             "Identifiant invalide : 3 à 40 caractères (lettres, chiffres, . _ -)."
@@ -66,11 +80,18 @@ def new_token() -> str:
 
 def hash_token(token: str) -> str:
     """Les jetons de session ne sont jamais stockés en clair."""
+    if not isinstance(token, str):
+        token = ""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def tokens_match(a: str, b: str) -> bool:
-    return bool(a) and bool(b) and hmac.compare_digest(a, b)
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    # compare_digest refuse les str non-ASCII (fuzz V5.5) : comparer
+    # les octets UTF-8, toujours en temps constant.
+    return bool(a) and bool(b) and hmac.compare_digest(
+        a.encode("utf-8"), b.encode("utf-8"))
 
 
 # -- Double authentification TOTP (RFC 6238, bibliothèque standard) ----------
@@ -94,18 +115,29 @@ def _totp_at(secret: str, counter: int) -> str:
 
 
 def totp_code(secret: str, timestamp: float | None = None) -> str:
-    ts = _time.time() if timestamp is None else timestamp
-    return _totp_at(secret, int(ts) // 30)
+    """Code TOTP courant ; ValueError claire si le secret est malformé."""
+    if not isinstance(secret, str) or not secret or len(secret) > 128:
+        raise ValueError("Secret TOTP invalide.")
+    try:
+        ts = _time.time() if timestamp is None else float(timestamp)
+        counter = int(ts) // 30
+        if counter < 0:
+            raise ValueError("Horodatage TOTP invalide.")
+        return _totp_at(secret, counter)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Secret TOTP invalide.") from exc
 
 
 def verify_totp(secret: str, code: str, timestamp: float | None = None,
                 window: int = 1) -> bool:
     """Vérifie un code TOTP à 6 chiffres, tolérance d'une période (30 s)."""
-    code = (code or "").strip().replace(" ", "")
-    if not secret or not code.isdigit() or len(code) != 6:
+    if not isinstance(code, str) or not isinstance(secret, str):
         return False
-    ts = _time.time() if timestamp is None else timestamp
-    counter = int(ts) // 30
+    code = code.strip().replace(" ", "")
+    if not secret or len(secret) > 128 or not code.isdigit() or len(code) != 6:
+        return False
     return totp_counter_for(secret, code, timestamp, window) is not None
 
 
@@ -113,11 +145,19 @@ def totp_counter_for(secret: str, code: str, timestamp: float | None = None,
                      window: int = 1) -> int | None:
     """Compteur TOTP correspondant au code, ou None. Permet l'anti-rejeu :
     un compteur déjà consommé ne doit plus jamais être accepté."""
-    code = (code or "").strip().replace(" ", "")
-    if not secret or not code.isdigit() or len(code) != 6:
+    if not isinstance(code, str) or not isinstance(secret, str):
         return None
-    ts = _time.time() if timestamp is None else timestamp
+    code = code.strip().replace(" ", "")
+    if not secret or len(secret) > 128 or not code.isdigit() or len(code) != 6:
+        return None
+    try:
+        ts = _time.time() if timestamp is None else float(timestamp)
+        window = max(0, min(5, int(window)))  # borne anti-abus V5.5
+    except (TypeError, ValueError):
+        return None
     counter = int(ts) // 30
+    if counter < 0:
+        return None
     try:
         for d in range(-window, window + 1):
             if hmac.compare_digest(_totp_at(secret, counter + d), code):
@@ -136,13 +176,16 @@ def totp_uri(secret: str, username: str, issuer: str = "IMPERIUM OS") -> str:
 
 def new_recovery_codes(count: int = 8) -> list[str]:
     """Codes de secours à usage unique, affichés une seule fois en clair."""
+    count = max(1, min(64, int(count)))
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     return ["-".join("".join(secrets.choice(alphabet) for _ in range(4))
                       for _ in range(3)) for _ in range(count)]
 
 
 def hash_recovery_code(code: str) -> str:
-    normalized = (code or "").strip().upper().replace("-", "").replace(" ", "")
+    if not isinstance(code, str):
+        code = ""
+    normalized = code.strip().upper().replace("-", "").replace(" ", "")
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -187,11 +230,18 @@ def vault_setup(password: str) -> dict:
 def vault_unlock_keys(password: str, salt_b64: str, verifier: str,
                       iterations: int) -> tuple[bytes, bytes] | None:
     """Retourne (clé_chiffrement, clé_mac) si le mot de passe est correct."""
+    if not isinstance(password, str) or len(password) > 1024:
+        return None
     try:
         salt = base64.b64decode(salt_b64.encode("ascii"), validate=True)
-    except (ValueError, TypeError):
+        rounds = int(iterations)
+    except (ValueError, TypeError, AttributeError):
         return None
-    enc_key, mac_key = _vault_keys(password or "", salt, int(iterations))
+    # Bornes V5.5 : une base altérée ne doit ni planter (itérations
+    # négatives) ni geler le serveur (itérations astronomiques).
+    if not 8 <= len(salt) <= 64 or not 100_000 <= rounds <= 2_000_000:
+        return None
+    enc_key, mac_key = _vault_keys(password, salt, rounds)
     candidate = hmac.new(mac_key, b"imperium-vault-verifier",
                          hashlib.sha256).hexdigest()
     if not hmac.compare_digest(candidate, verifier or ""):
@@ -212,7 +262,12 @@ def _vault_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     return b"".join(blocks)[:length]
 
 
+VAULT_MAX_CHARS = 64 * 1024 * 1024
+
+
 def vault_encrypt(keys: tuple[bytes, bytes], plaintext: str) -> dict:
+    if not isinstance(plaintext, str) or len(plaintext) > VAULT_MAX_CHARS:
+        raise ValueError("Contenu du coffre invalide ou trop volumineux.")
     enc_key, mac_key = keys
     nonce = secrets.token_bytes(16)
     data = plaintext.encode("utf-8")
@@ -228,14 +283,22 @@ def vault_decrypt(keys: tuple[bytes, bytes], nonce_b64: str,
                   ciphertext_b64: str, mac: str) -> str | None:
     """Déchiffre après vérification du MAC ; None si intégrité rompue."""
     enc_key, mac_key = keys
+    if not isinstance(nonce_b64, str) or not isinstance(ciphertext_b64, str) \
+            or len(ciphertext_b64) > VAULT_MAX_CHARS * 2:
+        return None
     try:
         nonce = base64.b64decode(nonce_b64.encode("ascii"), validate=True)
         ciphertext = base64.b64decode(ciphertext_b64.encode("ascii"),
                                        validate=True)
     except (ValueError, TypeError):
         return None
+    if len(nonce) != 16:
+        return None
+    if not isinstance(mac, str):
+        return None
     expected = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, mac or ""):
+    if not hmac.compare_digest(expected.encode("ascii"),
+                               mac.encode("utf-8", "replace")):
         return None
     stream = _vault_keystream(enc_key, nonce, len(ciphertext))
     try:

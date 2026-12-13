@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from .db import Database, iso, utcnow
+from .db import Database, iso, page_dict, utcnow, validate_pagination
 from .identity import IdentityError, User
 
 STATUSES = ("VALIDÉ", "EN COURS", "PROPOSÉ", "À VÉRIFIER", "ARCHIVÉ")
@@ -63,6 +63,36 @@ class EmpireService:
         if not actor.can(permission):
             raise ModuleError("Votre rôle ne vous autorise pas cette action.")
 
+    @staticmethod
+    def _page(limit, offset, *, default_limit=100, max_limit=500):
+        """Pagination V5.5 validée ; erreur affichable, jamais un plantage."""
+        try:
+            return validate_pagination(limit, offset,
+                                       default_limit=default_limit,
+                                       max_limit=max_limit)
+        except ValueError as exc:
+            raise ModuleError(f"Pagination invalide : {exc}") from exc
+
+    def _paged(self, sql, params, limit, offset, *, default_limit=100):
+        """limit=None : liste complète historique (compatibilité) ;
+        sinon page bornée. Le total est fourni par les méthodes *_page."""
+        if limit is None:
+            if offset not in (0, None):
+                raise ModuleError(
+                    "Pagination invalide : offset exige un limit.")
+            return self.db.query(sql, params)
+        limit, offset = self._page(limit, offset,
+                                   default_limit=default_limit)
+        return self.db.query(sql + " LIMIT ? OFFSET ?",
+                             (*params, limit, offset))
+
+    def _page_result(self, sql, params, limit, offset):
+        limit, offset = self._page(limit, offset)
+        result = self.db.paginated_query(sql, params, limit, offset,
+                                         default_limit=100, max_limit=500)
+        return page_dict(result["items"], result["total"],
+                         result["limit"], result["offset"])
+
     # -- départements ----------------------------------------------------------
     def list_departments(self, actor: User):
         self._require(actor, "departments.view")
@@ -81,33 +111,47 @@ class EmpireService:
                           ip: str = ""):
         """Renommage réservé à l'EMPEREUR (les noms historiques sont à retrouver)."""
         self._require(actor, "departments.manage")
-        current = self.get_department(actor, department_id)
-        if current is None:
-            raise ModuleError("Département introuvable.")
         name = _clean(name, 120)
         if not name:
             raise ModuleError("Le nom du département est requis.")
         if status not in DEPARTMENT_STATUSES:
             raise ModuleError("Statut de département inconnu.")
-        self.db.execute(
-            "UPDATE departments SET name = ?, director = ?, description = ?,"
-            " status = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-            (name, _clean(director, 120), _clean(description, 4000), status,
-             iso(utcnow()), actor.username, department_id))
-        self.db.audit("departement.modifie", actor.id, actor.username,
-                      f"Département {current['position']} mis à jour : {name} "
-                      f"(statut {status}).", ip)
-        return self.get_department(actor, department_id)
+        with self.db.transaction():
+            current = self.get_department(actor, department_id)
+            if current is None:
+                raise ModuleError("Département introuvable.")
+            self.db.execute(
+                "UPDATE departments SET name = ?, director = ?, description = ?,"
+                " status = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                (name, _clean(director, 120), _clean(description, 4000), status,
+                 iso(utcnow()), actor.username, department_id))
+            self.db.audit("departement.modifie", actor.id, actor.username,
+                          f"Département {current['position']} mis à jour : {name} "
+                          f"(statut {status}).", ip)
+            return self.get_department(actor, department_id)
 
     # -- décisions impériales --------------------------------------------------
-    def list_decisions(self, actor: User, status: str = ""):
-        self._require(actor, "decisions.view")
+    def _decisions_sql(self, status: str = ""):
         if status in STATUSES:
-            return self.db.query(
-                "SELECT * FROM decisions WHERE deleted_at IS NULL AND status = ?"
-                " ORDER BY decision_date DESC, id DESC", (status,))
-        return self.db.query(
-            "SELECT * FROM decisions WHERE deleted_at IS NULL ORDER BY decision_date DESC, id DESC")
+            return ("SELECT * FROM decisions WHERE deleted_at IS NULL"
+                    " AND status = ? ORDER BY decision_date DESC, id DESC",
+                    (status,))
+        return ("SELECT * FROM decisions WHERE deleted_at IS NULL"
+                " ORDER BY decision_date DESC, id DESC", ())
+
+    def list_decisions(self, actor: User, status: str = "",
+                       limit=None, offset=0):
+        """limit=None : tout (historique) ; sinon page bornée validée."""
+        self._require(actor, "decisions.view")
+        sql, params = self._decisions_sql(status)
+        return self._paged(sql, params, limit, offset)
+
+    def decisions_page(self, actor: User, status: str = "",
+                       limit=100, offset=0) -> dict:
+        """Page + total (V5.5) : {items, total, limit, offset, has_next}."""
+        self._require(actor, "decisions.view")
+        sql, params = self._decisions_sql(status)
+        return self._page_result(sql, params, limit, offset)
 
     def get_decision(self, actor: User, decision_id: int):
         self._require(actor, "decisions.view")
@@ -134,39 +178,42 @@ class EmpireService:
         self._require(actor, "decisions.manage")
         fields = self._decision_fields(title, decision_date, body, status, author)
         now = iso(utcnow())
-        decision_id = self.db.execute(
-            "INSERT INTO decisions(title, decision_date, body, status, author,"
-            " created_at, created_by, updated_at, updated_by)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (*fields, now, actor.username, now, actor.username))
-        self.db.audit("decision.creee", actor.id, actor.username,
-                      f"Décision « {fields[0]} » créée (statut {fields[3]}).", ip)
-        return self.get_decision(actor, decision_id)
+        with self.db.transaction():
+            decision_id = self.db.execute(
+                "INSERT INTO decisions(title, decision_date, body, status, author,"
+                " created_at, created_by, updated_at, updated_by)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*fields, now, actor.username, now, actor.username))
+            self.db.audit("decision.creee", actor.id, actor.username,
+                          f"Décision « {fields[0]} » créée (statut {fields[3]}).", ip)
+            return self.get_decision(actor, decision_id)
 
     def update_decision(self, actor: User, decision_id: int, title: str,
                         decision_date: str, body: str, status: str,
                         author: str, ip: str = ""):
         self._require(actor, "decisions.manage")
-        if self.get_decision(actor, decision_id) is None:
-            raise ModuleError("Décision introuvable.")
         fields = self._decision_fields(title, decision_date, body, status, author)
-        self.db.execute(
-            "UPDATE decisions SET title = ?, decision_date = ?, body = ?,"
-            " status = ?, author = ?, updated_at = ?, updated_by = ?"
-            " WHERE id = ?",
-            (*fields, iso(utcnow()), actor.username, decision_id))
-        self.db.audit("decision.modifiee", actor.id, actor.username,
-                      f"Décision « {fields[0]} » modifiée (statut {fields[3]}).", ip)
-        return self.get_decision(actor, decision_id)
+        with self.db.transaction():
+            if self.get_decision(actor, decision_id) is None:
+                raise ModuleError("Décision introuvable.")
+            self.db.execute(
+                "UPDATE decisions SET title = ?, decision_date = ?, body = ?,"
+                " status = ?, author = ?, updated_at = ?, updated_by = ?"
+                " WHERE id = ?",
+                (*fields, iso(utcnow()), actor.username, decision_id))
+            self.db.audit("decision.modifiee", actor.id, actor.username,
+                          f"Décision « {fields[0]} » modifiée (statut {fields[3]}).", ip)
+            return self.get_decision(actor, decision_id)
 
     def delete_decision(self, actor: User, decision_id: int, ip: str = ""):
         self._require(actor, "decisions.manage")
-        current = self.get_decision(actor, decision_id)
-        if current is None:
-            raise ModuleError("Décision introuvable.")
-        self.db.execute("DELETE FROM decisions WHERE id = ?", (decision_id,))
-        self.db.audit("decision.supprimee", actor.id, actor.username,
-                      f"Décision « {current['title']} » supprimée du registre.", ip)
+        with self.db.transaction():
+            current = self.get_decision(actor, decision_id)
+            if current is None:
+                raise ModuleError("Décision introuvable.")
+            self.db.execute("DELETE FROM decisions WHERE id = ?", (decision_id,))
+            self.db.audit("decision.supprimee", actor.id, actor.username,
+                          f"Décision « {current['title']} » supprimée du registre.", ip)
 
     # -- archives documentaires --------------------------------------------------
     def _visible_category_clause(self, actor: User) -> tuple[str, tuple]:
@@ -174,8 +221,8 @@ class EmpireService:
             return "", ()
         return " AND category != ?", (CONFIDENTIAL_CATEGORY,)
 
-    def list_documents(self, actor: User, category: str = "", query: str = ""):
-        self._require(actor, "archives.view")
+    def _documents_sql(self, actor: User, category: str = "",
+                       query: str = ""):
         clause, params = self._visible_category_clause(actor)
         sql = "SELECT * FROM documents WHERE deleted_at IS NULL" + clause
         args = list(params)
@@ -186,8 +233,21 @@ class EmpireService:
             sql += " AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')"
             like = _like(query.strip())
             args.extend([like, like])
-        return self.db.query(sql + " ORDER BY updated_at DESC, id DESC",
-                             tuple(args))
+        return sql + " ORDER BY updated_at DESC, id DESC", tuple(args)
+
+    def list_documents(self, actor: User, category: str = "", query: str = "",
+                       limit=None, offset=0):
+        """limit=None : tout (historique) ; sinon page bornée validée."""
+        self._require(actor, "archives.view")
+        sql, params = self._documents_sql(actor, category, query)
+        return self._paged(sql, params, limit, offset)
+
+    def documents_page(self, actor: User, category: str = "",
+                       query: str = "", limit=100, offset=0) -> dict:
+        """Page + total (V5.5), confidentialité filtrée comme la liste."""
+        self._require(actor, "archives.view")
+        sql, params = self._documents_sql(actor, category, query)
+        return self._page_result(sql, params, limit, offset)
 
     def get_document(self, actor: User, document_id: int):
         self._require(actor, "archives.view")
@@ -213,47 +273,58 @@ class EmpireService:
         self._require(actor, "archives.manage")
         fields = self._document_fields(actor, title, category, status, content)
         now = iso(utcnow())
-        document_id = self.db.execute(
-            "INSERT INTO documents(title, category, status, content, created_at,"
-            " created_by, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (*fields, now, actor.username, now, actor.username))
-        self.db.audit("archive.creee", actor.id, actor.username,
-                      f"Document « {fields[0]} » archivé ({fields[1]}, {fields[2]}).", ip)
-        return self.get_document(actor, document_id)
+        with self.db.transaction():
+            document_id = self.db.execute(
+                "INSERT INTO documents(title, category, status, content, created_at,"
+                " created_by, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (*fields, now, actor.username, now, actor.username))
+            self.db.audit("archive.creee", actor.id, actor.username,
+                          f"Document « {fields[0]} » archivé ({fields[1]}, {fields[2]}).", ip)
+            return self.get_document(actor, document_id)
 
     def update_document(self, actor: User, document_id: int, title: str,
                         category: str, status: str, content: str, ip: str = ""):
         self._require(actor, "archives.manage")
-        if self.get_document(actor, document_id) is None:
-            raise ModuleError("Document introuvable.")
         fields = self._document_fields(actor, title, category, status, content)
-        self.db.execute(
-            "UPDATE documents SET title = ?, category = ?, status = ?,"
-            " content = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-            (*fields, iso(utcnow()), actor.username, document_id))
-        self.db.audit("archive.modifiee", actor.id, actor.username,
-                      f"Document « {fields[0]} » modifié ({fields[1]}, {fields[2]}).", ip)
-        return self.get_document(actor, document_id)
+        with self.db.transaction():
+            if self.get_document(actor, document_id) is None:
+                raise ModuleError("Document introuvable.")
+            self.db.execute(
+                "UPDATE documents SET title = ?, category = ?, status = ?,"
+                " content = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                (*fields, iso(utcnow()), actor.username, document_id))
+            self.db.audit("archive.modifiee", actor.id, actor.username,
+                          f"Document « {fields[0]} » modifié ({fields[1]}, {fields[2]}).", ip)
+            return self.get_document(actor, document_id)
 
     def delete_document(self, actor: User, document_id: int, ip: str = ""):
         self._require(actor, "archives.manage")
-        current = self.get_document(actor, document_id)
-        if current is None:
-            raise ModuleError("Document introuvable.")
-        self.db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
-        self.db.audit("archive.supprimee", actor.id, actor.username,
-                      f"Document « {current['title']} » supprimé des archives.", ip)
+        with self.db.transaction():
+            current = self.get_document(actor, document_id)
+            if current is None:
+                raise ModuleError("Document introuvable.")
+            self.db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+            self.db.audit("archive.supprimee", actor.id, actor.username,
+                          f"Document « {current['title']} » supprimé des archives.", ip)
 
     # -- personnel impérial ------------------------------------------------------
-    def list_personnel(self, actor: User):
+    _PERSONNEL_SQL = (
+        "SELECT p.*, d.name AS department_name FROM personnel p"
+        " LEFT JOIN departments d ON d.id = p.department_id"
+        " ORDER BY CASE p.rank"
+        "  WHEN 'Grand Chancelier' THEN 0 WHEN 'Directeur impérial' THEN 1"
+        "  WHEN 'Vice-directeur' THEN 2 WHEN 'Préfet de service' THEN 3"
+        "  WHEN 'Commandant d''unité' THEN 4 ELSE 5 END, p.name")
+
+    def list_personnel(self, actor: User, limit=None, offset=0):
+        """limit=None : tout (historique) ; sinon page bornée validée."""
         self._require(actor, "personnel.view")
-        return self.db.query(
-            "SELECT p.*, d.name AS department_name FROM personnel p"
-            " LEFT JOIN departments d ON d.id = p.department_id"
-            " ORDER BY CASE p.rank"
-            "  WHEN 'Grand Chancelier' THEN 0 WHEN 'Directeur impérial' THEN 1"
-            "  WHEN 'Vice-directeur' THEN 2 WHEN 'Préfet de service' THEN 3"
-            "  WHEN 'Commandant d''unité' THEN 4 ELSE 5 END, p.name")
+        return self._paged(self._PERSONNEL_SQL, (), limit, offset)
+
+    def personnel_page(self, actor: User, limit=100, offset=0) -> dict:
+        """Page + total (V5.5)."""
+        self._require(actor, "personnel.view")
+        return self._page_result(self._PERSONNEL_SQL, (), limit, offset)
 
     def get_person(self, actor: User, person_id: int):
         self._require(actor, "personnel.view")
@@ -299,95 +370,111 @@ class EmpireService:
                       department_id, rank: str, status: str, notes: str,
                       ip: str = ""):
         self._require(actor, "personnel.manage")
-        fields = self._personnel_fields(actor, None, name, function,
-                                        department_id, rank, status, notes)
         now = iso(utcnow())
-        person_id = self.db.execute(
-            "INSERT INTO personnel(name, function, department_id, rank, status,"
-            " notes, created_at, created_by, updated_at, updated_by)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (*fields, now, actor.username, now, actor.username))
-        self.db.audit("personnel.cree", actor.id, actor.username,
-                      f"Fiche personnel créée : {fields[0]} ({fields[3]}, {fields[4]}).", ip)
-        return self.get_person(actor, person_id)
+        with self.db.transaction():
+            # Contrôle d'unicité du Grand Chancelier dans la transaction :
+            # deux créations concurrentes ne peuvent plus passer ensemble.
+            fields = self._personnel_fields(actor, None, name, function,
+                                            department_id, rank, status, notes)
+            person_id = self.db.execute(
+                "INSERT INTO personnel(name, function, department_id, rank, status,"
+                " notes, created_at, created_by, updated_at, updated_by)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*fields, now, actor.username, now, actor.username))
+            self.db.audit("personnel.cree", actor.id, actor.username,
+                          f"Fiche personnel créée : {fields[0]} ({fields[3]}, {fields[4]}).", ip)
+            return self.get_person(actor, person_id)
 
     def update_person(self, actor: User, person_id: int, name: str,
                       function: str, department_id, rank: str, status: str,
                       notes: str, ip: str = ""):
         self._require(actor, "personnel.manage")
-        if self.get_person(actor, person_id) is None:
-            raise ModuleError("Fiche personnel introuvable.")
-        fields = self._personnel_fields(actor, person_id, name, function,
-                                        department_id, rank, status, notes)
-        self.db.execute(
-            "UPDATE personnel SET name = ?, function = ?, department_id = ?,"
-            " rank = ?, status = ?, notes = ?, updated_at = ?, updated_by = ?"
-            " WHERE id = ?",
-            (*fields, iso(utcnow()), actor.username, person_id))
-        self.db.audit("personnel.modifie", actor.id, actor.username,
-                      f"Fiche personnel modifiée : {fields[0]} ({fields[3]}, {fields[4]}).", ip)
-        return self.get_person(actor, person_id)
+        with self.db.transaction():
+            if self.get_person(actor, person_id) is None:
+                raise ModuleError("Fiche personnel introuvable.")
+            fields = self._personnel_fields(actor, person_id, name, function,
+                                            department_id, rank, status, notes)
+            self.db.execute(
+                "UPDATE personnel SET name = ?, function = ?, department_id = ?,"
+                " rank = ?, status = ?, notes = ?, updated_at = ?, updated_by = ?"
+                " WHERE id = ?",
+                (*fields, iso(utcnow()), actor.username, person_id))
+            self.db.audit("personnel.modifie", actor.id, actor.username,
+                          f"Fiche personnel modifiée : {fields[0]} ({fields[3]}, {fields[4]}).", ip)
+            return self.get_person(actor, person_id)
 
     def delete_person(self, actor: User, person_id: int, ip: str = ""):
         self._require(actor, "personnel.manage")
-        current = self.get_person(actor, person_id)
-        if current is None:
-            raise ModuleError("Fiche personnel introuvable.")
-        self.db.execute("DELETE FROM personnel WHERE id = ?", (person_id,))
-        self.db.audit("personnel.supprime", actor.id, actor.username,
-                      f"Fiche personnel supprimée : {current['name']} "
-                      f"({current['rank']}).", ip)
+        with self.db.transaction():
+            current = self.get_person(actor, person_id)
+            if current is None:
+                raise ModuleError("Fiche personnel introuvable.")
+            self.db.execute("DELETE FROM personnel WHERE id = ?", (person_id,))
+            self.db.audit("personnel.supprime", actor.id, actor.username,
+                          f"Fiche personnel supprimée : {current['name']} "
+                          f"({current['rank']}).", ip)
 
     # -- recherche globale ---------------------------------------------------------
-    def search(self, actor: User, query: str) -> dict:
+    def search(self, actor: User, query: str, limit: int = 25) -> dict:
         self._require(actor, "search.view")
         query = (query or "").strip()
         empty = {"decisions": [], "documents": [], "personnel": [],
                  "departments": []}
         if len(query) < 2:
             return empty
+        limit, _ = self._page(limit, 0, default_limit=25, max_limit=100)
         like = _like(query)
         clause, params = self._visible_category_clause(actor)
         return {
             "decisions": self.db.query(
                 "SELECT * FROM decisions WHERE deleted_at IS NULL AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\'"
-                " OR author LIKE ? ESCAPE '\\') ORDER BY decision_date DESC LIMIT 25",
-                (like, like, like)),
+                " OR author LIKE ? ESCAPE '\\') ORDER BY decision_date DESC LIMIT ?",
+                (like, like, like, limit)),
             "documents": self.db.query(
                 "SELECT * FROM documents WHERE deleted_at IS NULL AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')"
-                + clause + " ORDER BY updated_at DESC LIMIT 25",
-                (like, like, *params)),
+                + clause + " ORDER BY updated_at DESC LIMIT ?",
+                (like, like, *params, limit)),
             "personnel": self.db.query(
                 "SELECT p.*, d.name AS department_name FROM personnel p"
                 " LEFT JOIN departments d ON d.id = p.department_id"
                 " WHERE p.name LIKE ? ESCAPE '\\' OR p.function LIKE ? ESCAPE '\\' OR p.rank LIKE ? ESCAPE '\\'"
-                " ORDER BY p.name LIMIT 25", (like, like, like)),
+                " ORDER BY p.name LIMIT ?", (like, like, like, limit)),
             "departments": self.db.query(
                 "SELECT * FROM departments WHERE name LIKE ? ESCAPE '\\' OR director LIKE ? ESCAPE '\\'"
-                " OR description LIKE ? ESCAPE '\\' ORDER BY position LIMIT 25",
-                (like, like, like)),
+                " OR description LIKE ? ESCAPE '\\' ORDER BY position LIMIT ?",
+                (like, like, like, limit)),
         }
 
     # -- compteurs (tableau de bord / NOVA CORE) -----------------------------------
     def stats(self, actor: User) -> dict:
-        def count(sql, params=()):
-            row = self.db.query_one(sql, params)
-            return int(row["n"]) if row else 0
-
+        """Compteurs en UNE requête agrégée (+ chancelier) au lieu de 8
+        connexions séparées (V5.5, anti N+1)."""
         clause, params = self._visible_category_clause(actor)
-        chancellor = self.grand_chancellor(actor) if actor.can("personnel.view") else None
+        row = self.db.query_one(
+            "SELECT"
+            " (SELECT COUNT(*) FROM departments) AS departements,"
+            " (SELECT COUNT(*) FROM departments"
+            "   WHERE status = 'À retrouver') AS departements_a_retrouver,"
+            " (SELECT COUNT(*) FROM decisions"
+            "   WHERE deleted_at IS NULL) AS decisions,"
+            " (SELECT COUNT(*) FROM decisions WHERE deleted_at IS NULL"
+            "   AND status = 'VALIDÉ') AS decisions_validees,"
+            " (SELECT COUNT(*) FROM decisions WHERE deleted_at IS NULL"
+            "   AND status = 'À VÉRIFIER') AS decisions_a_verifier,"
+            " (SELECT COUNT(*) FROM documents WHERE deleted_at IS NULL"
+            + clause + ") AS documents,"
+            " (SELECT COUNT(*) FROM personnel"
+            "   WHERE status = 'Actif') AS personnel_actif",
+            params)
+        chancellor = self.grand_chancellor(actor) \
+            if actor.can("personnel.view") else None
         return {
-            "departements": count("SELECT COUNT(*) AS n FROM departments"),
-            "departements_a_retrouver": count(
-                "SELECT COUNT(*) AS n FROM departments WHERE status = 'À retrouver'"),
-            "decisions": count("SELECT COUNT(*) AS n FROM decisions WHERE deleted_at IS NULL"),
-            "decisions_validees": count(
-                "SELECT COUNT(*) AS n FROM decisions WHERE deleted_at IS NULL AND status = 'VALIDÉ'"),
-            "decisions_a_verifier": count(
-                "SELECT COUNT(*) AS n FROM decisions WHERE deleted_at IS NULL AND status = 'À VÉRIFIER'"),
-            "documents": count(
-                "SELECT COUNT(*) AS n FROM documents WHERE deleted_at IS NULL" + clause, params),
-            "personnel_actif": count(
-                "SELECT COUNT(*) AS n FROM personnel WHERE status = 'Actif'"),
+            "departements": int(row["departements"]),
+            "departements_a_retrouver": int(row["departements_a_retrouver"]),
+            "decisions": int(row["decisions"]),
+            "decisions_validees": int(row["decisions_validees"]),
+            "decisions_a_verifier": int(row["decisions_a_verifier"]),
+            "documents": int(row["documents"]),
+            "personnel_actif": int(row["personnel_actif"]),
             "grand_chancelier": chancellor["name"] if chancellor else None,
         }

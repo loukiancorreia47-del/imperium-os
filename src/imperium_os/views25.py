@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 
-from .views import CREST_SVG, _alert, _events_table, _options, _status_badge, esc
+from .views import (CREST_SVG, _alert, _events_table, _options,
+                    _status_badge, esc, paginer, pagination_html)
 
 GLOBE_JS = """
 (function(){
@@ -228,7 +229,7 @@ def nominations_page(user, csrf: str, departments, chancellor,
                  f"<b>{esc(chancellor['name'])}</b>. Pour nommer un successeur, "
                  f"archivez ou suspendez d'abord sa fiche personnel.</div>")
     else:
-        state = ('<div class="alert err">Poste de Grand Chancelier : '
+        state = ('<div class="alert err" role="status">Poste de Grand Chancelier : '
                  '<b>vacant</b>. Le contrat préparé le 2026-12-12 attend '
                  'votre nomination.</div>')
     dept_options = '<option value="">— Aucun département —</option>' + "".join(
@@ -287,7 +288,7 @@ def official_page(user, csrf: str, documents, error: str = "",
                  f'<th>Date (UTC)</th></tr></thead><tbody>{rows}</tbody>'
                  f'</table></div>')
     else:
-        table = (f'<div class="empty">{CREST_SVG}<p>Aucun document officiel. '
+        table = (f'<div class="empty" role="status">{CREST_SVG}<p>Aucun document officiel. '
                  f'Le premier décret attend votre signature.</p></div>')
     form = ""
     if user.can("official.manage"):
@@ -389,7 +390,7 @@ def polls_page(user, csrf: str, polls, error: str = "",
                  f'<th>État</th><th>Créé le (UTC)</th><th>Par</th></tr></thead>'
                  f'<tbody>{rows}</tbody></table></div>')
     else:
-        table = (f'<div class="empty">{CREST_SVG}<p>Aucun scrutin. Le vote '
+        table = (f'<div class="empty" role="status">{CREST_SVG}<p>Aucun scrutin. Le vote '
                  f'mondial contraignant attend sa première question.</p></div>')
     form = ""
     if user.can("polls.manage"):
@@ -483,8 +484,9 @@ def vault_page(user, csrf: str, is_setup: bool, unlocked: bool,
       <p class="sub">Choisissez le mot de passe du coffre (12 caractères
       minimum), distinct de votre mot de passe de compte. Les documents seront
       chiffrés au repos ; la clé n'est jamais stockée.</p>
-      <div class="alert err">Mot de passe du coffre perdu = contenu perdu.
-      Aucune clé de secours n'existe, pas même pour 7874.</div>
+      <div class="alert err" role="alert"><span>Mot de passe du coffre
+      perdu = contenu perdu. Aucune clé de secours n'existe, pas même pour
+      7874. <b>Notez-le dans un endroit sûr avant de continuer.</b></span></div>
       <form method="post" action="/vault/setup">
         <input type="hidden" name="csrf" value="{esc(csrf)}">
         <label>Mot de passe du coffre</label>
@@ -525,7 +527,7 @@ def vault_page(user, csrf: str, is_setup: bool, unlocked: bool,
                      f'<th>Modifié le (UTC)</th><th></th></tr></thead>'
                      f'<tbody>{rows}</tbody></table></div>')
         else:
-            table = (f'<div class="empty">{CREST_SVG}<p>Coffre vide. '
+            table = (f'<div class="empty" role="status">{CREST_SVG}<p>Coffre vide. '
                      f'Les secrets de l\'Empire attendent.</p></div>')
         content = f"""
     <p class="actions" style="margin-bottom:1.2rem">
@@ -565,7 +567,10 @@ def vault_document_page(document: dict) -> str:
     <pre class="doc">{esc(document['content'])}</pre>"""
 
 
-def notifications_page(user, csrf: str, notifications) -> str:
+def notifications_page(user, csrf: str, notifications,
+                       page: int = 1, par_page: int = 50) -> str:
+    notifications, page, total_pages, _total = paginer(
+        notifications, page, par_page)
     if notifications:
         rows = ""
         for n in notifications:
@@ -590,7 +595,7 @@ def notifications_page(user, csrf: str, notifications) -> str:
                  f'<th>Notification</th><th>Type</th><th></th></tr></thead>'
                  f'<tbody>{rows}</tbody></table></div>')
     else:
-        table = (f'<div class="empty">{CREST_SVG}<p>Aucune notification. '
+        table = (f'<div class="empty" role="status">{CREST_SVG}<p>Aucune notification. '
                  f'L\'Empire est calme.</p></div>')
     return f"""
     <div class="kicker">Alertes et événements</div>
@@ -605,6 +610,8 @@ def notifications_page(user, csrf: str, notifications) -> str:
       Activer les notifications du navigateur</button>
     </p>
     {table}
+    {pagination_html(page, total_pages, '/notifications',
+                     aria_label="Pagination des notifications")}
     <script>
     document.getElementById('notif-permission').addEventListener('click',function(){{
       if(!('Notification' in window)){{alert('Notifications non disponibles dans ce navigateur.');return;}}
@@ -646,7 +653,7 @@ def api_keys_page(user, csrf: str, keys, error: str = "", notice: str = "",
                  f'<th>Dernier usage</th><th></th></tr></thead>'
                  f'<tbody>{rows}</tbody></table></div>')
     else:
-        table = (f'<div class="empty">{CREST_SVG}<p>Aucune clé API. NOVA OS '
+        table = (f'<div class="empty" role="status">{CREST_SVG}<p>Aucune clé API. NOVA OS '
                  f'attend son laissez-passer.</p></div>')
     return f"""
     <div class="kicker">Réservé à l'EMPEREUR</div>
@@ -766,5 +773,6 @@ def offline_page() -> str:
       <p class="sub" style="margin:1rem auto">IMPERIUM OS est injoignable pour
       le moment. 7874 conserve les archives ; reconnectez-vous à votre machine
       pour reprendre la salle de contrôle.</p>
+      <p><button class="btn" type="button" onclick="location.reload()">Réessayer la connexion</button></p>
       <p class="devise">« Vie, peuple ensemble »</p>
     </div>"""

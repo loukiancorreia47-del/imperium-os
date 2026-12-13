@@ -27,6 +27,7 @@ import urllib.request
 from urllib.parse import urlparse
 
 from .db import Database, iso, utcnow
+from .hardening55 import HardeningError, validate_model_name, validate_ollama_url
 from .identity import IdentityError, User
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -37,6 +38,55 @@ PROBE_TIMEOUT = 2.0  # sonde rapide : ne jamais bloquer une page (retour terrain
 CHAT_TIMEOUT = 300.0          # secondes, 1er chargement VRAM parfois très lent
 KEEP_ALIVE = "30m"            # modèle gardé chargé entre les messages
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-:/]{0,79}$")
+MAX_RESPONSE_BYTES = 5_000_000   # réponse JSON Ollama bornée (V5.5)
+MAX_REPLY_CHARS = 20_000
+MAX_STREAM_CHUNKS = 20_000
+MAX_PROMPT_CHARS = 60_000
+MAX_IMAGES = 4
+MAX_IMAGE_CHARS = 8_000_000      # base64 par image transmise au modèle
+
+
+def extract_ollama_content(data) -> str:
+    """Contenu texte d'une réponse /api/chat, ou AssistantError précise.
+
+    V5.5 : une réponse malformée (liste, texte, message non-objet,
+    contenu non textuel) ne doit jamais planter en AttributeError —
+    la vraie cause est nommée pour le diagnostic de Sa Majesté."""
+    if not isinstance(data, dict):
+        raise AssistantError(
+            "Réponse Ollama malformée : objet JSON attendu, reçu "
+            f"{type(data).__name__}.")
+    if data.get("error"):
+        raise AssistantError(
+            f"Ollama a renvoyé une erreur : {str(data['error'])[:300]}")
+    message = data.get("message")
+    if not isinstance(message, dict):
+        raise AssistantError(
+            "Réponse Ollama malformée : champ « message » absent ou "
+            f"non-objet ({type(message).__name__}).")
+    content = message.get("content")
+    if not isinstance(content, str):
+        raise AssistantError(
+            "Réponse Ollama malformée : « message.content » non textuel "
+            f"({type(content).__name__}).")
+    return content.strip()
+
+
+def extract_ollama_models(data) -> list:
+    """Noms de modèles d'une réponse /api/tags, bornés et typés."""
+    if not isinstance(data, dict):
+        raise AssistantError(
+            "Réponse Ollama malformée : objet JSON attendu, reçu "
+            f"{type(data).__name__}.")
+    raw = data.get("models")
+    if not isinstance(raw, list):
+        return []
+    models = []
+    for entry in raw[:200]:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) \
+                and entry["name"]:
+            models.append(entry["name"][:120])
+    return models
 
 
 class AssistantError(IdentityError):
@@ -54,9 +104,12 @@ def describe_ollama_error(exc: Exception) -> str:
     if isinstance(exc, urllib.error.HTTPError):
         detail = ""
         try:
-            raw = exc.read().decode("utf-8", "replace")
+            raw = exc.read(65536).decode("utf-8", "replace")
             parsed = json.loads(raw)
-            detail = str(parsed.get("error") or raw)[:300]
+            if isinstance(parsed, dict):
+                detail = str(parsed.get("error") or raw)[:300]
+            else:
+                detail = raw[:300]
         except Exception:
             detail = ""
         hint = ""
@@ -68,7 +121,9 @@ def describe_ollama_error(exc: Exception) -> str:
             hint = (" Erreur interne d'Ollama : mémoire VRAM insuffisante "
                     "ou modèle en cours de chargement sont des causes "
                     "fréquentes.")
-        return f"HTTP {exc.code} d'Ollama : {detail or exc.reason}.{hint}"
+        return (f"HTTP {exc.code} d'Ollama : "
+                f"{detail or getattr(exc, 'reason', '') or 'sans détail'}."
+                f"{hint}")
     if isinstance(exc, (TimeoutError,)) or "timed out" in str(exc).lower():
         return ("Délai de génération dépassé (timeout) : le premier "
                 "chargement du modèle en mémoire vidéo peut être très "
@@ -78,11 +133,17 @@ def describe_ollama_error(exc: Exception) -> str:
         return f"Connexion à Ollama impossible : {exc.reason}."
     if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
         return "Réponse d'Ollama illisible (JSON invalide)."
+    if isinstance(exc, AssistantError):
+        return str(exc)[:400]
+    if isinstance(exc, ValueError) and str(exc):
+        return str(exc)[:400]
     return f"{type(exc).__name__} : {exc}"[:400]
 
 
 def _normalize(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", (text or "").lower())
+    if not isinstance(text, str):
+        text = ""
+    decomposed = unicodedata.normalize("NFKD", text.lower())
     return "".join(c for c in decomposed if not unicodedata.combining(c))
 
 
@@ -161,34 +222,11 @@ class AssistantService:
         if not actor.can("settings.manage"):
             raise AssistantError(
                 "Seul l'EMPEREUR peut modifier les paramètres de la liaison.")
-        url = (ollama_url or "").strip().rstrip("/")
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc \
-                or parsed.username or parsed.password:
-            raise AssistantError(
-                "URL Ollama invalide : http(s)://hôte:port attendu, "
-                "sans identifiants (ex. http://127.0.0.1:11434).")
-        # NOVA OS est local par doctrine : loopback, LAN privé ou .local
-        # uniquement — jamais un hôte public (anti-SSRF, V5).
-        import ipaddress as _ip
-        host = (parsed.hostname or "").lower()
-        local_ok = host in ("localhost",) or host.endswith(".local")
-        if not local_ok:
-            try:
-                addr = _ip.ip_address(host)
-                local_ok = (addr.is_loopback or addr.is_private) and not (
-                    addr.is_link_local or addr.is_reserved
-                    or addr.is_multicast or addr.is_unspecified)
-            except ValueError:
-                local_ok = False
-        if not local_ok:
-            raise AssistantError(
-                "URL Ollama refusée : la liaison NOVA OS reste locale "
-                "(127.0.0.1, réseau privé ou nom .local).")
-        model = (ollama_model or "").strip()
-        if not _MODEL_RE.match(model):
-            raise AssistantError(
-                "Nom de modèle invalide (ex. qwen2.5 ou qwen2.5:7b).")
+        try:
+            url = validate_ollama_url(ollama_url)
+            model = validate_model_name(ollama_model)
+        except HardeningError as exc:
+            raise AssistantError(str(exc)) from exc
         now = iso(utcnow())
         for key, value in (("ollama_url", url), ("ollama_model", model)):
             self.db.execute(
@@ -212,10 +250,26 @@ class AssistantService:
         return urllib.request.build_opener(_NoRedirect())
 
     @staticmethod
+    def _read_json_bounded(response):
+        try:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+        except OSError as exc:
+            # Connexion réinitialisée/coupée en pleine réponse (fuzz
+            # V5.5) : cause claire plutôt qu'un ConnectionResetError brut.
+            raise ValueError(
+                f"Connexion à Ollama interrompue pendant la réponse : {exc}"
+            ) from exc
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError(
+                "Réponse d'Ollama trop volumineuse "
+                f"(plus de {MAX_RESPONSE_BYTES // 1_000_000} Mio) : refusée.")
+        return json.loads(raw.decode("utf-8"))
+
+    @staticmethod
     def _http_get_json(url: str, timeout: float) -> dict:
         request = urllib.request.Request(url, headers={"Accept": "application/json"})
         with AssistantService._opener().open(request, timeout=timeout) as response:
-            return json.loads(response.read(5_000_001).decode("utf-8"))
+            return AssistantService._read_json_bounded(response)
 
     @staticmethod
     def _http_post_json(url: str, payload: dict, timeout: float) -> dict:
@@ -224,38 +278,64 @@ class AssistantService:
             url, data=data, method="POST",
             headers={"Content-Type": "application/json"})
         with AssistantService._opener().open(request, timeout=timeout) as response:
-            return json.loads(response.read(5_000_001).decode("utf-8"))
+            return AssistantService._read_json_bounded(response)
 
     @staticmethod
     def _http_post_stream(url: str, payload: dict, timeout: float):
         """Flux NDJSON Ollama (stream=True) : génère les fragments de texte.
 
-        Bornes V5 : ligne 64 Kio max, total 20 000 caractères, redirections
-        refusées comme les autres appels."""
+        Bornes V5/V5.5 : ligne 64 Kio max, total 20 000 caractères,
+        20 000 fragments max, échéance globale = timeout (un flux lent
+        mais infini ne bloque pas un fil indéfiniment), fragments
+        malformés ignorés, redirections refusées, coupure réseau
+        rapportée en cause claire."""
+        import time as _time
         data = json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             url, data=data, method="POST",
             headers={"Content-Type": "application/json"})
         total = 0
+        chunks = 0
+        deadline = _time.monotonic() + max(1.0, float(timeout))
         with AssistantService._opener().open(request, timeout=timeout) as response:
-            for raw in response:
-                if len(raw) > 65536:
-                    continue
-                line = raw.decode("utf-8", "replace").strip()
-                if not line:
-                    continue
-                try:
-                    chunk = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                text = ((chunk.get("message") or {}).get("content") or "")
-                if text:
-                    total += len(text)
-                    yield text[:max(0, 20000 - (total - len(text)))]
-                    if total >= 20000:
+            try:
+                for raw in response:
+                    chunks += 1
+                    if chunks > MAX_STREAM_CHUNKS:
+                        raise ValueError(
+                            "Flux Ollama anormalement long (fragments) : coupé.")
+                    if _time.monotonic() > deadline:
+                        raise TimeoutError(
+                            "Flux Ollama trop lent : échéance globale dépassée.")
+                    if len(raw) > 65536:
+                        continue
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("error"):
+                        raise AssistantError(
+                            "Ollama a renvoyé une erreur : "
+                            + str(chunk["error"])[:300])
+                    message = chunk.get("message")
+                    text = message.get("content") \
+                        if isinstance(message, dict) else ""
+                    if not isinstance(text, str):
+                        text = ""
+                    if text:
+                        total += len(text)
+                        yield text[:max(0, MAX_REPLY_CHARS - (total - len(text)))]
+                        if total >= MAX_REPLY_CHARS:
+                            return
+                    if chunk.get("done"):
                         return
-                if chunk.get("done"):
-                    return
+            except OSError as exc:
+                raise ValueError(f"Flux Ollama interrompu : {exc}") from exc
 
     def probe(self) -> dict:
         """État de la liaison, sans jamais lever d'exception.
@@ -274,8 +354,7 @@ class AssistantService:
         try:
             data = self._probe_transport(
                 config["ollama_url"] + "/api/tags", PROBE_TIMEOUT)
-            models = [m.get("name", "") for m in data.get("models", [])
-                      if isinstance(m, dict) and m.get("name")]
+            models = extract_ollama_models(data)
             result.update(reachable=True, models=models,
                           model_present=config["ollama_model"] in models)
         except Exception as exc:  # liaison absente : état normal, pas une faute
@@ -287,9 +366,13 @@ class AssistantService:
     def history(self, user: User, limit: int = 100) -> list:
         if not user.can("chat.view"):
             raise AssistantError("Votre rôle ne vous autorise pas cette conversation.")
+        try:
+            limit = max(1, min(500, int(limit)))
+        except (TypeError, ValueError):
+            limit = 100
         rows = self.db.query(
             "SELECT * FROM chat_messages WHERE user_id = ?"
-            " ORDER BY id DESC LIMIT ?", (user.id, int(limit)))
+            " ORDER BY id DESC LIMIT ?", (user.id, limit))
         return list(reversed(rows))
 
     def clear_history(self, user: User, ip: str = "") -> int:
@@ -377,6 +460,24 @@ class AssistantService:
 
         Ne stocke rien, n'audite pas le contenu : l'appelant journalise.
         """
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise AssistantError("Prompt vide ou invalide.")
+        if len(prompt) > MAX_PROMPT_CHARS:
+            raise AssistantError(
+                f"Prompt trop long ({MAX_PROMPT_CHARS} caractères maximum).")
+        if not isinstance(system, str):
+            system = ""
+        if images is not None:
+            if not isinstance(images, list) or len(images) > MAX_IMAGES \
+                    or any(not isinstance(img, str)
+                           or len(img) > MAX_IMAGE_CHARS for img in images):
+                raise AssistantError(
+                    f"Images invalides ({MAX_IMAGES} maximum, base64 borné).")
+        if timeout is not None:
+            try:
+                timeout = max(1.0, min(3600.0, float(timeout)))
+            except (TypeError, ValueError):
+                raise AssistantError("Délai invalide.")
         config = self.settings()
         message = {"role": "user", "content": prompt}
         if images:
@@ -394,7 +495,11 @@ class AssistantService:
             raise AssistantError(
                 "Liaison NOVA OS indisponible. Cause technique : "
                 + detail) from exc
-        content = ((data.get("message") or {}).get("content") or "").strip()
+        try:
+            content = extract_ollama_content(data)
+        except AssistantError as exc:
+            self._record_error(str(exc))
+            raise
         if not content:
             raise AssistantError("Réponse vide du modèle local.")
         return content[:30000]
@@ -422,7 +527,8 @@ class AssistantService:
         self._probe_cache = None
         self.db.audit("parametres.modele_installe", actor.id, actor.username,
                       f"Modèle Ollama installé depuis le site : {model}.", ip)
-        return {"model": model, "status": str(data.get("status", "ok"))}
+        status = data.get("status", "ok") if isinstance(data, dict) else "ok"
+        return {"model": model, "status": str(status)[:200]}
 
     # -- conversation -------------------------------------------------------------
     def ask(self, user: User, message: str, stats: dict | None = None,
@@ -435,7 +541,9 @@ class AssistantService:
         """
         if not user.can("chat.view"):
             raise AssistantError("Votre rôle ne vous autorise pas cette conversation.")
-        message = (message or "").strip()
+        if not isinstance(message, str):
+            raise AssistantError("Message invalide : texte attendu.")
+        message = message.strip()
         if not message:
             raise AssistantError("Message vide.")
         if len(message) > MAX_MESSAGE_CHARS:
@@ -460,7 +568,7 @@ class AssistantService:
                  "stream": False, "keep_alive": KEEP_ALIVE,
                  "options": {"num_ctx": 8192}},
                 self.chat_timeout())
-            content = ((data.get("message") or {}).get("content") or "").strip()
+            content = extract_ollama_content(data)
             if not content:
                 raise AssistantError(
                     "Réponse vide du modèle local (HTTP 200 sans contenu) : "
@@ -498,7 +606,9 @@ class AssistantService:
         """
         if not user.can("chat.view"):
             raise AssistantError("Votre rôle ne vous autorise pas cette conversation.")
-        message = (message or "").strip()
+        if not isinstance(message, str):
+            raise AssistantError("Message invalide : texte attendu.")
+        message = message.strip()
         if not message:
             raise AssistantError("Message vide.")
         if len(message) > MAX_MESSAGE_CHARS:

@@ -9,16 +9,12 @@ from __future__ import annotations
 from .empire50 import (ACTIONS, CRITICALITIES, EQUIPMENT_STATUSES,
                        EVENT_KINDS, GOAL_STATUSES, INTERVENTION_KINDS,
                        PROJECTS, TRIGGERS)
-from .views import esc
+from .views import _alert, esc, etat_vide
 
 
 def _alerts(notice="", error=""):
-    html = ""
-    if error:
-        html += f'<div class="alert err" role="alert">{esc(error)}</div>'
-    if notice:
-        html += f'<div class="alert ok" role="status">{esc(notice)}</div>'
-    return html
+    """Délègue à views._alert : role=alert/status + action corrective."""
+    return _alert(error) + _alert(notice, "ok")
 
 
 def _csrf(csrf):
@@ -91,7 +87,7 @@ def goals_page(user, csrf, goals, can_manage, notice="", error=""):
         <label>Description <textarea name="description" rows="2" maxlength="2000"></textarea></label>
         <button class="btn" type="submit">Créer l'objectif</button></form></section>'''
     if not goals:
-        body += '<p class="empty">Aucun objectif pour le moment. Le premier pas est le plus impérial.</p>'
+        body += etat_vide("Aucun objectif pour le moment. Le premier pas est le plus impérial : créez-en un ci-dessus.")
     for goal in goals:
         body += f'''<section class="card"><h2>{esc(goal['title'])} {_badge(goal['status'])}</h2>
         <p class="muted">{esc(goal['project'])}{(' · échéance ' + esc(goal['target_date'])) if goal['target_date'] else ''}
@@ -164,7 +160,7 @@ def maintenance_page(user, csrf, equipment, interventions, kpis, can_manage,
                      f"<td>{esc(eq['next_service'] or '—')}{due}</td></tr>")
         body += "</tbody></table></div></section>"
     else:
-        body += '<p class="empty">Registre vide. Inscrivez votre premier équipement ci-dessus.</p>'
+        body += etat_vide("Registre vide. Inscrivez votre premier équipement ci-dessus.")
     if can_manage and equipment:
         opts = "".join(f'<option value="{e["id"]}">{esc(e["name"])}</option>'
                        for e in equipment)
@@ -334,7 +330,7 @@ def automations_page(user, csrf, rules, produced, can_manage,
                      f"<td>{rule['run_count']}</td><td>{toggle}</td></tr>")
         body += "</tbody></table></div></section>"
     else:
-        body += '<p class="empty">Aucune règle. Créez la première ci-dessus.</p>'
+        body += etat_vide("Aucune règle d'automatisation. Créez la première ci-dessus.")
     return body
 
 
@@ -470,7 +466,7 @@ def fulltext_page(user, csrf, query, results, fts_ok, notice="", error=""):
     <form method="post" action="/fulltext/reindex" class="inline-form">{_csrf(csrf)}
     <button class="btn ghost small" type="submit">Reconstruire l'index</button></form>'''
     if query and not results:
-        body += '<p class="empty">Aucun résultat. Essayez d\'autres mots, ou reconstruisez l\'index.</p>'
+        body += etat_vide("Aucun résultat. Essayez d'autres mots, vérifiez l'orthographe, ou reconstruisez l'index ci-dessus.")
     for result in results:
         body += (f'<section class="card"><h2>{esc(result["title"])}</h2>'
                  f'<p class="muted">{esc(result["kind"])}'

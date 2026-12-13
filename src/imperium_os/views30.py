@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
-from .views import esc
+from .views import _alert, esc, etat_vide
 
 
 # ---------------------------------------------------------------- helpers
@@ -40,12 +40,8 @@ def _g(item, key: str, default=""):
 
 
 def _alerts(notice: str = "", error: str = "") -> str:
-    html = ""
-    if error:
-        html += f'<div class="alert err">{esc(error)}</div>'
-    if notice:
-        html += f'<div class="alert ok">{esc(notice)}</div>'
-    return html
+    """Délègue à views._alert : role=alert/status + action corrective."""
+    return _alert(error) + _alert(notice, "ok")
 
 
 def _csrf(csrf: str) -> str:
@@ -88,7 +84,7 @@ def _badge(status) -> str:
 
 
 def _empty(text: str) -> str:
-    return f'<div class="empty"><p>{esc(text)}</p></div>'
+    return etat_vide(text)
 
 
 def _table(headers: list, rows: list, empty_text: str) -> str:
@@ -173,7 +169,7 @@ def knowledge_page(user, csrf, data, notice="", error="") -> str:
             f'<li><b>{esc(_g(c, "subject", "Sujet non précisé"))}</b> — '
             f'{esc(_g(c, "detail"))}</li>' for c in contradictions)
         contra_html = f"""
-    <div class="alert err" style="margin-top:1.4rem">
+    <div class="alert err" role="alert" style="margin-top:1.4rem">
       <b>Contradictions signalées par 7874</b> — à trancher par Votre Majesté,
       aucune n'est résolue d'office :
       <ul style="margin:.6rem 0 0 1.3rem;line-height:1.8">{items}</ul>
@@ -560,7 +556,7 @@ def actions_page(user, csrf, data, notice="", error="") -> str:
            'Actions <span class="gold">préparées</span>',
            "7874 prépare, vous validez. C'est la règle de la maison.",
            notice, error)}
-    <div class="alert err"><b>Note honnête :</b> rien de ce qui figure ici
+    <div class="alert err" role="note"><b>Note honnête :</b> rien de ce qui figure ici
     n'est exécuté sans votre validation impériale explicite. Approuver
     exécute ; rejeter archive la proposition. Tout est journalisé.</div>
     {actions_html}"""
@@ -579,7 +575,7 @@ def tasks_page(user, csrf, data, notice="", error="") -> str:
 
     overdue_html = ""
     if overdue:
-        overdue_html = (f'<div class="alert err"><b>{overdue} tâche(s) en '
+        overdue_html = (f'<div class="alert err" role="alert"><b>{overdue} tâche(s) en '
                         f'retard</b>, Votre Majesté. 7874 vous les signale '
                         f'sans insister davantage.</div>')
 
@@ -883,7 +879,7 @@ def territories_page(user, csrf, data, notice="", error="") -> str:
         capital_html = (f'<div class="alert ok">Capitale impériale : '
                         f'<b>{esc(capital)}</b>.</div>')
     else:
-        capital_html = ('<div class="alert err"><b>Capitale à définir</b> '
+        capital_html = ('<div class="alert err" role="note"><b>Capitale à définir</b> '
                         'par Sa Majesté. Tant qu\'elle n\'est pas fixée, '
                         'aucun lieu n\'est affirmé : rien n\'est inventé.</div>')
 
@@ -1257,7 +1253,7 @@ def simulation_page(user, csrf, data, notice="", error="") -> str:
     crisis = data.get("crisis") if isinstance(data.get("crisis"), dict) else None
 
     banner = """
-    <div class="alert err" style="text-align:center;font-size:1.05rem;
+    <div class="alert err" role="note" style="text-align:center;font-size:1.05rem;
          letter-spacing:.14em">
       <b>SIMULATION</b> — Événements et citoyens fictifs, générés pour
       l'entraînement. Rien ici n'est réel, rien n'engage l'Empire.
@@ -1415,6 +1411,9 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
     nova = data.get("nova") if isinstance(data.get("nova"), dict) else {}
     updates = data.get("updates") if isinstance(data.get("updates"), dict) else {}
     backups = _list(data, "backups")
+    signing = data.get("signing") if isinstance(data.get("signing"), dict) else {}
+    update_result = data.get("update_result") \
+        if isinstance(data.get("update_result"), dict) else {}
     models = [str(m) for m in _list(data, "models_available")]
     if "qwen2.5:7b" not in models:
         models.append("qwen2.5:7b")
@@ -1445,6 +1444,57 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
         "Votre Majesté — c'est le genre de chose qu'on regrette après.")
     backup_options = _options([_g(b, "name") for b in backups])
 
+    # Signature de mise à jour (V5.5) : seul le key_id public est affiché,
+    # jamais la clé elle-même.
+    if signing.get("key_present"):
+        signing_state_html = (
+            f'<p style="margin-top:.6rem">{_badge("Clé locale présente")}</p>'
+            f'<p class="sub" style="margin:.5rem 0 0">Identifiant public '
+            f'(key_id) : <code>{esc(signing.get("key_id") or "illisible")}</code>'
+            f'<br>Emplacement : <code>{esc(signing.get("key_location") or "data/")}</code>'
+            f'<br>La clé elle-même n\'est jamais affichée ni journalisée.</p>')
+        if signing.get("warning"):
+            signing_state_html += (
+                f'<div class="alert err" role="alert" style="margin-top:.8rem">'
+                f'{esc(signing["warning"])}</div>')
+        key_generate_html = (
+            '<p class="sub">Une clé existe déjà : sa génération est '
+            'refusée pour ne pas rendre les paquets déjà signés '
+            'invérifiables.</p>')
+    else:
+        signing_state_html = (
+            f'<p style="margin-top:.6rem">{_badge("Aucune clé locale")}</p>'
+            '<p class="sub" style="margin:.5rem 0 0">Sans clé locale, un '
+            'manifeste signé ne peut pas être vérifié (refus). Le ZIP '
+            'GitHub non signé reste accepté en politique permissive, '
+            'avec avertissement.</p>')
+        key_generate_html = _post_form(
+            "/system30/update-key-generate", csrf,
+            '<button class="btn ghost" type="submit">'
+            'Générer la clé locale de signature</button>')
+
+    update_result_html = ""
+    if update_result:
+        signed = bool(update_result.get("signed"))
+        warnings = [str(w) for w in _list(update_result, "warnings")]
+        warnings_html = "".join(
+            f'<div class="alert err" role="alert" style="margin-top:.7rem">'
+            f'{esc(w)}</div>' for w in warnings)
+        update_result_html = f"""
+      <div class="card" style="margin-top:1.4rem">
+        <h2>Dernière mise à jour appliquée</h2>
+        <p style="margin-top:.6rem">{_badge(
+            "Paquet signé vérifié" if signed else "Paquet NON SIGNÉ")}
+          {esc(update_result.get("signature_status") or "")}</p>
+        <p class="sub" style="margin:.5rem 0 0">Politique :
+          {esc(update_result.get("policy") or "permissive")} ·
+          Empreinte SHA-256 :
+          <code>{esc(str(update_result.get("sha256") or "")[:16])}…</code>
+          {('· key_id : <code>' + esc(update_result.get("key_id")) + '</code>')
+           if update_result.get("key_id") else ""}</p>
+        {warnings_html}
+      </div>"""
+
     return f"""
     {_head("NOVA CORE · santé de la machine",
            'Diagnostic et <span class="gold">machine</span>',
@@ -1470,8 +1520,14 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
         <p style="margin-top:.6rem">{_badge(updates.get("status") or "non vérifié")}</p>
         <p class="sub" style="margin:.5rem 0 0">Version actuelle :
           {esc(updates.get("current") or "—")}<br>
-          Dernière connue : {esc(updates.get("latest") or "—")}</p></div>
+          Dernière connue : {esc(updates.get("latest") or "—")}</p>
+        <p style="margin-top:.9rem"><a class="btn ghost small"
+          href="/install-guide">Assistant d'installation guidé</a></p></div>
+      <div class="card"><h3>Signature de mise à jour</h3>
+        {signing_state_html}
+        <div style="margin-top:.9rem">{key_generate_html}</div></div>
     </div>
+    {update_result_html}
     <h2 class="section">Diagnostics</h2>
     {diagnostics_html}
     <h2 class="section">Sauvegardes</h2>
@@ -1500,16 +1556,42 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
       <div class="card">
         <h2>Mises à jour</h2>
         <p class="sub">Vérifier d'abord ; appliquer ensuite, avec double
-        validation écrite.</p>
+        validation écrite. Inspection du ZIP et vérification de signature
+        ont lieu <b>avant</b> toute extraction ; une sauvegarde préalable
+        est automatique et <code>data/</code> n'est jamais touché.</p>
+        <div class="alert err" role="note" style="margin:.8rem 0">
+          <b>Signature, en toute honnêteté :</b> le ZIP téléchargé depuis
+          GitHub n'est <b>pas signé</b>. En politique <b>permissive</b>
+          (défaut), il est accepté avec un avertissement explicite,
+          journalisé dans l'audit. Si vous fournissez un manifeste JSON
+          signé (avec la clé locale ci-dessus), la vérification devient
+          <b>stricte</b> : signature invalide ou empreinte divergente =
+          refus, toujours. En politique <b>strict</b> sans manifeste,
+          tout paquet non signé est refusé.</div>
         {_post_form("/system30/update-check", csrf,
                     '<button class="btn ghost" type="submit">'
                     'Vérifier les mises à jour</button>')}
-        {_post_form("/system30/update-apply", csrf, '''
+        {_post_form("/system30/update-apply", csrf, f'''
+          <label>Politique de signature</label>
+          <select name="update_policy">
+            <option value="permissive" selected>Permissive — ZIP GitHub
+              non signé accepté avec avertissement</option>
+            <option value="strict">Strict — signature obligatoire,
+              non signé refusé</option>
+          </select>
+          <label>Manifeste de signature JSON (optionnel)</label>
+          <textarea name="manifest_json" rows="5"
+            placeholder="Collez ici le manifeste signé (.manifest.json)…"></textarea>
+          <p class="sub">Manifeste fourni = vérification stricte avec la
+          clé locale, quelle que soit la politique choisie. Sans clé
+          locale, le manifeste est refusé (jamais ignoré en silence).</p>
           <label>Confirmation (tapez CONFIRMER)</label>
           <input name="confirm" required pattern="CONFIRMER"
                  placeholder="CONFIRMER" autocomplete="off">
           <p style="margin-top:1.1rem"><button class="btn" type="submit">
             Appliquer la mise à jour</button></p>''')}
+        <p style="margin-top:1rem"><a class="btn ghost small"
+          href="/install-guide">Installation ou réinstallation pas à pas</a></p>
       </div>
       <div class="card">
         <h2>Installer un modèle local</h2>
@@ -1522,6 +1604,148 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
             type="submit">Installer via Ollama</button></p>''')}
       </div>
     </div>"""
+
+
+# --------------------------------------- 19 bis. Assistant d'installation
+
+def install_guide_page(user, csrf, data, notice="", error="") -> str:
+    """Installation guidée Windows, pas à pas, sans rien promettre de faux.
+
+    Lecture seule : aucune action n'est exécutée depuis cette page, les
+    commandes sont à lancer par Sa Majesté dans un terminal Windows."""
+    data = _d(data)
+    version = data.get("version") or "—"
+    signing = data.get("signing") if isinstance(data.get("signing"), dict) else {}
+    if signing.get("key_present"):
+        signing_line = (
+            f'Clé locale de signature présente (key_id '
+            f'<code>{esc(signing.get("key_id") or "illisible")}</code>) : '
+            'elle vit dans <code>data/</code>, conservez-la avec vos '
+            'données et ne la partagez jamais.')
+    else:
+        signing_line = (
+            'Aucune clé locale de signature pour le moment : vous pourrez '
+            'en générer une depuis <a href="/system30">Diagnostic et '
+            'machine</a> (seul son identifiant public key_id s\'affichera, '
+            'jamais la clé).')
+
+    steps = [
+        ("Étape 1 — Récupérer le ZIP",
+         """<p>Téléchargez le ZIP du projet depuis GitHub (bouton
+         <b>Code → Download ZIP</b> du dépôt), puis décompressez-le dans un
+         dossier <b>nouveau</b> (par exemple
+         <code>C:\\Imperium\\imperium-os</code>). Ne décompressez jamais
+         par-dessus votre installation actuelle : gardez l'ancien dossier
+         intact jusqu'à ce que la nouvelle installation soit vérifiée,
+         c'est votre filet de sécurité.</p>
+         <p class="sub">Honnêteté : ce ZIP GitHub n'est pas signé. La mise
+         à jour intégrée l'accepte en politique permissive avec
+         avertissement journalisé ; avec un manifeste signé et la clé
+         locale, la vérification devient stricte (voir Diagnostic et
+         machine).</p>"""),
+        ("Étape 2 — Conserver vos données : le dossier data/",
+         """<p>Tout ce qui compte vit dans <code>data\\</code> : base
+         impériale (<code>imperium.db</code>), sauvegardes, dossier du
+         Pont, certificats et clé de signature. Pour une réinstallation,
+         copiez l'ancien dossier <code>data\\</code> entier dans le
+         nouveau dossier du projet, <b>avant</b> le premier lancement.
+         Ne supprimez jamais l'ancien <code>data\\</code> tant que la
+         nouvelle installation n'est pas vérifiée.</p>
+         <p class="sub">La mise à jour intégrée, elle, ne touche jamais
+         <code>data/</code> : elle ne remplace que le code, après
+         sauvegarde automatique.</p>"""),
+        ("Étape 3 — Installer et démarrer (Windows)",
+         """<p>Dans le dossier du projet, double-cliquez
+         <code>INSTALLER.bat</code> : il vérifie Python (3.10 minimum,
+         cochez « Add python.exe to PATH » si vous l'installez), les
+         fichiers du projet et le dossier <code>data</code>, puis fait un
+         test de démarrage à blanc. Aucune dépendance à installer :
+         Python suffit.</p>
+         <p>Ensuite, double-cliquez <code>DEMARRER_IMPERIUM_OS.bat</code>
+         (ou le raccourci bureau) et laissez la fenêtre noire ouverte :
+         IMPERIUM OS écoute sur <code>http://127.0.0.1:8787</code>, sur
+         cette machine uniquement. Au premier lancement, créez votre
+         compte <b>EMPEREUR</b> avec un mot de passe solide.</p>"""),
+        ("Étape 4 — NOVA OS : Ollama et qwen2.5:7b",
+         """<p>Installez Ollama depuis son site officiel, puis, dans un
+         terminal Windows :</p>
+         <pre class="doc">ollama pull qwen2.5:7b
+ollama list</pre>
+         <p><code>qwen2.5:7b</code> est le modèle conseillé pour votre
+         configuration. Dans IMPERIUM OS, vérifiez les réglages Ollama :
+         adresse <code>http://127.0.0.1:11434</code>, modèle
+         <code>qwen2.5:7b</code>. Tout reste local : aucun envoi cloud.
+         Sans Ollama, 7874 répond en mode système et le dit honnêtement,
+         sans simuler de réponse IA.</p>"""),
+        ("Étape 5 — HTTPS local guidé (optionnel)",
+         """<p>Pour chiffrer les échanges sur votre réseau local (utile
+         avec le téléphone), générez un certificat auto-signé. Depuis le
+         dossier du projet, dans un terminal Windows :</p>
+         <pre class="doc">set PYTHONPATH=src
+python -m imperium_os --make-cert data
+python -m imperium_os --check-tls --cert data\\imperium-cert.pem --key data\\imperium-key.pem</pre>
+         <p>Si le diagnostic est bon, démarrez avec le certificat :</p>
+         <pre class="doc">set PYTHONPATH=src
+python -m imperium_os --cert data\\imperium-cert.pem --key data\\imperium-key.pem</pre>
+         <p>Puis ouvrez <code>https://127.0.0.1:8787</code>.</p>
+         <div class="alert err" role="note"><b>Avertissement
+         certificat auto-signé :</b> le navigateur affichera un
+         avertissement tant que le certificat n'est pas importé dans le
+         magasin de confiance de la machine — c'est normal, il n'est pas
+         émis par une autorité reconnue. Le chiffrement, lui, est réel
+         dès la connexion acceptée. Ne partagez jamais
+         <code>imperium-key.pem</code> (clé privée) et ne l'envoyez
+         nulle part.</div>"""),
+        ("Étape 6 — Pont Impérial",
+         """<p>Ouvrez la page <a href="/bridge">Pont Impérial</a>,
+         choisissez un dossier synchronisé (par exemple un dossier
+         Drive synchronisé sur cette machine) et transmettez la clé
+         partagée du Pont <b>une seule fois</b> à l'Ordinateur Impérial
+         externe, par un canal sûr. Sans cette clé, aucun import n'est
+         accepté.</p>
+         <p>Exportez une première fois, vérifiez que le fichier JSON
+         apparaît dans le dossier, puis importez un export de test : les
+         doublons sont ignorés et tout conflit vous est présenté pour
+         arbitrage — rien n'est écrasé en silence. Les documents
+         confidentiels ne quittent jamais la machine via le Pont.</p>"""),
+        ("Étape 7 — Vérifications finales",
+         f"""<ul style="margin-left:1.3rem;line-height:1.9">
+         <li>Connexion avec votre compte EMPEREUR réussie.</li>
+         <li>Page <a href="/system30">Diagnostic et machine</a> : aucun
+         contrôle en échec non expliqué, version affichée
+         (installation actuelle : v{esc(version)}).</li>
+         <li>Sauvegarde immédiate créée depuis Diagnostic et machine,
+         et visible dans la liste des sauvegardes.</li>
+         <li>Chat 7874 : une question simple reçoit une réponse du
+         modèle local <code>qwen2.5:7b</code> (ou l'indisponibilité
+         d'Ollama est annoncée honnêtement).</li>
+         <li>État de signature de mise à jour vérifié. {signing_line}</li>
+         <li>Pont Impérial : premier export présent dans le dossier
+         synchronisé.</li>
+         <li>Ancien dossier d'installation conservé jusqu'à validation
+         complète, puis archivé ou supprimé par vos soins.</li></ul>
+         <p class="sub">Si un contrôle échoue, ne forcez rien : le
+         diagnostic indique le remède, et vos données restent dans
+         <code>data/</code>, intactes.</p>"""),
+    ]
+    cards = "".join(
+        f'<div class="card" style="margin-bottom:1.2rem">'
+        f'<h2>{esc(title)}</h2><div style="margin-top:.7rem">{body}</div></div>'
+        for title, body in steps)
+
+    return f"""
+    {_head("Installation Windows · pas à pas, sous votre contrôle",
+           "Assistant d'installation <span class=\"gold\">guidé</span>",
+           "ZIP, données, lanceurs Windows, Ollama local, HTTPS guidé, "
+           "Pont Impérial et vérifications finales. Cette page ne lance "
+           "rien toute seule : chaque commande est exécutée par vous, "
+           "Votre Majesté, en connaissance de cause.",
+           notice, error)}
+    {cards}
+    <p class="actions">
+      <a class="btn ghost" href="/system30">Retour à Diagnostic et machine</a>
+      <a class="btn ghost" href="/bridge">Ouvrir le Pont Impérial</a>
+    </p>"""
 
 
 # ------------------------------------------------- 20. Télécommande impériale
@@ -1577,7 +1801,7 @@ def remote_page(user, csrf, data, notice="", error="") -> str:
            "Pilotez l'Empire depuis votre téléphone : actions à valider, "
            "notifications, presse-papiers et fichiers partagés.",
            notice, error)}
-    <div class="alert err"><b>Note honnête :</b> cette télécommande ne
+    <div class="alert err" role="note"><b>Note honnête :</b> cette télécommande ne
     fonctionne que sur votre réseau local (même Wi-Fi que cette machine).
     Aucun accès depuis Internet n'est ouvert, et c'est très bien ainsi.</div>
     <div class="grid">
@@ -1866,7 +2090,7 @@ def security30_page(user, csrf, data, notice="", error="") -> str:
 
     if siege:
         siege_html = f"""
-    <div class="alert err"><b>ÉTAT DE SIÈGE ACTIF.</b> Les accès sont
+    <div class="alert err" role="alert"><b>ÉTAT DE SIÈGE ACTIF.</b> Les accès sont
     restreints au strict nécessaire jusqu'à votre levée expresse.</div>
     <div class="card" style="margin-bottom:1.6rem">
       {_post_form("/security30/siege/off", csrf,
@@ -2157,6 +2381,7 @@ PAGES = {
     "/simulation": ("Événements et citoyens — SIMULATION", simulation_page),
     "/weather": ("Ciel de la capitale", weather_page),
     "/system30": ("Diagnostic et machine", system30_page),
+    "/install-guide": ("Assistant d'installation guidé", install_guide_page),
     "/remote": ("Télécommande impériale", remote_page),
     "/throne": ("Mode trône", throne_page),
     "/security30": ("Sécurité d'État", security30_page),

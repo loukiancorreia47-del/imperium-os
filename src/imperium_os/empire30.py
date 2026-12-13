@@ -30,7 +30,10 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import __version__
-from .db import Database, iso, utcnow
+from .db import Database, iso, normalize_text, utcnow, validate_pagination
+from .hardening55 import (HardeningError, generate_update_key,
+                          inspect_zip_package, key_id_of, load_update_key,
+                          verify_update_package)
 from .identity import IdentityError, User
 from .modules import ARCHIVE_CATEGORIES, CONFIDENTIAL_CATEGORY, EmpireService
 from .security import hash_token, new_token, vault_decrypt, vault_encrypt, vault_setup, vault_unlock_keys
@@ -80,6 +83,22 @@ def _norm(text: str) -> str:
 def _tokens(text: str) -> set:
     return {t for t in re.findall(r"[a-z0-9]{3,}", _norm(text))
             if t not in _STOP}
+
+
+def _search_tokens(text: str) -> list:
+    """Jetons de recherche ordonnés (>= 2 car., sans mots vides, dédupliqués)."""
+    seen, tokens = set(), []
+    for token in re.findall(r"[a-z0-9]{2,40}", normalize_text(text)):
+        if token not in _STOP and token not in seen:
+            seen.add(token)
+            tokens.append(token)
+    return tokens[:12]
+
+
+def _nocase_key(title: str) -> str:
+    """Clé miroir de COLLATE NOCASE SQLite (ASCII seulement)."""
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c
+                   for c in (title or ""))
 
 
 def extractive_summary(text: str, sentences: int = 3) -> str:
@@ -180,6 +199,27 @@ class V3Service:
         if not actor.can(permission):
             raise V3Error("Votre rôle ne vous autorise pas cette action.")
 
+    @staticmethod
+    def _page(limit, offset=0, *, default_limit=100, max_limit=500):
+        """Pagination V5.5 validée ; erreur affichable, jamais un plantage."""
+        try:
+            return validate_pagination(limit, offset,
+                                       default_limit=default_limit,
+                                       max_limit=max_limit)
+        except ValueError as exc:
+            raise V3Error(f"Pagination invalide : {exc}") from exc
+
+    def _paged_rows(self, sql, params, limit, offset, *,
+                    default_limit=100, max_limit=500):
+        """Page bornée (liste de dicts) + total, en 2 requêtes indexées."""
+        limit, offset = self._page(limit, offset,
+                                   default_limit=default_limit,
+                                   max_limit=max_limit)
+        result = self.db.paginated_query(sql, params, limit, offset,
+                                         default_limit=default_limit,
+                                         max_limit=max_limit)
+        return [dict(r) for r in result["items"]], result["total"]
+
     def setting(self, key: str, default: str = "") -> str:
         row = self.db.query_one("SELECT value FROM settings WHERE key = ?", (key,))
         return row["value"] if row and row["value"] else default
@@ -210,98 +250,212 @@ class V3Service:
     # =====================================================================
     # A. MÉMOIRE UNIFIÉE
     # =====================================================================
-    def knowledge_entries(self, actor: User) -> list[dict]:
-        """Index unifié cherchable : chaque entrée sourcée, datée, statutée."""
-        self._require(actor, "memory.view")
+    @staticmethod
+    def _visibilities(actor: User) -> tuple:
+        """Visibilités de l'index selon les permissions (filtrage SQL)."""
+        visibilities = ["public"]
+        if actor.can("archives.confidential"):
+            visibilities.append("confidential")
+        if actor.can("intel.view"):
+            visibilities.append("intel")
+        return tuple(visibilities)
+
+    def _memory_source_entries(self) -> list[dict]:
+        """Entrées sources de l'index, TOUTES visibilités confondues.
+
+        Le filtrage confidentiel/renseignement se fait à la lecture, en
+        SQL, selon l'acteur — jamais en chargeant puis en triant en
+        Python. Appelée uniquement quand l'index est marqué dirty.
+        """
         entries = []
-        conf = "" if actor.can("archives.confidential") else \
-            f" AND category != '{CONFIDENTIAL_CATEGORY}'"
         for r in self.db.query(
-                "SELECT * FROM decisions WHERE deleted_at IS NULL"):
-            entries.append(dict(kind="Décision", title=r["title"],
-                                body=r["body"], status=r["status"],
-                                date=r["decision_date"], link="/decisions",
-                                source=f"Registre des décisions, par {r['author'] or r['created_by']}"))
+                "SELECT id, title, body, status, decision_date, author,"
+                " created_by FROM decisions WHERE deleted_at IS NULL"):
+            entries.append(dict(
+                kind="Décision", ref=r["id"], title=r["title"],
+                body=r["body"], status=r["status"], date=r["decision_date"],
+                link="/decisions", visibility="public",
+                source=f"Registre des décisions, par {r['author'] or r['created_by']}"))
         for r in self.db.query(
-                f"SELECT * FROM documents WHERE deleted_at IS NULL{conf}"):
-            entries.append(dict(kind="Archive", title=r["title"],
-                                body=r["content"], status=r["status"],
-                                date=(r["updated_at"] or "")[:10], link="/archives",
-                                source=f"Archives {r['category']}, par {r['created_by']}"))
-        for r in self.db.query("SELECT * FROM personnel WHERE status != 'Archivé'"):
-            entries.append(dict(kind="Personnel", title=r["name"],
-                                body=f"{r['rank']} — {r['function']}. {r['notes']}",
-                                status="VALIDÉ", date=(r["updated_at"] or "")[:10],
-                                link="/personnel", source="Fiches du personnel impérial"))
-        for r in self.db.query("SELECT * FROM departments ORDER BY position"):
-            entries.append(dict(kind="Département", title=r["name"],
-                                body=f"Directeur : {r['director'] or 'non nommé'}. {r['description']}",
-                                status=r["status"], date=(r["updated_at"] or "")[:10],
-                                link="/departments", source="Départements impériaux"))
+                "SELECT id, title, content, status, category, created_by,"
+                " updated_at FROM documents WHERE deleted_at IS NULL"):
+            entries.append(dict(
+                kind="Archive", ref=r["id"], title=r["title"],
+                body=r["content"], status=r["status"],
+                date=(r["updated_at"] or "")[:10], link="/archives",
+                visibility=("confidential"
+                            if r["category"] == CONFIDENTIAL_CATEGORY
+                            else "public"),
+                source=f"Archives {r['category']}, par {r['created_by']}"))
         for r in self.db.query(
-                "SELECT * FROM reigns WHERE status != 'À VÉRIFIER' OR facts NOT LIKE 'Règne non documenté%'"):
-            entries.append(dict(kind="Chronologie", title=f"{r['number']}e règne — {r['name']}",
-                                body=r["facts"], status=r["status"],
-                                date=(r["updated_at"] or "")[:10], link="/chronology",
-                                source="Chronologie des 150 règnes"))
-        for table, kind, link in (("tasks", "Tâche", "/tasks"),
-                                  ("notes", "Note", "/notes"),
-                                  ("journal_entries", "Chronique", "/journal")):
-            for r in self.db.query(f"SELECT * FROM {table}"):
-                if table != "journal_entries" and r["deleted_at"]:
-                    continue
+                "SELECT id, name, rank, function, notes, updated_at"
+                " FROM personnel WHERE status != 'Archivé'"):
+            entries.append(dict(
+                kind="Personnel", ref=r["id"], title=r["name"],
+                body=f"{r['rank']} — {r['function']}. {r['notes']}",
+                status="VALIDÉ", date=(r["updated_at"] or "")[:10],
+                link="/personnel", visibility="public",
+                source="Fiches du personnel impérial"))
+        for r in self.db.query(
+                "SELECT id, name, director, description, status, updated_at"
+                " FROM departments ORDER BY position"):
+            entries.append(dict(
+                kind="Département", ref=r["id"], title=r["name"],
+                body=f"Directeur : {r['director'] or 'non nommé'}. {r['description']}",
+                status=r["status"], date=(r["updated_at"] or "")[:10],
+                link="/departments", visibility="public",
+                source="Départements impériaux"))
+        for r in self.db.query(
+                "SELECT number, name, facts, status, updated_at FROM reigns"
+                " WHERE status != 'À VÉRIFIER'"
+                " OR facts NOT LIKE 'Règne non documenté%'"):
+            entries.append(dict(
+                kind="Chronologie", ref=r["number"],
+                title=f"{r['number']}e règne — {r['name']}",
+                body=r["facts"], status=r["status"],
+                date=(r["updated_at"] or "")[:10], link="/chronology",
+                visibility="public",
+                source="Chronologie des 150 règnes"))
+        for table, kind, link, body_col, status_expr in (
+                ("tasks", "Tâche", "/tasks", "notes", "status"),
+                ("notes", "Note", "/notes", "body", "'EN COURS'"),
+                ("journal_entries", "Chronique", "/journal", "body",
+                 "'EN COURS'")):
+            deleted = "" if table == "journal_entries" \
+                else " WHERE deleted_at IS NULL"
+            for r in self.db.query(
+                    f"SELECT id, title, {body_col} AS body,"
+                    f" {status_expr} AS status, created_at"
+                    f" FROM {table}{deleted}"):
                 entries.append(dict(
-                    kind=kind, title=r["title"],
-                    body=r["body"] if "body" in r.keys() else r["notes"],
-                    status=r["status"] if "status" in r.keys() else "EN COURS",
+                    kind=kind, ref=r["id"], title=r["title"],
+                    body=r["body"], status=r["status"],
                     date=(r["created_at"] or "")[:10], link=link,
-                    source=f"{kind} impériale"))
-        for r in self.db.query("SELECT * FROM constitution_articles"):
-            entries.append(dict(kind="Constitution",
-                                title=f"Article {r['number']} — {r['title']}",
-                                body=r["body"], status=r["status"],
-                                date=(r["updated_at"] or "")[:10],
-                                link="/constitution",
-                                source="Constitution reconstituée"))
-        # Renseignement : réservé aux détenteurs de intel.view (V5, H2).
-        intel_rows = (self.db.query("SELECT * FROM intel_dossiers")
-                      if actor.can("intel.view") else [])
-        for r in intel_rows:
-            entries.append(dict(kind="Renseignement", title=r["subject"],
-                                body=r["summary"] + " " + r["evidence"],
-                                status=r["status"], date=(r["updated_at"] or "")[:10],
-                                link="/intel", source="Dossiers de renseignement"))
+                    visibility="public", source=f"{kind} impériale"))
+        for r in self.db.query(
+                "SELECT number, title, body, status, updated_at"
+                " FROM constitution_articles"):
+            entries.append(dict(
+                kind="Constitution", ref=r["number"],
+                title=f"Article {r['number']} — {r['title']}",
+                body=r["body"], status=r["status"],
+                date=(r["updated_at"] or "")[:10], link="/constitution",
+                visibility="public", source="Constitution reconstituée"))
+        for r in self.db.query(
+                "SELECT id, subject, summary, evidence, status, updated_at"
+                " FROM intel_dossiers"):
+            entries.append(dict(
+                kind="Renseignement", ref=r["id"], title=r["subject"],
+                body=r["summary"] + " " + r["evidence"],
+                status=r["status"], date=(r["updated_at"] or "")[:10],
+                link="/intel", visibility="intel",
+                source="Dossiers de renseignement"))
         return entries
 
-    def knowledge_search(self, actor: User, query: str, limit: int = 8) -> dict:
-        """Recherche sourcée dans la base unifiée + contradictions signalées."""
+    def _ensure_memory_index(self) -> dict:
+        """Resynchronise l'index si une écriture source l'a marqué dirty.
+
+        Construction + synchronisation dans une transaction : pas de
+        fenêtre où une écriture concurrente serait perdue. Quand l'index
+        est à jour, coût = une lecture d'état (1 ligne).
+        """
+        state = self.db.memory_index_state()
+        if state["available"] and not state["dirty"]:
+            return state
+        with self.db.transaction():
+            state = self.db.memory_index_state()
+            if state["available"] and not state["dirty"]:
+                return state
+            if not state["available"]:
+                self.db.ensure_v55_schema()
+            result = self.db.sync_memory_index(
+                self._memory_source_entries())
+        # Checkpoint passif : les connexions suivantes ne relisent pas un
+        # gros WAL. Best effort, jamais bloquant.
+        try:
+            self.db.query("PRAGMA wal_checkpoint(PASSIVE)")
+        except Exception:
+            pass
+        return {**self.db.memory_index_state(), **result}
+
+    def rebuild_memory_index(self, actor: User, ip: str = "") -> dict:
+        """Reconstruction forcée de l'index mémoire (réparation guidée)."""
+        self._require(actor, "system30.manage")
+        with self.db.transaction():
+            result = self.db.sync_memory_index(
+                self._memory_source_entries())
+            self.db.audit("memoire.index_reconstruit", actor.id,
+                          actor.username,
+                          f"Index mémoire reconstruit : {result['total']}"
+                          f" entrée(s), {result['added_or_updated']}"
+                          " modifiée(s).", ip)
+        return {**result, "fts": self.db.memory_fts_available()}
+
+    def knowledge_entries(self, actor: User, limit=None,
+                          offset=0) -> list[dict]:
+        """Entrées unifiées sourcées/datées/statutées, depuis l'index.
+
+        limit=None : tout ce que l'acteur peut voir (compatibilité) ;
+        sinon page bornée validée. Confidentiel et renseignement sont
+        filtrés en SQL selon les permissions.
+        """
+        self._require(actor, "memory.view")
+        self._ensure_memory_index()
+        if limit is not None:
+            limit, offset = self._page(limit, offset, default_limit=100,
+                                       max_limit=1000)
+        page = self.db.memory_entries_page(
+            self._visibilities(actor), limit=limit, offset=offset)
+        return [dict(r) for r in page["items"]]
+
+    def knowledge_search(self, actor: User, query: str, limit: int = 8,
+                         offset: int = 0) -> dict:
+        """Recherche sourcée INDEXÉE (FTS5, repli LIKE borné) + contradictions.
+
+        Plus aucun balayage linéaire Python : MATCH FTS5 sur texte
+        pré-normalisé (accents ignorés), classement bm25 pondéré titre,
+        bornes strictes (limit <= 50), total et moteur rapportés.
+        """
+        self._require(actor, "memory.view")
         query = _clean(query, 300)
-        entries = self.knowledge_entries(actor)
-        counts = {}
-        for e in entries:
-            counts[e["kind"]] = counts.get(e["kind"], 0) + 1
-        results = []
-        if query:
-            qtokens = _tokens(query)
-            qnorm = _norm(query)
-            for e in entries:
-                title_norm = _norm(e["title"])
-                hay = title_norm + " " + _norm((e["body"] or "")[:4000])
-                score = sum(3 if t in title_norm else 1
-                            for t in qtokens if t in hay)
-                if qnorm and qnorm in hay:
-                    score += 5
-                if score:
-                    excerpt = re.sub(r"\s+", " ", e["body"] or "")[:280]
-                    results.append({**e, "excerpt": excerpt, "score": score})
-            results.sort(key=lambda e: -e["score"])
-            results = results[:limit]
-        return {"query": query, "results": results, "counts": counts,
-                "contradictions": self.contradictions(actor, entries)}
+        limit, offset = self._page(limit, offset, default_limit=8,
+                                   max_limit=50)
+        self._ensure_memory_index()
+        visibilities = self._visibilities(actor)
+        results, total, engine = [], 0, "aucun"
+        tokens = _search_tokens(query) if query else []
+        # Lectures regroupées sur une connexion (instantané cohérent).
+        with self.db.transaction(immediate=False):
+            if tokens:
+                found = self.db.search_memory_index(
+                    tokens, phrase=query, visibilities=visibilities,
+                    limit=limit, offset=offset)
+                total, engine = found["total"], found["engine"]
+                for row in found["rows"]:
+                    entry = dict(row)
+                    entry.pop("_total", None)
+                    entry["excerpt"] = re.sub(
+                        r"\s+", " ", entry.get("body") or "")[:280]
+                    entry["score"] = round(
+                        float(entry.get("score") or 0), 3)
+                    results.append(entry)
+            counts = self.db.memory_counts(visibilities)
+            contradictions = self.db.memory_contradictions(visibilities)
+        return {"query": query, "results": results, "total": total,
+                "limit": limit, "offset": offset, "engine": engine,
+                "counts": counts, "contradictions": contradictions}
 
     def contradictions(self, actor: User, entries=None) -> list[dict]:
-        """Même sujet, statuts divergents : signalé, jamais tranché en silence."""
-        entries = entries if entries is not None else self.knowledge_entries(actor)
+        """Même sujet, statuts divergents : signalé, jamais tranché en silence.
+
+        Sans argument : calcul SQL indexé (GROUP BY titre normalisé).
+        Avec `entries` (compatibilité) : calcul sur la liste fournie.
+        """
+        if entries is None:
+            self._require(actor, "memory.view")
+            self._ensure_memory_index()
+            return self.db.memory_contradictions(
+                self._visibilities(actor))
         by_title = {}
         for e in entries:
             by_title.setdefault(_norm(e["title"]), []).append(e)
@@ -398,12 +552,13 @@ class V3Service:
                    f"{len(payload['tasks'])} tâches, "
                    f"{len(payload['notes'])} notes, "
                    f"{len(payload['journal'])} jours de chronique.")
-        self.db.execute(
-            "INSERT INTO bridge_exchanges(direction, summary, payload_hash,"
-            " created_at, created_by) VALUES ('export', ?, ?, ?, ?)",
-            (summary, payload["hash"], iso(utcnow()), actor.username))
-        self.db.audit("pont.export", actor.id, actor.username,
-                      f"Export Pont Impérial : {summary} {path}", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO bridge_exchanges(direction, summary, payload_hash,"
+                " created_at, created_by) VALUES ('export', ?, ?, ?, ?)",
+                (summary, payload["hash"], iso(utcnow()), actor.username))
+            self.db.audit("pont.export", actor.id, actor.username,
+                          f"Export Pont Impérial : {summary} {path}", ip)
         return {"payload": payload, "path": path, "summary": summary,
                 "json": json.dumps(payload, ensure_ascii=False, indent=1)}
 
@@ -461,114 +616,145 @@ class V3Service:
                             f"« {section} ».")
         added = duplicates = conflicts = 0
         now = iso(utcnow())
+        # Transaction unique (V5.5) : un import qui échoue en cours de
+        # route (date invalide, contrainte…) ne laisse RIEN derrière lui,
+        # audit compris. Préchargement des titres existants : 5 requêtes
+        # au lieu d'un SELECT par élément importé.
+        with self.db.transaction():
+            local_decisions = {}
+            for row in self.db.query(
+                    "SELECT title, body, status FROM decisions"
+                    " WHERE deleted_at IS NULL ORDER BY id"):
+                local_decisions.setdefault(_nocase_key(row["title"]),
+                                           dict(row))
+            local_documents = {}
+            for row in self.db.query(
+                    "SELECT title, content FROM documents"
+                    " WHERE deleted_at IS NULL ORDER BY id"):
+                local_documents.setdefault(_nocase_key(row["title"]),
+                                           dict(row))
+            local_tasks = {_nocase_key(r["title"]) for r in self.db.query(
+                "SELECT title FROM tasks WHERE deleted_at IS NULL")}
+            local_notes = {_nocase_key(r["title"]) for r in self.db.query(
+                "SELECT title FROM notes WHERE deleted_at IS NULL")}
+            local_journal = {r["day"]: r["body"] for r in self.db.query(
+                "SELECT day, body FROM journal_entries")}
 
-        def conflict(subject, local, remote):
-            nonlocal conflicts
-            self.db.execute(
-                "INSERT INTO bridge_conflicts(subject, local_text, remote_text,"
-                " created_at) VALUES (?, ?, ?, ?)",
-                (subject[:300], local[:2000], remote[:2000], now))
-            conflicts += 1
-
-        for item in payload.get("decisions", [])[:500]:
-            title = _clean(item.get("title", ""), 200)
-            if not title:
-                continue
-            local = self.db.query_one(
-                "SELECT * FROM decisions WHERE title = ? COLLATE NOCASE"
-                " AND deleted_at IS NULL", (title,))
-            if local is None:
-                self.empire.create_decision(
-                    actor, title, item.get("decision_date") or now[:10],
-                    item.get("body", ""), item.get("status", "PROPOSÉ")
-                    if item.get("status") in ("VALIDÉ", "EN COURS", "PROPOSÉ",
-                                              "À VÉRIFIER", "ARCHIVÉ") else "PROPOSÉ",
-                    item.get("author", "Pont Impérial"), ip)
-                added += 1
-            elif (local["body"] or "") == (item.get("body") or "") and \
-                    local["status"] == item.get("status"):
-                duplicates += 1
-            else:
-                conflict(f"Décision « {title} »",
-                         f"[{local['status']}] {local['body']}",
-                         f"[{item.get('status')}] {item.get('body', '')}")
-        for item in payload.get("documents", [])[:500]:
-            title = _clean(item.get("title", ""), 200)
-            if not title:
-                continue
-            local = self.db.query_one(
-                "SELECT * FROM documents WHERE title = ? COLLATE NOCASE"
-                " AND deleted_at IS NULL", (title,))
-            if local is None:
-                category = item.get("category") if item.get("category") in \
-                    ARCHIVE_CATEGORIES else classify_document(
-                        title, item.get("content", ""))
-                self.empire.create_document(
-                    actor, title, category,
-                    item.get("status", "PROPOSÉ") if item.get("status") in
-                    ("VALIDÉ", "EN COURS", "PROPOSÉ", "À VÉRIFIER", "ARCHIVÉ")
-                    else "PROPOSÉ", item.get("content", ""), ip)
-                added += 1
-            elif (local["content"] or "") == (item.get("content") or ""):
-                duplicates += 1
-            else:
-                conflict(f"Document « {title} »", local["content"],
-                         item.get("content", ""))
-        for item in payload.get("tasks", [])[:500]:
-            title = _clean(item.get("title", ""), 200)
-            if not title:
-                continue
-            if self.db.query_one("SELECT id FROM tasks WHERE title = ?"
-                                 " COLLATE NOCASE AND deleted_at IS NULL",
-                                 (title,)):
-                duplicates += 1
-            else:
-                self.create_task(actor, title, item.get("category", "Empire"),
-                                 item.get("due_at") or "", item.get("priority", "Normale"),
-                                 item.get("notes", ""), ip)
-                added += 1
-        for item in payload.get("notes", [])[:500]:
-            title = _clean(item.get("title", ""), 200)
-            if not title:
-                continue
-            if self.db.query_one("SELECT id FROM notes WHERE title = ?"
-                                 " COLLATE NOCASE AND deleted_at IS NULL",
-                                 (title,)):
-                duplicates += 1
-            else:
-                self.create_note(actor, title, item.get("body", ""),
-                                 item.get("category", "Pont Impérial"), ip)
-                added += 1
-        for item in payload.get("journal", [])[:400]:
-            day = _clean(item.get("day", ""), 10)
-            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day or ""):
-                continue
-            local = self.db.query_one(
-                "SELECT * FROM journal_entries WHERE day = ?", (day,))
-            if local is None:
+            def conflict(subject, local, remote):
+                nonlocal conflicts
                 self.db.execute(
-                    "INSERT INTO journal_entries(day, title, body, created_at,"
-                    " updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (day, _clean(item.get("title", ""), 200) or f"Chronique du {day}",
-                     item.get("body", "")[:20000], now, now))
-                added += 1
-            elif local["body"] == item.get("body", ""):
-                duplicates += 1
-            else:
-                conflict(f"Chronique du {day}", local["body"], item.get("body", ""))
-        summary = (f"Import Pont : {added} ajout(s), {duplicates} doublon(s) "
-                   f"ignoré(s), {conflicts} conflit(s) à arbitrer. "
-                   "Empreinte et signature vérifiées.")
-        self.db.execute(
-            "INSERT INTO bridge_exchanges(direction, summary, payload_hash,"
-            " created_at, created_by) VALUES ('import', ?, ?, ?, ?)",
-            (summary, claimed, now, actor.username))
-        self.db.audit("pont.import", actor.id, actor.username, summary, ip)
+                    "INSERT INTO bridge_conflicts(subject, local_text,"
+                    " remote_text, created_at) VALUES (?, ?, ?, ?)",
+                    (subject[:300], local[:2000], remote[:2000], now))
+                conflicts += 1
+
+            for item in payload.get("decisions", [])[:500]:
+                title = _clean(item.get("title", ""), 200)
+                if not title:
+                    continue
+                local = local_decisions.get(_nocase_key(title))
+                if local is None:
+                    status = item.get("status") if item.get("status") in (
+                        "VALIDÉ", "EN COURS", "PROPOSÉ", "À VÉRIFIER",
+                        "ARCHIVÉ") else "PROPOSÉ"
+                    self.empire.create_decision(
+                        actor, title, item.get("decision_date") or now[:10],
+                        item.get("body", ""), status,
+                        item.get("author", "Pont Impérial"), ip)
+                    local_decisions[_nocase_key(title)] = {
+                        "title": title, "body": item.get("body", ""),
+                        "status": status}
+                    added += 1
+                elif (local["body"] or "") == (item.get("body") or "") and \
+                        local["status"] == item.get("status"):
+                    duplicates += 1
+                else:
+                    conflict(f"Décision « {title} »",
+                             f"[{local['status']}] {local['body']}",
+                             f"[{item.get('status')}] {item.get('body', '')}")
+            for item in payload.get("documents", [])[:500]:
+                title = _clean(item.get("title", ""), 200)
+                if not title:
+                    continue
+                local = local_documents.get(_nocase_key(title))
+                if local is None:
+                    category = item.get("category") \
+                        if item.get("category") in ARCHIVE_CATEGORIES \
+                        else classify_document(title, item.get("content", ""))
+                    status = item.get("status") if item.get("status") in (
+                        "VALIDÉ", "EN COURS", "PROPOSÉ", "À VÉRIFIER",
+                        "ARCHIVÉ") else "PROPOSÉ"
+                    self.empire.create_document(
+                        actor, title, category, status,
+                        item.get("content", ""), ip)
+                    local_documents[_nocase_key(title)] = {
+                        "title": title, "content": item.get("content", "")}
+                    added += 1
+                elif (local["content"] or "") == (item.get("content") or ""):
+                    duplicates += 1
+                else:
+                    conflict(f"Document « {title} »", local["content"],
+                             item.get("content", ""))
+            for item in payload.get("tasks", [])[:500]:
+                title = _clean(item.get("title", ""), 200)
+                if not title:
+                    continue
+                if _nocase_key(title) in local_tasks:
+                    duplicates += 1
+                else:
+                    self.create_task(
+                        actor, title, item.get("category", "Empire"),
+                        item.get("due_at") or "",
+                        item.get("priority", "Normale"),
+                        item.get("notes", ""), ip)
+                    local_tasks.add(_nocase_key(title))
+                    added += 1
+            for item in payload.get("notes", [])[:500]:
+                title = _clean(item.get("title", ""), 200)
+                if not title:
+                    continue
+                if _nocase_key(title) in local_notes:
+                    duplicates += 1
+                else:
+                    self.create_note(actor, title, item.get("body", ""),
+                                     item.get("category", "Pont Impérial"),
+                                     ip)
+                    local_notes.add(_nocase_key(title))
+                    added += 1
+            for item in payload.get("journal", [])[:400]:
+                day = _clean(item.get("day", ""), 10)
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day or ""):
+                    continue
+                if day not in local_journal:
+                    self.db.execute(
+                        "INSERT INTO journal_entries(day, title, body,"
+                        " created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                        (day, _clean(item.get("title", ""), 200)
+                         or f"Chronique du {day}",
+                         item.get("body", "")[:20000], now, now))
+                    local_journal[day] = item.get("body", "")
+                    added += 1
+                elif local_journal[day] == item.get("body", ""):
+                    duplicates += 1
+                else:
+                    conflict(f"Chronique du {day}", local_journal[day],
+                             item.get("body", ""))
+            summary = (f"Import Pont : {added} ajout(s), {duplicates}"
+                       f" doublon(s) ignoré(s), {conflicts} conflit(s) à"
+                       " arbitrer. Empreinte et signature vérifiées.")
+            self.db.execute(
+                "INSERT INTO bridge_exchanges(direction, summary,"
+                " payload_hash, created_at, created_by)"
+                " VALUES ('import', ?, ?, ?, ?)",
+                (summary, claimed, now, actor.username))
+            self.db.audit("pont.import", actor.id, actor.username, summary,
+                          ip)
         if conflicts:
             self._notify("Conflits du Pont Impérial à arbitrer",
                          summary, "alerte", "/bridge")
         return {"added": added, "duplicates": duplicates,
-                "conflicts": conflicts, "hash_ok": hash_ok, "summary": summary}
+                "conflicts": conflicts, "hash_ok": hash_ok,
+                "summary": summary}
 
     def bridge_import_folder(self, actor: User, ip: str = "") -> dict:
         folder = self.bridge_folder()
@@ -599,21 +785,25 @@ class V3Service:
                             f"doublon(s), {total['conflicts']} conflit(s).")
         return total
 
-    def bridge_state(self, actor: User) -> dict:
+    def bridge_state(self, actor: User, limit: int = 20, offset: int = 0,
+                     conflicts_limit: int = 200) -> dict:
         self._require(actor, "bridge.manage")
-        exchanges = [dict(r) for r in self.db.query(
-            "SELECT * FROM bridge_exchanges ORDER BY id DESC LIMIT 20")]
-        conflicts = [dict(r) for r in self.db.query(
+        exchanges, exchanges_total = self._paged_rows(
+            "SELECT * FROM bridge_exchanges ORDER BY id DESC",
+            (), limit, offset, default_limit=20)
+        conflicts, conflicts_total = self._paged_rows(
             "SELECT * FROM bridge_conflicts WHERE status = 'En attente'"
-            " ORDER BY id DESC")]
-        last = {d: next((e["created_at"] for e in exchanges
-                         if e["direction"] == d), None)
-                for d in ("export", "import")}
+            " ORDER BY id DESC", (), conflicts_limit, 0,
+            default_limit=200)
+        last = {row["direction"]: row["created_at"] for row in self.db.query(
+            "SELECT direction, MAX(created_at) AS created_at"
+            " FROM bridge_exchanges GROUP BY direction")}
         return {"folder": self.bridge_folder(),
                 "bridge_key": self.bridge_key(actor),
-                "exchanges": exchanges,
-                "conflicts": conflicts, "last_export": last["export"],
-                "last_import": last["import"], "export_json": ""}
+                "exchanges": exchanges, "exchanges_total": exchanges_total,
+                "conflicts": conflicts, "conflicts_total": conflicts_total,
+                "last_export": last.get("export"),
+                "last_import": last.get("import"), "export_json": ""}
 
     def resolve_conflict(self, actor: User, conflict_id: int, choice: str,
                          ip: str = "") -> None:
@@ -628,16 +818,17 @@ class V3Service:
         # L'arbitrage est consigné ; l'application du texte distant aux
         # registres se fait par les modules concernés, tracée ici.
         status = "Local conservé" if choice == "local" else "Distant appliqué"
-        self.db.execute(
-            "UPDATE bridge_conflicts SET status = ?, resolved_at = ?,"
-            " resolved_by = ? WHERE id = ?",
-            (status, iso(utcnow()), actor.username, conflict_id))
-        if choice == "remote":
-            self.create_note(actor, f"Arbitrage Pont — {row['subject']}",
-                             "Version distante retenue par arbitrage impérial :\n"
-                             + row["remote_text"], "Pont Impérial", ip)
-        self.db.audit("pont.conflit_arbitre", actor.id, actor.username,
-                      f"Conflit « {row['subject']} » : {status}.", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "UPDATE bridge_conflicts SET status = ?, resolved_at = ?,"
+                " resolved_by = ? WHERE id = ?",
+                (status, iso(utcnow()), actor.username, conflict_id))
+            if choice == "remote":
+                self.create_note(actor, f"Arbitrage Pont — {row['subject']}",
+                                 "Version distante retenue par arbitrage impérial :\n"
+                                 + row["remote_text"], "Pont Impérial", ip)
+            self.db.audit("pont.conflit_arbitre", actor.id, actor.username,
+                          f"Conflit « {row['subject']} » : {status}.", ip)
 
     # =====================================================================
     # A3. JOURNAL DE BORD / CHRONIQUE DU RÈGNE
@@ -658,35 +849,42 @@ class V3Service:
             lines.append("- Journée calme : aucun événement journalisé.")
         body = "\n".join(lines)
         now = iso(utcnow())
-        self.db.execute(
-            "INSERT INTO journal_entries(day, title, body, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET"
-            " body = excluded.body, updated_at = excluded.updated_at",
-            (day, f"Chronique du règne — {day}", body, now, now))
-        self.db.audit("journal.genere", actor.id, actor.username,
-                      f"Chronique du {day} générée ({len(events)} événements).", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO journal_entries(day, title, body, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET"
+                " body = excluded.body, updated_at = excluded.updated_at",
+                (day, f"Chronique du règne — {day}", body, now, now))
+            self.db.audit("journal.genere", actor.id, actor.username,
+                          f"Chronique du {day} générée ({len(events)} événements).", ip)
         return {"day": day, "body": body, "events": len(events)}
 
-    def list_journal(self, actor: User):
+    def list_journal(self, actor: User, limit: int = 60, offset: int = 0):
         self._require(actor, "journal.view")
+        limit, offset = self._page(limit, offset, default_limit=60)
         return [dict(r) for r in self.db.query(
-            "SELECT * FROM journal_entries ORDER BY day DESC LIMIT 60")]
+            "SELECT * FROM journal_entries ORDER BY day DESC"
+            " LIMIT ? OFFSET ?", (limit, offset))]
 
     # =====================================================================
     # B. LES SIX GARDIENS + SALLE DU CONSEIL
     # =====================================================================
-    def guardians_state(self, actor: User) -> dict:
+    def guardians_state(self, actor: User, limit: int = 40,
+                        offset: int = 0) -> dict:
         self._require(actor, "guardians.view")
-        guardians = []
-        for code, name, service, domain in GUARDIANS:
-            row = self.db.query_one(
-                "SELECT COUNT(*) AS n FROM guardian_missions"
-                " WHERE guardian = ? AND status = 'En attente'", (code,))
-            guardians.append({"code": code, "name": name, "service": service,
-                              "domain": domain, "missions_open": row["n"]})
-        missions = [dict(r) for r in self.db.query(
-            "SELECT * FROM guardian_missions ORDER BY id DESC LIMIT 40")]
-        return {"guardians": guardians, "missions": missions}
+        # Une requête GROUP BY au lieu d'un COUNT par Gardien (N+1).
+        open_counts = {row["guardian"]: row["n"] for row in self.db.query(
+            "SELECT guardian, COUNT(*) AS n FROM guardian_missions"
+            " WHERE status = 'En attente' GROUP BY guardian")}
+        guardians = [{"code": code, "name": name, "service": service,
+                      "domain": domain,
+                      "missions_open": open_counts.get(code, 0)}
+                     for code, name, service, domain in GUARDIANS]
+        missions, missions_total = self._paged_rows(
+            "SELECT * FROM guardian_missions ORDER BY id DESC",
+            (), limit, offset, default_limit=40)
+        return {"guardians": guardians, "missions": missions,
+                "missions_total": missions_total}
 
     def create_mission(self, actor: User, guardian: str, title: str,
                        detail: str = "", ip: str = "") -> int:
@@ -696,13 +894,15 @@ class V3Service:
         title = _clean(title, 200)
         if not title:
             raise V3Error("Titre de mission requis.")
-        mid = self.db.execute(
-            "INSERT INTO guardian_missions(guardian, title, detail, created_at,"
-            " created_by) VALUES (?, ?, ?, ?, ?)",
-            (guardian, title, _clean(detail, 4000), iso(utcnow()), actor.username))
-        self.db.audit("gardien.mission", actor.id, actor.username,
-                      f"Mission {guardian} : {title}", ip)
-        return mid
+        with self.db.transaction():
+            mid = self.db.execute(
+                "INSERT INTO guardian_missions(guardian, title, detail, created_at,"
+                " created_by) VALUES (?, ?, ?, ?, ?)",
+                (guardian, title, _clean(detail, 4000), iso(utcnow()),
+                 actor.username))
+            self.db.audit("gardien.mission", actor.id, actor.username,
+                          f"Mission {guardian} : {title}", ip)
+            return mid
 
     def run_mission(self, actor: User, mission_id: int, ip: str = "") -> dict:
         """Exécute via Ollama local ; sans liaison, mission en attente étiquetée."""
@@ -729,14 +929,16 @@ class V3Service:
                       "ne répond pas. Mission conservée, non exécutée — "
                       "relancez-la quand Ollama tourne. Aucun résultat simulé.")
             status, source = "En attente", "systeme"
-        self.db.execute(
-            "UPDATE guardian_missions SET status = ?, result = ?, source = ?,"
-            " completed_at = ? WHERE id = ?",
-            (status, result[:20000], source,
-             iso(utcnow()) if status == "Terminée" else None, mission_id))
-        self.db.audit("gardien.mission_executee", actor.id, actor.username,
-                      f"Mission {row['guardian']} « {row['title']} » : {status} "
-                      f"(source {source}).", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "UPDATE guardian_missions SET status = ?, result = ?,"
+                " source = ?, completed_at = ? WHERE id = ?",
+                (status, result[:20000], source,
+                 iso(utcnow()) if status == "Terminée" else None, mission_id))
+            self.db.audit("gardien.mission_executee", actor.id,
+                          actor.username,
+                          f"Mission {row['guardian']} « {row['title']} » :"
+                          f" {status} (source {source}).", ip)
         return {"status": status, "result": result, "source": source}
 
     def council_ask(self, actor: User, question: str, ip: str = "") -> int:
@@ -768,20 +970,24 @@ class V3Service:
             "à Sa Majesté de trancher." if real else
             "aucun avis recueilli, liaison NOVA OS indisponible ; "
             "question conservée pour le prochain Conseil."))
-        sid = self.db.execute(
-            "INSERT INTO council_sessions(question, opinions, synthesis,"
-            " created_at, created_by) VALUES (?, ?, ?, ?, ?)",
-            (question, json.dumps(opinions, ensure_ascii=False), synthesis,
-             iso(utcnow()), actor.username))
-        self.db.audit("conseil.question", actor.id, actor.username,
-                      f"Conseil consulté : {question[:120]}", ip)
-        return sid
+        with self.db.transaction():
+            sid = self.db.execute(
+                "INSERT INTO council_sessions(question, opinions, synthesis,"
+                " created_at, created_by) VALUES (?, ?, ?, ?, ?)",
+                (question, json.dumps(opinions, ensure_ascii=False),
+                 synthesis, iso(utcnow()), actor.username))
+            self.db.audit("conseil.question", actor.id, actor.username,
+                          f"Conseil consulté : {question[:120]}", ip)
+            return sid
 
-    def council_state(self, actor: User) -> dict:
+    def council_state(self, actor: User, limit: int = 20,
+                      offset: int = 0) -> dict:
         self._require(actor, "council.view")
+        limit, offset = self._page(limit, offset, default_limit=20)
         sessions = []
         for r in self.db.query(
-                "SELECT * FROM council_sessions ORDER BY id DESC LIMIT 20"):
+                "SELECT * FROM council_sessions ORDER BY id DESC"
+                " LIMIT ? OFFSET ?", (limit, offset)):
             item = dict(r)
             try:
                 item["opinions"] = json.loads(item["opinions"] or "[]")
@@ -800,15 +1006,19 @@ class V3Service:
             "SELECT * FROM council_sessions WHERE id = ?", (session_id,))
         if row is None:
             raise V3Error("Session du Conseil introuvable.")
-        self.db.execute(
-            "UPDATE council_sessions SET decision = ?, decided_at = ? WHERE id = ?",
-            (decision, iso(utcnow()), session_id))
-        self.empire.create_decision(
-            actor, f"Conseil — {row['question'][:120]}", date.today().isoformat(),
-            f"Question : {row['question']}\nDécision impériale : {decision}",
-            "VALIDÉ", "Salle du Conseil", ip)
-        self.db.audit("conseil.decision", actor.id, actor.username,
-                      f"Décision du Conseil enregistrée (session {session_id}).", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "UPDATE council_sessions SET decision = ?, decided_at = ?"
+                " WHERE id = ?",
+                (decision, iso(utcnow()), session_id))
+            self.empire.create_decision(
+                actor, f"Conseil — {row['question'][:120]}",
+                date.today().isoformat(),
+                f"Question : {row['question']}\nDécision impériale : {decision}",
+                "VALIDÉ", "Salle du Conseil", ip)
+            self.db.audit("conseil.decision", actor.id, actor.username,
+                          f"Décision du Conseil enregistrée (session {session_id}).",
+                          ip)
 
     # =====================================================================
     # C. 7874 AGIT — actions préparées, validation impériale obligatoire
@@ -824,15 +1034,16 @@ class V3Service:
         title = _clean(title, 200)
         if not title:
             raise V3Error("Titre d'action requis.")
-        aid = self.db.execute(
-            "INSERT INTO pending_actions(kind, title, payload, created_at,"
-            " created_by) VALUES (?, ?, ?, ?, ?)",
-            (kind, title, json.dumps(payload, ensure_ascii=False),
-             iso(utcnow()), actor.username))
+        with self.db.transaction():
+            aid = self.db.execute(
+                "INSERT INTO pending_actions(kind, title, payload, created_at,"
+                " created_by) VALUES (?, ?, ?, ?, ?)",
+                (kind, title, json.dumps(payload, ensure_ascii=False),
+                 iso(utcnow()), actor.username))
+            self.db.audit("action.preparee", actor.id, actor.username,
+                          f"Action préparée ({kind}) : {title}", ip)
         self._notify("Action préparée par 7874 en attente de validation",
                      title, "action", "/actions")
-        self.db.audit("action.preparee", actor.id, actor.username,
-                      f"Action préparée ({kind}) : {title}", ip)
         return aid
 
     def propose_from_chat(self, actor: User, message: str,
@@ -867,15 +1078,15 @@ class V3Service:
                 return {"id": aid, "kind": kind, "title": title}
         return None
 
-    def list_actions(self, actor: User) -> dict:
+    def list_actions(self, actor: User, limit: int = 40,
+                     offset: int = 0) -> dict:
         self._require(actor, "actions.manage")
-        actions = []
-        for r in self.db.query(
-                "SELECT * FROM pending_actions ORDER BY id DESC LIMIT 40"):
-            item = dict(r)
+        rows, total = self._paged_rows(
+            "SELECT * FROM pending_actions ORDER BY id DESC",
+            (), limit, offset, default_limit=40)
+        for item in rows:
             item["payload_text"] = item["payload"]
-            actions.append(item)
-        return {"actions": actions}
+        return {"actions": rows, "total": total}
 
     def decide_action(self, actor: User, action_id: int, approve: bool,
                       ip: str = "") -> dict:
@@ -886,64 +1097,74 @@ class V3Service:
         if row is None:
             raise V3Error("Action introuvable ou déjà tranchée.")
         if not approve:
-            self.db.execute(
-                "UPDATE pending_actions SET status = 'Rejetée', decided_at = ?,"
-                " decided_by = ? WHERE id = ?",
-                (iso(utcnow()), actor.username, action_id))
-            self.db.audit("action.rejetee", actor.id, actor.username,
-                          f"Action rejetée : {row['title']}", ip)
+            with self.db.transaction():
+                self.db.execute(
+                    "UPDATE pending_actions SET status = 'Rejetée',"
+                    " decided_at = ?, decided_by = ? WHERE id = ?",
+                    (iso(utcnow()), actor.username, action_id))
+                self.db.audit("action.rejetee", actor.id, actor.username,
+                              f"Action rejetée : {row['title']}", ip)
             return {"status": "Rejetée"}
         payload = json.loads(row["payload"] or "{}")
         title = payload.get("title") or row["title"]
         body = payload.get("body", "")
         result = ""
-        try:
-            if row["kind"] == "decision":
-                self.empire.create_decision(
-                    actor, title, date.today().isoformat(), body,
-                    "VALIDÉ", "7874 (validé par Sa Majesté)", ip)
-                result = "Décision inscrite au registre (VALIDÉ)."
-            elif row["kind"] in ("tache", "rappel"):
-                self.create_task(actor, title, "Empire",
-                                 payload.get("due_at", ""), "Normale", body, ip)
-                result = "Tâche créée au Bureau de l'Empereur."
-            elif row["kind"] == "note":
-                self.create_note(actor, title, body, "7874", ip)
-                result = "Note enregistrée."
-            elif row["kind"] == "archive":
-                category = classify_document(title, body)
-                self.empire.create_document(
-                    actor, title, category, "PROPOSÉ", body, ip)
-                result = f"Document archivé en {category} (PROPOSÉ)."
-            elif row["kind"] == "decret":
-                if self.control is None:
-                    raise V3Error("Module documents officiels indisponible.")
-                doc = self.control.create_official(
-                    actor, "decret", title, "", body, ip)
-                result = f"Décret {doc['number']} émis et scellé."
-            elif row["kind"] == "nomination":
-                if self.control is None:
-                    raise V3Error("Module nominations indisponible.")
-                doc = self.control.nominate(
-                    actor, payload.get("name", title),
-                    payload.get("rank", "Agent impérial"),
-                    payload.get("function", ""), None, "", ip)
-                result = f"Nomination scellée : {doc['official']['number']}."
-            elif row["kind"] == "vote":
-                if self.control is None:
-                    raise V3Error("Module vote mondial indisponible.")
-                options = payload.get("options") or ["Pour", "Contre"]
-                self.control.create_poll(actor, title, body, options, False, "", ip)
-                result = "Vote mondial ouvert."
-            status = "Exécutée"
-        except Exception as exc:
-            status, result = "Échouée", str(exc)
-        self.db.execute(
-            "UPDATE pending_actions SET status = ?, result = ?, decided_at = ?,"
-            " decided_by = ? WHERE id = ?",
-            (status, result, iso(utcnow()), actor.username, action_id))
-        self.db.audit("action.validee", actor.id, actor.username,
-                      f"Action {status.lower()} : {row['title']} — {result}", ip)
+        status = "Exécutée"
+        # Exécution sous savepoint (V5.5) : un échec annule toute écriture
+        # partielle de l'exécution ; statut + audit restent atomiques.
+        with self.db.transaction():
+            try:
+                with self.db.transaction():
+                    if row["kind"] == "decision":
+                        self.empire.create_decision(
+                            actor, title, date.today().isoformat(), body,
+                            "VALIDÉ", "7874 (validé par Sa Majesté)", ip)
+                        result = "Décision inscrite au registre (VALIDÉ)."
+                    elif row["kind"] in ("tache", "rappel"):
+                        self.create_task(actor, title, "Empire",
+                                         payload.get("due_at", ""),
+                                         "Normale", body, ip)
+                        result = "Tâche créée au Bureau de l'Empereur."
+                    elif row["kind"] == "note":
+                        self.create_note(actor, title, body, "7874", ip)
+                        result = "Note enregistrée."
+                    elif row["kind"] == "archive":
+                        category = classify_document(title, body)
+                        self.empire.create_document(
+                            actor, title, category, "PROPOSÉ", body, ip)
+                        result = f"Document archivé en {category} (PROPOSÉ)."
+                    elif row["kind"] == "decret":
+                        if self.control is None:
+                            raise V3Error(
+                                "Module documents officiels indisponible.")
+                        doc = self.control.create_official(
+                            actor, "decret", title, "", body, ip)
+                        result = f"Décret {doc['number']} émis et scellé."
+                    elif row["kind"] == "nomination":
+                        if self.control is None:
+                            raise V3Error("Module nominations indisponible.")
+                        doc = self.control.nominate(
+                            actor, payload.get("name", title),
+                            payload.get("rank", "Agent impérial"),
+                            payload.get("function", ""), None, "", ip)
+                        result = ("Nomination scellée : "
+                                  f"{doc['official']['number']}.")
+                    elif row["kind"] == "vote":
+                        if self.control is None:
+                            raise V3Error("Module vote mondial indisponible.")
+                        options = payload.get("options") or ["Pour", "Contre"]
+                        self.control.create_poll(
+                            actor, title, body, options, False, "", ip)
+                        result = "Vote mondial ouvert."
+            except Exception as exc:
+                status, result = "Échouée", str(exc)
+            self.db.execute(
+                "UPDATE pending_actions SET status = ?, result = ?,"
+                " decided_at = ?, decided_by = ? WHERE id = ?",
+                (status, result, iso(utcnow()), actor.username, action_id))
+            self.db.audit("action.validee", actor.id, actor.username,
+                          f"Action {status.lower()} : {row['title']}"
+                          f" — {result}", ip)
         return {"status": status, "result": result}
 
     # =====================================================================
@@ -961,29 +1182,35 @@ class V3Service:
         if due and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
             raise V3Error("Échéance invalide (AAAA-MM-JJ).")
         now = iso(utcnow())
-        tid = self.db.execute(
-            "INSERT INTO tasks(title, category, due_at, priority, notes,"
-            " created_at, created_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (title, _clean(category, 60) or "Empire", due, priority,
-             _clean(notes, 4000), now, actor.username, now))
-        self._log_action(actor, "tache.creee", title,
-                         {"undo": "delete_task", "id": tid})
-        self.db.audit("tache.creee", actor.id, actor.username,
-                      f"Tâche : {title}" + (f" (échéance {due})" if due else ""), ip)
-        return tid
+        with self.db.transaction():
+            tid = self.db.execute(
+                "INSERT INTO tasks(title, category, due_at, priority, notes,"
+                " created_at, created_by, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (title, _clean(category, 60) or "Empire", due, priority,
+                 _clean(notes, 4000), now, actor.username, now))
+            self._log_action(actor, "tache.creee", title,
+                             {"undo": "delete_task", "id": tid})
+            self.db.audit("tache.creee", actor.id, actor.username,
+                          f"Tâche : {title}"
+                          + (f" (échéance {due})" if due else ""), ip)
+            return tid
 
-    def tasks_state(self, actor) -> dict:
+    def tasks_state(self, actor, limit: int = 500, offset: int = 0) -> dict:
         self._require(actor, "tasks.view")
         self._remind_due_tasks(actor)
-        tasks = [dict(r) for r in self.db.query(
+        tasks, total = self._paged_rows(
             "SELECT * FROM tasks WHERE deleted_at IS NULL"
             " ORDER BY CASE status WHEN 'Terminée' THEN 1 ELSE 0 END,"
-            " due_at IS NULL, due_at, id DESC")]
-        today = date.today().isoformat()
-        overdue = sum(1 for t in tasks if t["due_at"] and t["due_at"] < today
-                      and t["status"] != "Terminée")
-        return {"tasks": tasks, "categories": list(TASK_CATEGORIES),
-                "overdue": overdue}
+            " due_at IS NULL, due_at, id DESC",
+            (), limit, offset, default_limit=500)
+        # Retard calculé en SQL sur tout l'ensemble, pas sur la page.
+        overdue = self.db.count(
+            "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL"
+            " AND due_at IS NOT NULL AND due_at < ?"
+            " AND status != 'Terminée'", (date.today().isoformat(),))
+        return {"tasks": tasks, "total": total,
+                "categories": list(TASK_CATEGORIES), "overdue": overdue}
 
     def _remind_due_tasks(self, actor) -> None:
         """Relances : notification unique par tâche échue ou du jour."""
@@ -995,21 +1222,31 @@ class V3Service:
         for r in rows:
             self._notify("Échéance impériale", f"{r['title']} — {r['due_at']}",
                          "rappel", "/tasks")
-            self.db.execute("UPDATE tasks SET reminded_at = ? WHERE id = ?",
-                            (iso(utcnow()), r["id"]))
+        if rows:
+            # Un seul UPDATE borné au lieu d'un par tâche (N+1).
+            now = iso(utcnow())
+            ids = [r["id"] for r in rows]
+            with self.db.transaction():
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start:start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    self.db.execute(
+                        f"UPDATE tasks SET reminded_at = ?"
+                        f" WHERE id IN ({marks})", (now, *chunk))
 
     def complete_task(self, actor, task_id, ip="") -> None:
         self._require(actor, "tasks.manage")
         row = self.db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
         if row is None:
             raise V3Error("Tâche introuvable.")
-        self.db.execute(
-            "UPDATE tasks SET status = 'Terminée', updated_at = ? WHERE id = ?",
-            (iso(utcnow()), task_id))
-        self._log_action(actor, "tache.terminee", row["title"],
-                         {"undo": "reopen_task", "id": task_id})
-        self.db.audit("tache.terminee", actor.id, actor.username,
-                      f"Tâche terminée : {row['title']}", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "UPDATE tasks SET status = 'Terminée', updated_at = ?"
+                " WHERE id = ?", (iso(utcnow()), task_id))
+            self._log_action(actor, "tache.terminee", row["title"],
+                             {"undo": "reopen_task", "id": task_id})
+            self.db.audit("tache.terminee", actor.id, actor.username,
+                          f"Tâche terminée : {row['title']}", ip)
 
     def delete_task(self, actor, task_id, ip="") -> None:
         self._require(actor, "tasks.manage")
@@ -1019,21 +1256,24 @@ class V3Service:
         self._require(actor, "notes.manage")
         title = _clean(title, 200) or _clean(body, 60) or "Note sans titre"
         now = iso(utcnow())
-        nid = self.db.execute(
-            "INSERT INTO notes(title, body, category, created_at, created_by,"
-            " updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (title, _clean(body, 20000), _clean(category, 60) or "Note",
-             now, actor.username, now))
-        self._log_action(actor, "note.creee", title,
-                         {"undo": "delete_note", "id": nid})
-        self.db.audit("note.creee", actor.id, actor.username,
-                      f"Note : {title}", ip)
-        return nid
+        with self.db.transaction():
+            nid = self.db.execute(
+                "INSERT INTO notes(title, body, category, created_at,"
+                " created_by, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (title, _clean(body, 20000), _clean(category, 60) or "Note",
+                 now, actor.username, now))
+            self._log_action(actor, "note.creee", title,
+                             {"undo": "delete_note", "id": nid})
+            self.db.audit("note.creee", actor.id, actor.username,
+                          f"Note : {title}", ip)
+            return nid
 
-    def notes_state(self, actor) -> dict:
+    def notes_state(self, actor, limit: int = 500, offset: int = 0) -> dict:
         self._require(actor, "notes.view")
-        return {"notes": [dict(r) for r in self.db.query(
-            "SELECT * FROM notes WHERE deleted_at IS NULL ORDER BY id DESC")]}
+        notes, total = self._paged_rows(
+            "SELECT * FROM notes WHERE deleted_at IS NULL ORDER BY id DESC",
+            (), limit, offset, default_limit=500)
+        return {"notes": notes, "total": total}
 
     def summarize(self, actor, text: str) -> dict:
         """Résumé automatique : modèle local si dispo, sinon extractif étiqueté."""
@@ -1077,25 +1317,29 @@ class V3Service:
         content = (content or "")[:60000]
         summary = self.summarize(actor, content)["summary"] if content else ""
         deadline = detect_deadline(content) or detect_deadline(title)
-        iid = self.db.execute(
-            "INSERT INTO inbox_items(kind, title, content, summary,"
-            " extract_note, deadline, created_at, created_by)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (kind, title, content, summary, extract_note, deadline,
-             iso(utcnow()), actor.username))
-        self.db.audit("reception.depot", actor.id, actor.username,
-                      f"Dépôt boîte de réception ({kind}) : {title}"
-                      + (f", échéance détectée {deadline}" if deadline else ""), ip)
+        with self.db.transaction():
+            iid = self.db.execute(
+                "INSERT INTO inbox_items(kind, title, content, summary,"
+                " extract_note, deadline, created_at, created_by)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (kind, title, content, summary, extract_note, deadline,
+                 iso(utcnow()), actor.username))
+            self.db.audit("reception.depot", actor.id, actor.username,
+                          f"Dépôt boîte de réception ({kind}) : {title}"
+                          + (f", échéance détectée {deadline}"
+                             if deadline else ""), ip)
         if deadline:
             self._notify("Échéance détectée dans un dépôt",
                          f"{title} — {deadline}", "rappel", "/inbox")
         return iid
 
-    def inbox_state(self, actor) -> dict:
+    def inbox_state(self, actor, limit: int = 500, offset: int = 0) -> dict:
         self._require(actor, "inbox.view")
-        return {"items": [dict(r) for r in self.db.query(
+        items, total = self._paged_rows(
             "SELECT id, kind, title, summary, extract_note, deadline, status,"
-            " document_id, created_at FROM inbox_items ORDER BY id DESC")]}
+            " document_id, created_at FROM inbox_items ORDER BY id DESC",
+            (), limit, offset, default_limit=500)
+        return {"items": items, "total": total}
 
     def inbox_archive(self, actor, item_id, ip="") -> dict:
         self._require(actor, "inbox.manage")
@@ -1104,15 +1348,16 @@ class V3Service:
         if row is None:
             raise V3Error("Dépôt introuvable.")
         category = classify_document(row["title"], row["content"])
-        doc = self.empire.create_document(
-            actor, row["title"], category, "PROPOSÉ",
-            row["content"] or row["summary"], ip)
-        self.db.execute(
-            "UPDATE inbox_items SET status = 'Classé', document_id = ?"
-            " WHERE id = ?", (doc["id"], item_id))
-        self.db.audit("reception.classe", actor.id, actor.username,
-                      f"Dépôt classé en {category} : {row['title']}", ip)
-        return {"category": category, "document_id": doc["id"]}
+        with self.db.transaction():
+            doc = self.empire.create_document(
+                actor, row["title"], category, "PROPOSÉ",
+                row["content"] or row["summary"], ip)
+            self.db.execute(
+                "UPDATE inbox_items SET status = 'Classé', document_id = ?"
+                " WHERE id = ?", (doc["id"], item_id))
+            self.db.audit("reception.classe", actor.id, actor.username,
+                          f"Dépôt classé en {category} : {row['title']}", ip)
+            return {"category": category, "document_id": doc["id"]}
 
     def inbox_reminder(self, actor, item_id, ip="") -> int:
         self._require(actor, "inbox.manage")
@@ -1125,36 +1370,56 @@ class V3Service:
             row["deadline"] or "", "Haute", row["summary"], ip)
 
     def import_documents(self, actor, documents: list, ip="") -> dict:
-        """Import en masse : classement auto, dédoublonnage par hachage."""
+        """Import en masse : classement auto, dédoublonnage par hachage.
+
+        V5.5 : hachages existants préchargés (1 requête, plus de SELECT
+        par document), chaque document sous savepoint — un document en
+        échec est compté et annulé seul, le lot continue ; audit final
+        dans la même transaction que le lot.
+        """
         self._require(actor, "import.manage")
-        imported = duplicates = 0
+        imported = duplicates = errors = 0
         categories = {}
-        for item in documents[:500]:
-            title = _clean(item.get("title", ""), 200)
-            content = (item.get("content") or "")[:60000]
-            if not title and not content:
-                continue
-            title = title or _clean(content, 60) or "Document importé"
-            digest = hashlib.sha256(
-                (title + "\n" + content).encode()).hexdigest()
-            if self.db.query_one(
-                    "SELECT id FROM documents WHERE content_hash = ?"
-                    " AND deleted_at IS NULL", (digest,)):
-                duplicates += 1
-                continue
-            category = classify_document(title, content)
-            doc = self.empire.create_document(
-                actor, title, category, "PROPOSÉ", content, ip)
-            self.db.execute(
-                "UPDATE documents SET content_hash = ?, summary = ? WHERE id = ?",
-                (digest, extractive_summary(content), doc["id"]))
-            categories[category] = categories.get(category, 0) + 1
-            imported += 1
-        report = {"imported": imported, "duplicates": duplicates,
-                  "categories": categories}
-        self.db.audit("import.masse", actor.id, actor.username,
-                      f"Import en masse : {imported} importé(s), "
-                      f"{duplicates} doublon(s).", ip)
+        with self.db.transaction():
+            known_hashes = {r["content_hash"] for r in self.db.query(
+                "SELECT content_hash FROM documents"
+                " WHERE deleted_at IS NULL AND content_hash != ''")}
+            for item in documents[:500]:
+                if not isinstance(item, dict):
+                    errors += 1
+                    continue
+                title = _clean(item.get("title", ""), 200)
+                content = (item.get("content") or "")[:60000]
+                if not isinstance(content, str):
+                    content = str(content)
+                if not title and not content:
+                    continue
+                title = title or _clean(content, 60) or "Document importé"
+                digest = hashlib.sha256(
+                    (title + "\n" + content).encode()).hexdigest()
+                if digest in known_hashes:
+                    duplicates += 1
+                    continue
+                category = classify_document(title, content)
+                try:
+                    with self.db.transaction():
+                        doc = self.empire.create_document(
+                            actor, title, category, "PROPOSÉ", content, ip)
+                        self.db.execute(
+                            "UPDATE documents SET content_hash = ?,"
+                            " summary = ? WHERE id = ?",
+                            (digest, extractive_summary(content), doc["id"]))
+                except Exception:
+                    errors += 1
+                    continue
+                known_hashes.add(digest)
+                categories[category] = categories.get(category, 0) + 1
+                imported += 1
+            report = {"imported": imported, "duplicates": duplicates,
+                      "errors": errors, "categories": categories}
+            self.db.audit("import.masse", actor.id, actor.username,
+                          f"Import en masse : {imported} importé(s), "
+                          f"{duplicates} doublon(s), {errors} échec(s).", ip)
         return report
 
     def import_folder(self, actor, folder: str, ip="") -> dict:
@@ -1193,33 +1458,37 @@ class V3Service:
         if row is None:
             raise V3Error("Élément introuvable.")
         title = row["title"]
-        self.db.execute(
-            "INSERT INTO trash_items(kind, ref_id, title, payload, deleted_at,"
-            " deleted_by) VALUES (?, ?, ?, ?, ?, ?)",
-            (kind, ref_id, title,
-             json.dumps(dict(row), ensure_ascii=False, default=str),
-             iso(utcnow()), actor.username))
-        self.db.execute(f"UPDATE {table} SET deleted_at = ? WHERE id = ?",
-                        (iso(utcnow()), ref_id))
-        self._log_action(actor, f"{kind}.corbeille", title,
-                         {"undo": "restore_trash", "kind": kind, "id": ref_id})
-        self.db.audit("corbeille.depot", actor.id, actor.username,
-                      f"À la corbeille ({kind}) : {title}", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO trash_items(kind, ref_id, title, payload,"
+                " deleted_at, deleted_by) VALUES (?, ?, ?, ?, ?, ?)",
+                (kind, ref_id, title,
+                 json.dumps(dict(row), ensure_ascii=False, default=str),
+                 iso(utcnow()), actor.username))
+            self.db.execute(
+                f"UPDATE {table} SET deleted_at = ? WHERE id = ?",
+                (iso(utcnow()), ref_id))
+            self._log_action(actor, f"{kind}.corbeille", title,
+                             {"undo": "restore_trash", "kind": kind,
+                              "id": ref_id})
+            self.db.audit("corbeille.depot", actor.id, actor.username,
+                          f"À la corbeille ({kind}) : {title}", ip)
 
     def trash_document(self, actor, document_id, ip=""):
         self._require(actor, "trash.manage")
         self._trash(actor, "document", document_id, ip)
 
-    def trash_state(self, actor) -> dict:
+    def trash_state(self, actor, limit: int = 200, offset: int = 0) -> dict:
         self._require(actor, "trash.manage")
-        return {
-            "items": [dict(r) for r in self.db.query(
-                "SELECT * FROM trash_items WHERE restored_at IS NULL"
-                " ORDER BY id DESC")],
-            "versions": [dict(r) for r in self.db.query(
-                "SELECT id, document_id, title, created_at, created_by"
-                " FROM document_versions ORDER BY id DESC LIMIT 40")],
-        }
+        items, total = self._paged_rows(
+            "SELECT * FROM trash_items WHERE restored_at IS NULL"
+            " ORDER BY id DESC", (), limit, offset, default_limit=200)
+        versions, versions_total = self._paged_rows(
+            "SELECT id, document_id, title, created_at, created_by"
+            " FROM document_versions ORDER BY id DESC",
+            (), 40, 0, default_limit=40)
+        return {"items": items, "total": total, "versions": versions,
+                "versions_total": versions_total}
 
     def restore_trash(self, actor, trash_id, ip="") -> None:
         self._require(actor, "trash.manage")
@@ -1229,75 +1498,91 @@ class V3Service:
         if row is None:
             raise V3Error("Élément de corbeille introuvable.")
         table = self._TRASH_TABLES[row["kind"]]
-        self.db.execute(f"UPDATE {table} SET deleted_at = NULL WHERE id = ?",
-                        (row["ref_id"],))
-        self.db.execute("UPDATE trash_items SET restored_at = ? WHERE id = ?",
-                        (iso(utcnow()), trash_id))
-        self.db.audit("corbeille.restaure", actor.id, actor.username,
-                      f"Restauré depuis la corbeille : {row['title']}", ip)
+        with self.db.transaction():
+            self.db.execute(
+                f"UPDATE {table} SET deleted_at = NULL WHERE id = ?",
+                (row["ref_id"],))
+            self.db.execute(
+                "UPDATE trash_items SET restored_at = ? WHERE id = ?",
+                (iso(utcnow()), trash_id))
+            self.db.audit("corbeille.restaure", actor.id, actor.username,
+                          f"Restauré depuis la corbeille : {row['title']}", ip)
 
     def update_document_versioned(self, actor, document_id, title, category,
                                   status, content, ip=""):
         """Modifie un document en conservant la version précédente."""
         self._require(actor, "archives.manage")
-        current = self.empire.get_document(actor, document_id)
-        if current is None:
-            raise V3Error("Document introuvable.")
-        self.db.execute(
-            "INSERT INTO document_versions(document_id, title, content,"
-            " created_at, created_by) VALUES (?, ?, ?, ?, ?)",
-            (document_id, current["title"], current["content"],
-             iso(utcnow()), actor.username))
-        doc = self.empire.update_document(
-            actor, document_id, title, category, status, content, ip)
-        self.db.execute(
-            "UPDATE documents SET summary = ?, content_hash = ? WHERE id = ?",
-            (extractive_summary(content),
-             hashlib.sha256((title + "\n" + content).encode()).hexdigest(),
-             document_id))
-        return doc
+        with self.db.transaction():
+            current = self.empire.get_document(actor, document_id)
+            if current is None:
+                raise V3Error("Document introuvable.")
+            self.db.execute(
+                "INSERT INTO document_versions(document_id, title, content,"
+                " created_at, created_by) VALUES (?, ?, ?, ?, ?)",
+                (document_id, current["title"], current["content"],
+                 iso(utcnow()), actor.username))
+            doc = self.empire.update_document(
+                actor, document_id, title, category, status, content, ip)
+            self.db.execute(
+                "UPDATE documents SET summary = ?, content_hash = ?"
+                " WHERE id = ?",
+                (extractive_summary(content),
+                 hashlib.sha256(
+                     (title + "\n" + content).encode()).hexdigest(),
+                 document_id))
+            return doc
 
     def undo_last(self, actor, ip="") -> dict:
         self._require(actor, "trash.manage")
-        row = self.db.query_one(
-            "SELECT * FROM action_log WHERE undone_at IS NULL"
-            " ORDER BY id DESC LIMIT 1")
-        if row is None:
-            raise V3Error("Aucune action à annuler.")
-        inverse = json.loads(row["inverse"] or "{}")
-        kind = inverse.get("undo", "")
-        if kind == "delete_task":
-            self.db.execute("UPDATE tasks SET deleted_at = ? WHERE id = ?",
-                            (iso(utcnow()), inverse["id"]))
-        elif kind == "delete_note":
-            self.db.execute("UPDATE notes SET deleted_at = ? WHERE id = ?",
-                            (iso(utcnow()), inverse["id"]))
-        elif kind == "reopen_task":
+        with self.db.transaction():
+            row = self.db.query_one(
+                "SELECT * FROM action_log WHERE undone_at IS NULL"
+                " ORDER BY id DESC LIMIT 1")
+            if row is None:
+                raise V3Error("Aucune action à annuler.")
+            inverse = json.loads(row["inverse"] or "{}")
+            kind = inverse.get("undo", "")
+            if kind == "delete_task":
+                self.db.execute(
+                    "UPDATE tasks SET deleted_at = ? WHERE id = ?",
+                    (iso(utcnow()), inverse["id"]))
+            elif kind == "delete_note":
+                self.db.execute(
+                    "UPDATE notes SET deleted_at = ? WHERE id = ?",
+                    (iso(utcnow()), inverse["id"]))
+            elif kind == "reopen_task":
+                self.db.execute(
+                    "UPDATE tasks SET status = 'À faire' WHERE id = ?",
+                    (inverse["id"],))
+            elif kind == "restore_trash":
+                table = self._TRASH_TABLES[inverse["kind"]]
+                self.db.execute(
+                    f"UPDATE {table} SET deleted_at = NULL WHERE id = ?",
+                    (inverse["id"],))
+            else:
+                raise V3Error(
+                    "Cette action ne peut pas être annulée automatiquement.")
             self.db.execute(
-                "UPDATE tasks SET status = 'À faire' WHERE id = ?",
-                (inverse["id"],))
-        elif kind == "restore_trash":
-            table = self._TRASH_TABLES[inverse["kind"]]
-            self.db.execute(f"UPDATE {table} SET deleted_at = NULL WHERE id = ?",
-                            (inverse["id"],))
-        else:
-            raise V3Error("Cette action ne peut pas être annulée automatiquement.")
-        self.db.execute("UPDATE action_log SET undone_at = ? WHERE id = ?",
-                        (iso(utcnow()), row["id"]))
-        self.db.audit("action.annulee", actor.id, actor.username,
-                      f"Action annulée : {row['title']}", ip)
-        return {"undone": row["title"]}
+                "UPDATE action_log SET undone_at = ? WHERE id = ?",
+                (iso(utcnow()), row["id"]))
+            self.db.audit("action.annulee", actor.id, actor.username,
+                          f"Action annulée : {row['title']}", ip)
+            return {"undone": row["title"]}
 
     # =====================================================================
     # E. EMPIRE GOUVERNÉ
     # =====================================================================
-    def territories_state(self, actor) -> dict:
+    def territories_state(self, actor, limit: int = 500,
+                          offset: int = 0) -> dict:
         self._require(actor, "territories.view")
-        territories = [dict(r) for r in self.db.query(
-            "SELECT * FROM territories ORDER BY kind, name")]
-        capital = next((t["name"] for t in territories
-                        if t["kind"] == "Capitale"), "Capitale — à définir")
-        return {"territories": territories, "capital": capital}
+        territories, total = self._paged_rows(
+            "SELECT * FROM territories ORDER BY kind, name",
+            (), limit, offset, default_limit=500)
+        row = self.db.query_one(
+            "SELECT name FROM territories WHERE kind = 'Capitale'"
+            " ORDER BY id LIMIT 1")
+        return {"territories": territories, "total": total,
+                "capital": row["name"] if row else "Capitale — à définir"}
 
     def create_territory(self, actor, name, kind, governor="", status="À définir",
                          alert="", notes="", ip="") -> int:
@@ -1306,35 +1591,43 @@ class V3Service:
         if not name:
             raise V3Error("Nom du territoire requis.")
         now = iso(utcnow())
-        tid = self.db.execute(
-            "INSERT INTO territories(name, kind, governor, status, alert, notes,"
-            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (name, _clean(kind, 60) or "Gouvernement national",
-             _clean(governor, 160), _clean(status, 60) or "À définir",
-             _clean(alert, 200), _clean(notes, 2000), now, now))
-        self.db.audit("territoire.cree", actor.id, actor.username,
-                      f"Territoire : {name} ({kind})", ip)
-        return tid
+        with self.db.transaction():
+            tid = self.db.execute(
+                "INSERT INTO territories(name, kind, governor, status, alert,"
+                " notes, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (name, _clean(kind, 60) or "Gouvernement national",
+                 _clean(governor, 160), _clean(status, 60) or "À définir",
+                 _clean(alert, 200), _clean(notes, 2000), now, now))
+            self.db.audit("territoire.cree", actor.id, actor.username,
+                          f"Territoire : {name} ({kind})", ip)
+            return tid
 
     def delete_territory(self, actor, territory_id, ip="") -> None:
         self._require(actor, "territories.manage")
-        self.db.execute("DELETE FROM territories WHERE id = ?", (territory_id,))
-        self.db.audit("territoire.supprime", actor.id, actor.username,
-                      f"Territoire {territory_id} retiré.", ip)
+        with self.db.transaction():
+            self.db.execute("DELETE FROM territories WHERE id = ?",
+                            (territory_id,))
+            self.db.audit("territoire.supprime", actor.id, actor.username,
+                          f"Territoire {territory_id} retiré.", ip)
 
-    def economy_state(self, actor) -> dict:
+    def economy_state(self, actor, limit: int = 40, offset: int = 0) -> dict:
         self._require(actor, "economy.view")
-        accounts = []
-        for r in self.db.query("SELECT * FROM economy_accounts ORDER BY id"):
-            bal = self.db.query_one(
-                "SELECT COALESCE(SUM(amount), 0) AS n FROM economy_entries"
-                " WHERE account_id = ?", (r["id"],))["n"]
-            accounts.append({**dict(r), "balance": round(float(bal), 2)})
-        entries = [dict(r) for r in self.db.query(
+        # Soldes en une requête LEFT JOIN/GROUP BY (avant : 1 SUM par
+        # compte, N+1 avec connexion par requête).
+        accounts = [{**dict(r),
+                     "balance": round(float(r["balance"] or 0), 2)}
+                    for r in self.db.query(
+                        "SELECT a.*, COALESCE(SUM(e.amount), 0) AS balance"
+                        " FROM economy_accounts a"
+                        " LEFT JOIN economy_entries e ON e.account_id = a.id"
+                        " GROUP BY a.id ORDER BY a.id")]
+        entries, entries_total = self._paged_rows(
             "SELECT e.*, a.name AS account FROM economy_entries e"
             " JOIN economy_accounts a ON a.id = e.account_id"
-            " ORDER BY e.id DESC LIMIT 40")]
+            " ORDER BY e.id DESC", (), limit, offset, default_limit=40)
         return {"accounts": accounts, "entries": entries,
+                "entries_total": entries_total,
                 "total": round(sum(a["balance"] for a in accounts), 2),
                 "chart": [{"label": a["name"], "value": a["balance"]}
                           for a in accounts]}
@@ -1345,14 +1638,18 @@ class V3Service:
         if not name:
             raise V3Error("Nom de compte requis.")
         try:
-            aid = self.db.execute(
-                "INSERT INTO economy_accounts(name, kind, created_at)"
-                " VALUES (?, ?, ?)", (name, _clean(kind, 60), iso(utcnow())))
+            with self.db.transaction():
+                aid = self.db.execute(
+                    "INSERT INTO economy_accounts(name, kind, created_at)"
+                    " VALUES (?, ?, ?)",
+                    (name, _clean(kind, 60), iso(utcnow())))
+                self.db.audit("economie.compte", actor.id, actor.username,
+                              f"Compte économie : {name}", ip)
+                return aid
+        except V3Error:
+            raise
         except Exception as exc:
             raise V3Error("Un compte de ce nom existe déjà.") from exc
-        self.db.audit("economie.compte", actor.id, actor.username,
-                      f"Compte économie : {name}", ip)
-        return aid
 
     def economy_entry(self, actor, account_id, label, amount, ip="") -> int:
         self._require(actor, "economy.manage")
@@ -1363,21 +1660,27 @@ class V3Service:
         label = _clean(label, 200)
         if not label:
             raise V3Error("Libellé d'écriture requis.")
-        eid = self.db.execute(
-            "INSERT INTO economy_entries(account_id, label, amount, created_at,"
-            " created_by) VALUES (?, ?, ?, ?, ?)",
-            (int(account_id), label, value, iso(utcnow()), actor.username))
-        self.db.audit("economie.ecriture", actor.id, actor.username,
-                      f"Écriture économie : {label} ({value:+.2f})", ip)
-        return eid
+        with self.db.transaction():
+            eid = self.db.execute(
+                "INSERT INTO economy_entries(account_id, label, amount,"
+                " created_at, created_by) VALUES (?, ?, ?, ?, ?)",
+                (int(account_id), label, value, iso(utcnow()),
+                 actor.username))
+            self.db.audit("economie.ecriture", actor.id, actor.username,
+                          f"Écriture économie : {label} ({value:+.2f})", ip)
+            return eid
 
-    def units_state(self, actor) -> dict:
+    def units_state(self, actor, limit: int = 200, offset: int = 0) -> dict:
         self._require(actor, "units.view")
-        return {"units": [dict(r) for r in self.db.query(
-                    "SELECT * FROM units ORDER BY id")],
-                "orders": [dict(r) for r in self.db.query(
-                    "SELECT o.*, u.name AS unit FROM unit_orders o"
-                    " JOIN units u ON u.id = o.unit_id ORDER BY o.id DESC")]}
+        units, units_total = self._paged_rows(
+            "SELECT * FROM units ORDER BY id", (), 500, 0,
+            default_limit=500)
+        orders, orders_total = self._paged_rows(
+            "SELECT o.*, u.name AS unit FROM unit_orders o"
+            " JOIN units u ON u.id = o.unit_id ORDER BY o.id DESC",
+            (), limit, offset, default_limit=200)
+        return {"units": units, "units_total": units_total,
+                "orders": orders, "orders_total": orders_total}
 
     def create_unit(self, actor, name, commander="", effectif=0, ip="") -> int:
         self._require(actor, "units.manage")
@@ -1385,38 +1688,45 @@ class V3Service:
         if not name:
             raise V3Error("Nom d'unité requis.")
         now = iso(utcnow())
-        uid = self.db.execute(
-            "INSERT INTO units(name, commander, effectif, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (name, _clean(commander, 160), max(0, int(effectif or 0)), now, now))
-        self.db.audit("unite.creee", actor.id, actor.username,
-                      f"Unité impériale : {name}", ip)
-        return uid
+        with self.db.transaction():
+            uid = self.db.execute(
+                "INSERT INTO units(name, commander, effectif, created_at,"
+                " updated_at) VALUES (?, ?, ?, ?, ?)",
+                (name, _clean(commander, 160), max(0, int(effectif or 0)),
+                 now, now))
+            self.db.audit("unite.creee", actor.id, actor.username,
+                          f"Unité impériale : {name}", ip)
+            return uid
 
     def unit_order(self, actor, unit_id, title, ip="") -> int:
         self._require(actor, "units.manage")
         title = _clean(title, 300)
         if not title:
             raise V3Error("Ordre de mission requis.")
-        oid = self.db.execute(
-            "INSERT INTO unit_orders(unit_id, title, created_at) VALUES (?, ?, ?)",
-            (int(unit_id), title, iso(utcnow())))
-        self.db.audit("unite.ordre", actor.id, actor.username,
-                      f"Ordre de mission (unité {unit_id}) : {title}", ip)
-        return oid
+        with self.db.transaction():
+            oid = self.db.execute(
+                "INSERT INTO unit_orders(unit_id, title, created_at)"
+                " VALUES (?, ?, ?)", (int(unit_id), title, iso(utcnow())))
+            self.db.audit("unite.ordre", actor.id, actor.username,
+                          f"Ordre de mission (unité {unit_id}) : {title}", ip)
+            return oid
 
     def complete_order(self, actor, order_id, ip="") -> None:
         self._require(actor, "units.manage")
-        self.db.execute(
-            "UPDATE unit_orders SET status = 'Terminée', completed_at = ?"
-            " WHERE id = ?", (iso(utcnow()), order_id))
-        self.db.audit("unite.ordre_termine", actor.id, actor.username,
-                      f"Ordre {order_id} terminé.", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "UPDATE unit_orders SET status = 'Terminée',"
+                " completed_at = ? WHERE id = ?",
+                (iso(utcnow()), order_id))
+            self.db.audit("unite.ordre_termine", actor.id, actor.username,
+                          f"Ordre {order_id} terminé.", ip)
 
-    def intel_state(self, actor) -> dict:
+    def intel_state(self, actor, limit: int = 200, offset: int = 0) -> dict:
         self._require(actor, "intel.view")
-        return {"dossiers": [dict(r) for r in self.db.query(
-            "SELECT * FROM intel_dossiers ORDER BY updated_at DESC")]}
+        dossiers, total = self._paged_rows(
+            "SELECT * FROM intel_dossiers ORDER BY updated_at DESC",
+            (), limit, offset, default_limit=200)
+        return {"dossiers": dossiers, "total": total}
 
     def intel_upsert(self, actor, subject, threat="À évaluer", summary="",
                      evidence="", status="À VÉRIFIER", ip="") -> int:
@@ -1425,46 +1735,56 @@ class V3Service:
         if not subject:
             raise V3Error("Sujet du dossier requis.")
         now = iso(utcnow())
-        existing = self.db.query_one(
-            "SELECT id FROM intel_dossiers WHERE subject = ? COLLATE NOCASE",
-            (subject,))
-        if existing:
-            self.db.execute(
-                "UPDATE intel_dossiers SET threat = ?, status = ?, summary = ?,"
-                " evidence = ?, updated_at = ? WHERE id = ?",
-                (_clean(threat, 60), _clean(status, 40), _clean(summary, 6000),
-                 _clean(evidence, 6000), now, existing["id"]))
-            did = existing["id"]
-        else:
-            did = self.db.execute(
-                "INSERT INTO intel_dossiers(subject, threat, status, summary,"
-                " evidence, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (subject, _clean(threat, 60), _clean(status, 40),
-                 _clean(summary, 6000), _clean(evidence, 6000), now, now))
-        self.db.audit("renseignement.dossier", actor.id, actor.username,
-                      f"Dossier de renseignement : {subject} [{status}]", ip)
-        return did
+        with self.db.transaction():
+            existing = self.db.query_one(
+                "SELECT id FROM intel_dossiers"
+                " WHERE subject = ? COLLATE NOCASE", (subject,))
+            if existing:
+                self.db.execute(
+                    "UPDATE intel_dossiers SET threat = ?, status = ?,"
+                    " summary = ?, evidence = ?, updated_at = ? WHERE id = ?",
+                    (_clean(threat, 60), _clean(status, 40),
+                     _clean(summary, 6000), _clean(evidence, 6000), now,
+                     existing["id"]))
+                did = existing["id"]
+            else:
+                did = self.db.execute(
+                    "INSERT INTO intel_dossiers(subject, threat, status,"
+                    " summary, evidence, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (subject, _clean(threat, 60), _clean(status, 40),
+                     _clean(summary, 6000), _clean(evidence, 6000), now, now))
+            self.db.audit("renseignement.dossier", actor.id, actor.username,
+                          f"Dossier de renseignement : {subject} [{status}]",
+                          ip)
+            return did
 
-    def constitution_state(self, actor) -> dict:
+    def constitution_state(self, actor, limit: int = 100,
+                           offset: int = 0) -> dict:
         self._require(actor, "constitution.view")
+        amendments, amendments_total = self._paged_rows(
+            "SELECT * FROM amendments ORDER BY id DESC",
+            (), limit, offset, default_limit=100)
         return {"articles": [dict(r) for r in self.db.query(
                     "SELECT * FROM constitution_articles ORDER BY number")],
-                "amendments": [dict(r) for r in self.db.query(
-                    "SELECT * FROM amendments ORDER BY id DESC")]}
+                "amendments": amendments,
+                "amendments_total": amendments_total}
 
     def propose_amendment(self, actor, article, title, body, ip="") -> int:
         self._require(actor, "constitution.manage")
         title = _clean(title, 200)
         if not title or not (1 <= int(article) <= 22):
             raise V3Error("Amendement : article 1-22 et titre requis.")
-        aid = self.db.execute(
-            "INSERT INTO amendments(article, title, body, created_at, created_by)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (int(article), title, _clean(body, 8000), iso(utcnow()),
-             actor.username))
-        self.db.audit("constitution.amendement_propose", actor.id,
-                      actor.username, f"Amendement art. {article} : {title}", ip)
-        return aid
+        with self.db.transaction():
+            aid = self.db.execute(
+                "INSERT INTO amendments(article, title, body, created_at,"
+                " created_by) VALUES (?, ?, ?, ?, ?)",
+                (int(article), title, _clean(body, 8000), iso(utcnow()),
+                 actor.username))
+            self.db.audit("constitution.amendement_propose", actor.id,
+                          actor.username,
+                          f"Amendement art. {article} : {title}", ip)
+            return aid
 
     def decide_amendment(self, actor, amendment_id, adopt: bool, ip="") -> None:
         self._require(actor, "constitution.manage")
@@ -1474,21 +1794,24 @@ class V3Service:
         if row is None:
             raise V3Error("Amendement introuvable ou déjà tranché.")
         status = "VALIDÉ" if adopt else "Rejeté"
-        self.db.execute(
-            "UPDATE amendments SET status = ?, decided_at = ? WHERE id = ?",
-            (status, iso(utcnow()), amendment_id))
-        if adopt:
+        with self.db.transaction():
             self.db.execute(
-                "UPDATE constitution_articles SET body = body || ?,"
-                " status = 'VALIDÉ', updated_at = ? WHERE number = ?",
-                (f"\n\nAmendement validé ({row['title']}) : {row['body']}",
-                 iso(utcnow()), row["article"]))
-            self.empire.create_decision(
-                actor, f"Amendement constitutionnel — art. {row['article']}",
-                date.today().isoformat(), row["body"], "VALIDÉ",
-                "Constitution vivante", ip)
-        self.db.audit("constitution.amendement", actor.id, actor.username,
-                      f"Amendement art. {row['article']} : {status}.", ip)
+                "UPDATE amendments SET status = ?, decided_at = ?"
+                " WHERE id = ?",
+                (status, iso(utcnow()), amendment_id))
+            if adopt:
+                self.db.execute(
+                    "UPDATE constitution_articles SET body = body || ?,"
+                    " status = 'VALIDÉ', updated_at = ? WHERE number = ?",
+                    (f"\n\nAmendement validé ({row['title']}) : {row['body']}",
+                     iso(utcnow()), row["article"]))
+                self.empire.create_decision(
+                    actor,
+                    f"Amendement constitutionnel — art. {row['article']}",
+                    date.today().isoformat(), row["body"], "VALIDÉ",
+                    "Constitution vivante", ip)
+            self.db.audit("constitution.amendement", actor.id, actor.username,
+                          f"Amendement art. {row['article']} : {status}.", ip)
 
     # -- simulation étiquetée ---------------------------------------------------
     _SIM_EVENTS = (
@@ -1508,10 +1831,13 @@ class V3Service:
          "droits des citoyens."),
     )
 
-    def simulation_state(self, actor, crisis=None) -> dict:
+    def simulation_state(self, actor, crisis=None, limit: int = 20,
+                         offset: int = 0) -> dict:
         self._require(actor, "simulation.view")
-        return {"events": [dict(r) for r in self.db.query(
-                    "SELECT * FROM sim_events ORDER BY id DESC LIMIT 20")],
+        events, events_total = self._paged_rows(
+            "SELECT * FROM sim_events ORDER BY id DESC",
+            (), limit, offset, default_limit=20)
+        return {"events": events, "events_total": events_total,
                 "citizens": [dict(r) for r in self.db.query(
                     "SELECT * FROM sim_citizens ORDER BY id")],
                 "crisis": crisis}
@@ -1520,12 +1846,13 @@ class V3Service:
         self._require(actor, "simulation.manage")
         count = self.db.query_one("SELECT COUNT(*) AS n FROM sim_events")["n"]
         title, body = self._SIM_EVENTS[count % len(self._SIM_EVENTS)]
-        eid = self.db.execute(
-            "INSERT INTO sim_events(title, body, created_at) VALUES (?, ?, ?)",
-            (title, body, iso(utcnow())))
-        self.db.audit("simulation.evenement", actor.id, actor.username,
-                      f"SIMULATION — événement : {title}", ip)
-        return eid
+        with self.db.transaction():
+            eid = self.db.execute(
+                "INSERT INTO sim_events(title, body, created_at)"
+                " VALUES (?, ?, ?)", (title, body, iso(utcnow())))
+            self.db.audit("simulation.evenement", actor.id, actor.username,
+                          f"SIMULATION — événement : {title}", ip)
+            return eid
 
     def simulation_decide(self, actor, event_id, decision, ip="") -> None:
         self._require(actor, "simulation.manage")
@@ -1536,16 +1863,17 @@ class V3Service:
             "SELECT * FROM sim_events WHERE id = ?", (event_id,))
         if row is None:
             raise V3Error("Événement de simulation introuvable.")
-        self.db.execute(
-            "UPDATE sim_events SET status = 'Tranché', decision = ? WHERE id = ?",
-            (decision, event_id))
-        for citizen in self.db.query("SELECT * FROM sim_citizens"):
+        with self.db.transaction():
             self.db.execute(
-                "UPDATE sim_citizens SET reaction = ? WHERE id = ?",
-                (f"SIMULATION — {citizen['name']} prend acte : « {decision[:140]} »",
-                 citizen["id"]))
-        self.db.audit("simulation.decision", actor.id, actor.username,
-                      f"SIMULATION — « {row['title']} » tranché.", ip)
+                "UPDATE sim_events SET status = 'Tranché', decision = ?"
+                " WHERE id = ?", (decision, event_id))
+            # Réactions en un seul UPDATE (avant : un par citoyen).
+            self.db.execute(
+                "UPDATE sim_citizens SET reaction ="
+                " 'SIMULATION — ' || name || ' prend acte : « ' || ? || ' »'",
+                (decision[:140],))
+            self.db.audit("simulation.decision", actor.id, actor.username,
+                          f"SIMULATION — « {row['title']} » tranché.", ip)
 
     def crisis_simulation(self, actor, scenario: str) -> dict:
         """Conséquences calculées sur les données réelles, étiquetées SIMULATION."""
@@ -1615,9 +1943,11 @@ class V3Service:
                    "updated_at": iso(utcnow()),
                    "source": "Saisie manuelle impériale (aucune source "
                              "météo externe branchée : rien n'est inventé)."}
-        self.set_setting(actor, "weather_manual", json.dumps(payload))
-        self.db.audit("meteo.saisie", actor.id, actor.username,
-                      f"Ciel de la capitale saisi manuellement : {condition}", ip)
+        with self.db.transaction():
+            self.set_setting(actor, "weather_manual", json.dumps(payload))
+            self.db.audit("meteo.saisie", actor.id, actor.username,
+                          f"Ciel de la capitale saisi manuellement : {condition}",
+                          ip)
 
     # =====================================================================
     # F. MACHINE ET ACCÈS — diagnostic, sauvegardes, mise à jour, NOVA
@@ -1682,12 +2012,24 @@ class V3Service:
             "remedy": ("Rien à faire." if probe.get("model_present") else
                        "Installez-le depuis cette page (ex. qwen2.5:7b) ou "
                        "corrigez le nom dans Paramètres.")})
+        integrity = self.db.verify_integrity(quick=True)
+        failed = [c["name"] for c in integrity["checks"] if not c["ok"]]
         items.append({
             "name": "Base de données",
-            "status": "OK",
-            "detail": f"Schéma v{self.db.schema_version()}, "
-                      f"{self.db.size_bytes() // 1024} Kio, {self.db.path}",
-            "remedy": "Sauvegarde automatique quotidienne active (rétention 30)."})
+            "status": "OK" if integrity["ok"] else "À vérifier",
+            "detail": f"Schéma v{integrity['schema_version']}, "
+                      f"{integrity['db_bytes'] // 1024} Kio, {self.db.path} ; "
+                      f"tables {integrity['tables']['present']}/"
+                      f"{integrity['tables']['expected']}, mémoire "
+                      f"{integrity['memory_index']['entries']} entrée(s) "
+                      f"({'FTS5' if integrity['memory_index']['fts'] else 'LIKE borné'})"
+                      + (f" ; contrôles en échec : {', '.join(failed)}."
+                         if failed else " ; intégrité vérifiée."),
+            "remedy": ("Sauvegarde automatique quotidienne active"
+                       " (rétention 30)." if integrity["ok"] else
+                       "Réparation sûre guidée disponible"
+                       " (verify_integrity repair=True) ; en cas de"
+                       " corruption, restaurez une sauvegarde vérifiée.")})
         folder = self.bridge_folder()
         items.append({
             "name": "Pont Impérial",
@@ -1719,13 +2061,14 @@ class V3Service:
         name = f"imperium-{kind}-{stamp}.db"
         target = self._backup_dir() / name
         target.write_bytes(self.db.export_bytes())
-        self.db.execute(
-            "INSERT INTO backups_log(name, size, kind, created_at)"
-            " VALUES (?, ?, ?, ?)",
-            (name, target.stat().st_size, kind, iso(utcnow())))
         self._prune_backups()
-        self.db.audit("sauvegarde.creee", actor.id, actor.username,
-                      f"Sauvegarde {kind} : {name}", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO backups_log(name, size, kind, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (name, target.stat().st_size, kind, iso(utcnow())))
+            self.db.audit("sauvegarde.creee", actor.id, actor.username,
+                          f"Sauvegarde {kind} : {name}", ip)
         return {"name": name, "size": target.stat().st_size}
 
     def _prune_backups(self, keep=30) -> None:
@@ -1748,10 +2091,13 @@ class V3Service:
         self.set_setting(actor, "last_auto_backup", today)
         return result
 
-    def backups_state(self, actor) -> list[dict]:
+    def backups_state(self, actor, limit: int = 30,
+                      offset: int = 0) -> list[dict]:
         self._require(actor, "system30.manage")
+        limit, offset = self._page(limit, offset, default_limit=30)
         return [dict(r) for r in self.db.query(
-            "SELECT * FROM backups_log ORDER BY id DESC LIMIT 30")]
+            "SELECT * FROM backups_log ORDER BY id DESC LIMIT ? OFFSET ?",
+            (limit, offset))]
 
     def restore_backup(self, actor, name, confirm, ip="") -> dict:
         """Restauration guidée : copie de sécurité d'abord, jamais à chaud
@@ -1839,14 +2185,98 @@ class V3Service:
                               "ou dépôt privé sans accès depuis cette "
                               "machine. Aucune modification effectuée."}
 
-    def update_apply(self, actor, confirm, zip_bytes=None, ip="") -> dict:
-        """Mise à jour en un clic, prudente : sauvegarde, vérification du
-        ZIP, extraction en zone tampon, copie du code (jamais data/),
-        redémarrage manuel documenté. Tout échec laisse l'installation
-        intacte."""
+    # -- clé locale de signature des mises à jour (V5.5) ----------------------
+    UPDATE_KEY_FILENAME = "cle-signature-mise-a-jour.key"
+
+    def update_key_path(self) -> Path:
+        """Clé locale dans data/ (jamais copiée par une mise à jour,
+        jamais affichée : seul son key_id public circule)."""
+        return self.project_root / "data" / self.UPDATE_KEY_FILENAME
+
+    def update_signing_state(self, actor) -> dict:
+        """État public de la signature : présence + key_id, aucun secret."""
+        self._require(actor, "system30.manage")
+        path = self.update_key_path()
+        state = {"key_present": path.is_file(), "key_id": "",
+                 "key_location": f"data/{self.UPDATE_KEY_FILENAME}",
+                 "policy_default": "permissive", "warning": ""}
+        if state["key_present"]:
+            try:
+                state["key_id"] = key_id_of(load_update_key(path))
+            except HardeningError:
+                state["warning"] = (
+                    "Clé locale présente mais illisible ou trop courte : "
+                    "les manifestes signés seront refusés tant qu'elle "
+                    "n'est pas réparée (ne la remplacez pas à la légère : "
+                    "les anciens paquets deviendraient invérifiables).")
+        return state
+
+    def generate_update_signing_key(self, actor, ip="",
+                                    force: bool = False) -> dict:
+        """Génère la clé locale (0600) ; ne retourne que le key_id public.
+
+        Refuse d'écraser une clé existante sans force explicite."""
+        self._require(actor, "system30.manage")
+        path = self.update_key_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            result = generate_update_key(path, force=force)
+        except HardeningError as exc:
+            raise V3Error(str(exc)) from exc
+        self.db.audit("systeme.cle_signature_generee", actor.id,
+                      actor.username,
+                      f"Clé locale de signature de mise à jour générée "
+                      f"(key_id {result['key_id']}). Clé non journalisée.",
+                      ip)
+        return {"key_id": result["key_id"],
+                "key_location": f"data/{self.UPDATE_KEY_FILENAME}",
+                "note": "Clé générée localement et jamais affichée : seul "
+                        "cet identifiant public (key_id) est visible. "
+                        "Conservez le fichier dans data/, ne le partagez "
+                        "pas et ne l'envoyez jamais avec un ZIP."}
+
+    def install_guide_state(self, actor) -> dict:
+        """Données de l'assistant d'installation guidé (lecture seule)."""
+        self._require(actor, "system30.manage")
+        return {"version": __version__,
+                "signing": self.update_signing_state(actor),
+                "model_recommended": "qwen2.5:7b",
+                "ollama_url": "http://127.0.0.1:11434",
+                "local_url": "http://127.0.0.1:8787",
+                "https_url": "https://127.0.0.1:8787"}
+
+    def update_apply(self, actor, confirm, zip_bytes=None, ip="",
+                     manifest=None, signing_key=None,
+                     policy: str = "permissive") -> dict:
+        """Mise à jour en un clic, prudente : inspection ZIP bornée et
+        vérification de signature AVANT extraction, sauvegarde, extraction
+        en zone tampon, copie du code (jamais data/), redémarrage manuel
+        documenté. Tout échec laisse l'installation intacte.
+
+        Signature (V5.5, compatibilité ascendante totale) :
+        - ``policy='permissive'`` (défaut) : un ZIP non signé — le cas du
+          ZIP GitHub — est accepté avec avertissement explicite journalisé.
+        - ``policy='strict'`` : paquet non signé = refus.
+        - Manifeste fourni (dict ou JSON) : signature HMAC et empreinte
+          SHA-256 toujours vérifiées, quelle que soit la politique ;
+          signature invalide ou empreinte divergente = refus toujours.
+          La clé vient de ``signing_key`` ou, à défaut, de la clé locale
+          data/ ; manifeste sans clé disponible = refus (jamais de repli
+          permissif silencieux).
+        """
         self._require(actor, "system30.manage")
         if confirm not in ("METTRE À JOUR", "CONFIRMER"):
             raise V3Error("Confirmation renforcée requise : tapez CONFIRMER.")
+        if policy not in ("permissive", "strict"):
+            raise V3Error("Politique de signature inconnue "
+                          "(permissive ou strict) : installation inchangée.")
+        if isinstance(manifest, str) and not manifest.strip():
+            manifest = None
+        if isinstance(manifest, (bytes, bytearray)) \
+                and not bytes(manifest).strip():
+            manifest = None
+        if isinstance(signing_key, str) and not signing_key.strip():
+            signing_key = None
         if zip_bytes is None:
             url = (f"https://github.com/{self.UPDATE_REPO}/archive/refs/"
                    "heads/main.zip")
@@ -1860,6 +2290,45 @@ class V3Service:
                     "Téléchargement impossible (GitHub injoignable ou dépôt "
                     "privé) : installation inchangée. Téléchargez le ZIP "
                     "manuellement depuis GitHub si besoin.") from exc
+        if not isinstance(zip_bytes, (bytes, bytearray)) or not zip_bytes:
+            raise V3Error("Archive de mise à jour vide ou illisible : "
+                          "installation inchangée.")
+        zip_bytes = bytes(zip_bytes)
+        if len(zip_bytes) > 50 * 1024 * 1024:
+            raise V3Error("Archive trop volumineuse : installation inchangée.")
+        # Inspection bornée + signature, AVANT toute extraction (V5.5).
+        # Aucun secret n'est journalisé : ni clé, ni contenu du manifeste.
+        effective_key = signing_key
+        try:
+            inspection = inspect_zip_package(
+                zip_bytes, max_entries=10000,
+                max_total_bytes=200 * 1024 * 1024,
+                max_file_bytes=20 * 1024 * 1024)
+            if manifest is not None and effective_key is None:
+                key_path = self.update_key_path()
+                if not key_path.is_file():
+                    raise HardeningError(
+                        "Manifeste fourni mais aucune clé locale de "
+                        "signature : vérification impossible, installation "
+                        "refusée. Générez la clé locale depuis Diagnostic "
+                        "et machine, ou retirez le manifeste (politique "
+                        "permissive, paquet alors non signé).")
+                effective_key = load_update_key(key_path)
+            verification = verify_update_package(
+                zip_bytes, manifest, effective_key, policy=policy)
+        except HardeningError as exc:
+            self.db.audit(
+                "systeme.mise_a_jour_refusee", actor.id, actor.username,
+                f"Mise à jour refusée avant extraction (politique "
+                f"{policy}, manifeste {'fourni' if manifest is not None else 'absent'})"
+                f" : {exc}", ip)
+            raise V3Error(f"{exc} Installation inchangée.") from exc
+        signed = bool(verification.get("signed"))
+        warnings = list(verification.get("warnings") or [])
+        signature_status = ("signé, signature et empreinte vérifiées"
+                            if signed else
+                            "NON SIGNÉ, accepté en politique permissive "
+                            "avec avertissement (origine non prouvée)")
         try:
             archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
             names = archive.namelist()
@@ -1872,14 +2341,6 @@ class V3Service:
         if root is None:
             raise V3Error("Archive inattendue (src/imperium_os absent) : "
                           "installation inchangée.")
-        # Bornes anti zip-bomb (V5) et périmètre strict.
-        if len(zip_bytes) > 50 * 1024 * 1024:
-            raise V3Error("Archive trop volumineuse : installation inchangée.")
-        total = sum(i.file_size for i in archive.infolist())
-        if total > 200 * 1024 * 1024 or any(
-                i.file_size > 20 * 1024 * 1024 for i in archive.infolist()):
-            raise V3Error("Archive décompressée trop volumineuse : "
-                          "installation inchangée.")
         allowed_prefixes = ("src/", "docs/", "tests/", "architecture/",
                             "notes/")
         allowed_files = {"README.md", "ROADMAP.md", "CADRAGE.md",
@@ -1887,6 +2348,8 @@ class V3Service:
                          "INSTALLER.bat", "install.ps1"}
         planned = []
         for name in names:
+            if not name.startswith(root + "/"):
+                continue
             rel = name[len(root) + 1:]
             if not rel or name.endswith("/"):
                 continue
@@ -1909,12 +2372,21 @@ class V3Service:
         staging.mkdir(parents=True)
         root_resolved = self.project_root.resolve()
         # 1) Extraction complète en zone tampon, vérifiée.
-        for name, rel in planned:
-            staged = (staging / rel).resolve()
-            if not staged.is_relative_to(staging.resolve()):
-                raise V3Error("Archive suspecte : installation inchangée.")
-            staged.parent.mkdir(parents=True, exist_ok=True)
-            staged.write_bytes(archive.read(name))
+        try:
+            for name, rel in planned:
+                staged = (staging / rel).resolve()
+                if not staged.is_relative_to(staging.resolve()):
+                    raise V3Error("Archive suspecte : installation inchangée.")
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                staged.write_bytes(archive.read(name))
+        except V3Error:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        except Exception as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise V3Error(
+                "Archive illisible à l'extraction (CRC ou compression) : "
+                "installation inchangée.") from exc
         # 2) Bascule vers l'installation (data/ jamais touché).
         copied = 0
         for name, rel in planned:
@@ -1925,13 +2397,43 @@ class V3Service:
             shutil.copyfile(staging / rel, target)
             copied += 1
         shutil.rmtree(staging, ignore_errors=True)
-        self.db.audit("systeme.mise_a_jour", actor.id, actor.username,
-                      f"Mise à jour appliquée : {copied} fichier(s), sauvegarde "
-                      f"{safety['name']}. Redémarrage requis.", ip)
-        return {"files": copied, "backup": safety["name"],
-                "note": "Redémarrez IMPERIUM OS (fermez la fenêtre noire, "
-                        "relancez le lanceur) pour charger la nouvelle version. "
-                        "Votre base et vos données sont intactes."}
+        key_id = ""
+        if signed and effective_key is not None:
+            try:
+                key_id = key_id_of(effective_key)
+            except HardeningError:
+                key_id = ""
+        self.db.audit(
+            "systeme.mise_a_jour", actor.id, actor.username,
+            f"Mise à jour appliquée : {copied} fichier(s), sauvegarde "
+            f"{safety['name']}. Paquet {signature_status} "
+            f"(politique {policy}"
+            + (f", version du manifeste {verification.get('version')}"
+               if verification.get("version") else "")
+            + (f", key_id {key_id}" if key_id else "")
+            + f", empreinte SHA-256 {verification.get('sha256', '')[:16]}…, "
+            f"inspection {inspection.get('entries')} entrée(s)/"
+            f"{inspection.get('total_bytes')} octets décompressés). "
+            + (" ".join(warnings) + " " if warnings else "")
+            + "Redémarrage requis.", ip)
+        note = ("Redémarrez IMPERIUM OS (fermez la fenêtre noire, "
+                "relancez le lanceur) pour charger la nouvelle version. "
+                "Votre base et vos données sont intactes.")
+        if signed:
+            note = ("Paquet signé : signature et empreinte vérifiées. "
+                    + note)
+        else:
+            note = ("AVERTISSEMENT : paquet NON SIGNÉ accepté en politique "
+                    "permissive, origine non prouvée (cas du ZIP GitHub). "
+                    + note)
+        return {"files": copied, "backup": safety["name"], "note": note,
+                "signed": signed, "signature_status": signature_status,
+                "warnings": warnings, "policy": policy,
+                "version": verification.get("version"),
+                "sha256": verification.get("sha256", ""),
+                "key_id": key_id,
+                "inspection": {"entries": inspection.get("entries"),
+                               "total_bytes": inspection.get("total_bytes")}}
 
     def system30_state(self, actor) -> dict:
         self._require(actor, "system30.manage")
@@ -1941,41 +2443,47 @@ class V3Service:
                 "updates": {"current": __version__, "latest": "",
                             "status": "Cliquez « Vérifier » pour interroger GitHub."},
                 "backups": self.backups_state(actor),
+                "signing": self.update_signing_state(actor),
                 "models_available": list(PROPOSED_MODELS)}
 
-    def nova_state(self, actor) -> dict:
+    def nova_state(self, actor, limit: int = 100, offset: int = 0) -> dict:
         self._require(actor, "nova.view")
         probe = self.assistant.probe() if self.assistant else {}
-        queue = [dict(r) for r in self.db.query(
+        queue, queue_total = self._paged_rows(
             "SELECT * FROM guardian_missions WHERE status = 'En attente'"
-            " ORDER BY id")]
+            " ORDER BY id", (), limit, offset, default_limit=100)
         return {"reachable": bool(probe.get("reachable")),
                 "url": probe.get("url", ""), "model": probe.get("model", ""),
                 "models": probe.get("models", []), "queue": queue,
-                "pc": self.pc_stats()}
+                "queue_total": queue_total, "pc": self.pc_stats()}
 
     # =====================================================================
     # F2. TÉLÉCOMMANDE + PRESSE-PAPIER / FICHIERS PARTAGÉS
     # =====================================================================
     def clipboard_set(self, actor, text, ip="") -> None:
         self._require(actor, "remote.manage")
-        self.set_setting(actor, "shared_clipboard", (text or "")[:20000])
-        self.db.audit("remote.presse_papier", actor.id, actor.username,
-                      f"Presse-papier partagé mis à jour ({len(text or '')} car.).", ip)
+        with self.db.transaction():
+            self.set_setting(actor, "shared_clipboard",
+                             (text or "")[:20000])
+            self.db.audit("remote.presse_papier", actor.id, actor.username,
+                          f"Presse-papier partagé mis à jour"
+                          f" ({len(text or '')} car.).", ip)
 
     def shared_file_add(self, actor, name, data: bytes,
                         content_type="application/octet-stream", ip="") -> int:
         self._require(actor, "remote.manage")
         if len(data) > 8 * 1024 * 1024:
             raise V3Error("Fichier trop volumineux (8 Mio maximum).")
-        fid = self.db.execute(
-            "INSERT INTO shared_files(name, content_type, data, size,"
-            " created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
-            (_clean(name, 200) or "fichier", content_type, data, len(data),
-             iso(utcnow()), actor.username))
-        self.db.audit("remote.fichier", actor.id, actor.username,
-                      f"Fichier partagé déposé : {name} ({len(data)} octets).", ip)
-        return fid
+        with self.db.transaction():
+            fid = self.db.execute(
+                "INSERT INTO shared_files(name, content_type, data, size,"
+                " created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
+                (_clean(name, 200) or "fichier", content_type, data,
+                 len(data), iso(utcnow()), actor.username))
+            self.db.audit("remote.fichier", actor.id, actor.username,
+                          f"Fichier partagé déposé : {name}"
+                          f" ({len(data)} octets).", ip)
+            return fid
 
     def shared_file_get(self, actor, file_id):
         self._require(actor, "remote.view")
@@ -1985,7 +2493,8 @@ class V3Service:
             raise V3Error("Fichier partagé introuvable.")
         return row
 
-    def remote_state(self, actor, url="", qr_svg="") -> dict:
+    def remote_state(self, actor, url="", qr_svg="",
+                     limit: int = 100, offset: int = 0) -> dict:
         self._require(actor, "remote.view")
         pending = []
         if actor.can("actions.manage"):
@@ -1998,9 +2507,10 @@ class V3Service:
         return {"url": url, "qr_svg": qr_svg, "pending": pending,
                 "notifications": notifications,
                 "clipboard": self.setting("shared_clipboard"),
-                "files": [dict(r) for r in self.db.query(
+                "files": self._paged_rows(
                     "SELECT id, name, size, created_at FROM shared_files"
-                    " ORDER BY id DESC")]}
+                    " ORDER BY id DESC", (), limit, offset,
+                    default_limit=100)[0]}
 
     # =====================================================================
     # G. ATELIER 7874 — vision, affiches SVG, traduction, signature
@@ -2094,9 +2604,10 @@ class V3Service:
             raise V3Error("Signature illisible.") from exc
         if len(decoded) > 512 * 1024 or decoded[:8] != b"\x89PNG\r\n\x1a\n":
             raise V3Error("Signature trop volumineuse ou non PNG.")
-        self.set_setting(actor, f"signature_{actor.id}", data_url)
-        self.db.audit("atelier.signature", actor.id, actor.username,
-                      "Signature impériale enregistrée.", ip)
+        with self.db.transaction():
+            self.set_setting(actor, f"signature_{actor.id}", data_url)
+            self.db.audit("atelier.signature", actor.id, actor.username,
+                          "Signature impériale enregistrée.", ip)
 
     def atelier_state(self, actor, result="", poster_svg="") -> dict:
         self._require(actor, "atelier.view")
@@ -2119,13 +2630,15 @@ class V3Service:
     # =====================================================================
     # G2. SÉCURITÉ D'ÉTAT — intrusion, mode siège, double validation, WebAuthn
     # =====================================================================
-    def intrusions(self, actor) -> list[dict]:
+    def intrusions(self, actor, limit: int = 30, offset: int = 0) -> list[dict]:
         self._require(actor, "security30.manage")
+        limit, offset = self._page(limit, offset, default_limit=30)
         return [dict(r) for r in self.db.query(
             "SELECT ip, COUNT(*) AS attempts, MAX(created_at) AS last_at,"
             " GROUP_CONCAT(DISTINCT username) AS usernames"
             " FROM login_attempts WHERE success = 0"
-            " GROUP BY ip ORDER BY attempts DESC LIMIT 30")]
+            " GROUP BY ip ORDER BY attempts DESC LIMIT ? OFFSET ?",
+            (limit, offset))]
 
     def siege_active(self) -> bool:
         return self.setting("siege_mode") == "1"
@@ -2143,22 +2656,27 @@ class V3Service:
     def siege_on(self, actor, confirm, totp_code="", ip="") -> None:
         self._require(actor, "security30.manage")
         self._double_validation(actor, confirm, "MODE SIÈGE", totp_code)
-        self.set_setting(actor, "siege_mode", "1")
-        self.db.execute("DELETE FROM sessions WHERE user_id != ?", (actor.id,))
+        with self.db.transaction():
+            self.set_setting(actor, "siege_mode", "1")
+            self.db.execute("DELETE FROM sessions WHERE user_id != ?",
+                            (actor.id,))
+            self.db.audit("securite.mode_siege", actor.id, actor.username,
+                          "Mode siège activé : sessions coupées, accès"
+                          " EMPEREUR seul.", ip)
         if self.control is not None:
             self.control.seal_vault()
         self._notify("MODE SIÈGE ACTIVÉ",
                      "Sessions non-EMPEREUR coupées, coffre scellé.", "alerte",
                      "/security30")
-        self.db.audit("securite.mode_siege", actor.id, actor.username,
-                      "Mode siège activé : sessions coupées, accès EMPEREUR seul.", ip)
 
     def siege_off(self, actor, confirm, totp_code="", ip="") -> None:
         self._require(actor, "security30.manage")
         self._double_validation(actor, confirm, "LEVER LE SIÈGE", totp_code)
-        self.set_setting(actor, "siege_mode", "0")
-        self.db.audit("securite.mode_siege_leve", actor.id, actor.username,
-                      "Mode siège levé par Sa Majesté.", ip)
+        with self.db.transaction():
+            self.set_setting(actor, "siege_mode", "0")
+            self.db.audit("securite.mode_siege_leve", actor.id,
+                          actor.username,
+                          "Mode siège levé par Sa Majesté.", ip)
 
     def security30_state(self, actor) -> dict:
         self._require(actor, "security30.manage")
@@ -2178,15 +2696,17 @@ class V3Service:
 
     def webauthn_store(self, actor, credential_id, x, y, sign_count,
                        label="Clé biométrique", ip="") -> None:
-        self.db.execute(
-            "INSERT INTO webauthn_credentials(user_id, credential_id,"
-            " public_key_x, public_key_y, sign_count, label, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(credential_id) DO UPDATE SET sign_count = excluded.sign_count",
-            (actor.id, credential_id, str(x), str(y), int(sign_count),
-             _clean(label, 80), iso(utcnow())))
-        self.db.audit("securite.webauthn_enregistre", actor.id, actor.username,
-                      "Clé WebAuthn enregistrée.", ip)
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO webauthn_credentials(user_id, credential_id,"
+                " public_key_x, public_key_y, sign_count, label, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(credential_id) DO UPDATE SET"
+                " sign_count = excluded.sign_count",
+                (actor.id, credential_id, str(x), str(y), int(sign_count),
+                 _clean(label, 80), iso(utcnow())))
+            self.db.audit("securite.webauthn_enregistre", actor.id,
+                          actor.username, "Clé WebAuthn enregistrée.", ip)
 
     def webauthn_credential(self, credential_id):
         return self.db.query_one(

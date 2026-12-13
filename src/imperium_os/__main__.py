@@ -1,5 +1,7 @@
 """Point d'entrée : python -m imperium_os [--host H] [--port P] [--db CHEMIN]
-[--cert CERT.pem --key CLE.pem pour HTTPS local]."""
+[--cert CERT.pem --key CLE.pem pour HTTPS local]
+[--make-cert DOSSIER : génère un certificat auto-signé puis s'arrête]
+[--check-tls : diagnostique la paire --cert/--key puis s'arrête]."""
 from __future__ import annotations
 
 import argparse
@@ -7,9 +9,69 @@ import ipaddress
 import os
 import ssl
 import sys
+from pathlib import Path
 
 from . import __version__
-from .web import serve
+from .hardening55 import (HardeningError, generate_self_signed_cert,
+                          https_setup_instructions, tls_diagnostic)
+
+
+def _env_port() -> int:
+    raw = os.environ.get("IMPERIUM_PORT", "8787")
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"IMPERIUM_PORT invalide : {raw!r} (nombre attendu).",
+              file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _make_cert(directory: str, force: bool) -> int:
+    folder = Path(directory)
+    cert = folder / "imperium-cert.pem"
+    key = folder / "imperium-key.pem"
+    try:
+        result = generate_self_signed_cert(cert, key, force=force)
+    except (HardeningError, OSError) as exc:
+        print(f"Génération du certificat impossible : {exc}", file=sys.stderr)
+        return 2
+    print(f"Certificat auto-signé généré ({result['algorithm']}, "
+          f"valable jusqu'au {result['not_after']}) :")
+    print(f"  certificat : {result['cert']}")
+    print(f"  clé privée : {result['key']} (ne la partagez jamais)")
+    print()
+    print(https_setup_instructions(str(cert), str(key)))
+    return 0
+
+
+def _check_tls(cert: str, key: str, host: str) -> int:
+    if not cert or not key:
+        print("--check-tls exige --cert et --key.", file=sys.stderr)
+        return 2
+    names = ["localhost", "127.0.0.1"]
+    if host and host not in names:
+        names.append(host)
+    report = tls_diagnostic(cert, key, hostnames=names)
+    print(f"Certificat : {report['cert']}")
+    print(f"Clé privée : {report['key']}")
+    if report["subject"]:
+        print(f"Sujet : {report['subject']}  Émetteur : {report['issuer']}")
+    if report["san"]:
+        print(f"Noms couverts (SAN) : {', '.join(report['san'])}")
+    if report["not_after"]:
+        print(f"Validité : {report['not_before']} → {report['not_after']} "
+              f"({report['days_left']} jours restants)")
+    print("Paire certificat/clé : "
+          + ("chargée." if report["pair_loads"] else "NON chargée."))
+    print("Poignée de main TLS de test : "
+          + (f"réussie ({report['tls_version']})."
+             if report["handshake_ok"] else "ÉCHEC."))
+    for warning in report["warnings"]:
+        print(f"Avertissement : {warning}")
+    for error in report["errors"]:
+        print(f"Erreur : {error}", file=sys.stderr)
+    print("Diagnostic TLS : " + ("sain." if report["ok"] else "À CORRIGER."))
+    return 0 if report["ok"] else 2
 
 
 def main() -> None:
@@ -18,8 +80,7 @@ def main() -> None:
         description=f"IMPERIUM OS v{__version__} — serveur local")
     parser.add_argument("--host", default=os.environ.get("IMPERIUM_HOST", "127.0.0.1"),
                         help="Adresse d'écoute (défaut : 127.0.0.1, local uniquement)")
-    parser.add_argument("--port", type=int,
-                        default=int(os.environ.get("IMPERIUM_PORT", "8787")),
+    parser.add_argument("--port", type=int, default=_env_port(),
                         help="Port d'écoute (défaut : 8787)")
     parser.add_argument("--db", default=os.environ.get("IMPERIUM_DB", "data/imperium.db"),
                         help="Chemin de la base SQLite (défaut : data/imperium.db)")
@@ -27,10 +88,42 @@ def main() -> None:
                         help="Certificat TLS (PEM) pour HTTPS local, avec --key")
     parser.add_argument("--key", default=os.environ.get("IMPERIUM_KEY", ""),
                         help="Clé privée TLS (PEM), avec --cert")
+    parser.add_argument("--make-cert", metavar="DOSSIER", default="",
+                        help="Génère un certificat auto-signé ECDSA dans "
+                             "DOSSIER (imperium-cert.pem / imperium-key.pem) "
+                             "puis s'arrête")
+    parser.add_argument("--force", action="store_true",
+                        help="Avec --make-cert : écrase un certificat existant")
+    parser.add_argument("--check-tls", action="store_true",
+                        help="Diagnostique la paire --cert/--key puis s'arrête")
     args = parser.parse_args()
+
+    if args.make_cert:
+        raise SystemExit(_make_cert(args.make_cert, args.force))
+    if args.check_tls:
+        raise SystemExit(_check_tls(args.cert, args.key, args.host))
 
     if bool(args.cert) != bool(args.key):
         parser.error("--cert et --key doivent être fournis ensemble.")
+    if not 1 <= args.port <= 65535:
+        parser.error(f"Port invalide : {args.port} (1 à 65535).")
+    if not args.host or any(ord(c) < 33 for c in args.host):
+        parser.error("Adresse d'écoute invalide.")
+
+    # Valider la paire TLS AVANT d'ouvrir le port : erreur claire plutôt
+    # qu'un traceback après liaison du socket.
+    if args.cert:
+        report = tls_diagnostic(args.cert, args.key,
+                                hostnames=["localhost", "127.0.0.1", args.host])
+        for warning in report["warnings"]:
+            print(f"HTTPS : {warning}", file=sys.stderr)
+        if not report["ok"]:
+            for error in report["errors"]:
+                print(f"HTTPS : {error}", file=sys.stderr)
+            print("Démarrage refusé : corrigez le certificat ou générez-en "
+                  "un avec « python -m imperium_os --make-cert data ».",
+                  file=sys.stderr)
+            raise SystemExit(2)
 
     # Avertissement honnête hors loopback : HTTP clair sur le réseau local.
     try:
@@ -44,13 +137,25 @@ def main() -> None:
               "chez vous, ou activez HTTPS avec --cert/--key.",
               file=sys.stderr)
 
-    server = serve(args.host, args.port, args.db)
+    from .web import serve
+    try:
+        server = serve(args.host, args.port, args.db)
+    except OSError as exc:
+        print(f"Démarrage impossible sur {args.host}:{args.port} : {exc}. "
+              "Le port est peut-être déjà utilisé par une autre instance "
+              "d'IMPERIUM OS.", file=sys.stderr)
+        raise SystemExit(2)
     scheme = "http"
     if args.cert:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(args.cert, args.key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(args.cert, args.key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+        except (ssl.SSLError, OSError) as exc:
+            server.server_close()
+            print(f"HTTPS impossible : {exc}", file=sys.stderr)
+            raise SystemExit(2)
         scheme = "https"
 
     # Auto-vérification d'intégrité au démarrage (V5).

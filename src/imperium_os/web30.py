@@ -60,6 +60,9 @@ def _data_for(app, user, path, query, handler):
         return v3.weather_state(user)
     if path == "/system30":
         return v3.system30_state(user)
+    if path == "/install-guide":
+        # Permission system30.manage vérifiée dans le service.
+        return v3.install_guide_state(user)
     if path == "/remote":
         host = handler.headers.get("Host", "127.0.0.1:8787")
         url = f"http://{host}/remote"
@@ -365,10 +368,25 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
             _render(app, handler, user, csrf, "/system30",
                     notice=updates["status"], extra={"updates": updates})
         elif path == "/system30/update-apply":
-            result = v3.update_apply(user, f("confirm", ""), ip=ip)
+            manifest = f("manifest_json", "").strip() or None
+            policy = f("update_policy", "permissive").strip() or "permissive"
+            if manifest is not None:
+                # Manifeste fourni : vérification stricte toujours
+                # (signature/empreinte invalide = refus), clé locale.
+                policy = "strict"
+            result = v3.update_apply(user, f("confirm", ""), ip=ip,
+                                     manifest=manifest, policy=policy)
             _render(app, handler, user, csrf, "/system30",
-                    notice=f"Mise à jour appliquée ({result['files']} fichiers). "
-                           + result["note"])
+                    notice=f"Mise à jour appliquée ({result['files']} "
+                           f"fichiers, paquet {result['signature_status']}). "
+                           + result["note"],
+                    extra={"update_result": result})
+        elif path == "/system30/update-key-generate":
+            result = v3.generate_update_signing_key(user, ip=ip)
+            _render(app, handler, user, csrf, "/system30",
+                    notice=f"Clé locale de signature générée "
+                           f"(key_id {result['key_id']}, emplacement "
+                           f"{result['key_location']}). {result['note']}")
         elif path == "/system30/model-install":
             result = app.assistant.pull_model(user, f("model", ""), ip)
             _render(app, handler, user, csrf, "/system30",

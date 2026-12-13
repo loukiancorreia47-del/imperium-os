@@ -11,7 +11,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, views, views25, web30, web50
+from . import __version__, views, views25, web30, web50, web55
 from .empire30 import V3Service
 from .empire50 import V5Service
 from .assistant import AssistantError, AssistantService
@@ -28,6 +28,14 @@ CSRF_COOKIE = "imperium_csrf"
 CHALLENGE_COOKIE = "imperium_challenge"
 INTRO_COOKIE = "imperium_intro"  # "off" = intro désactivée (préférence compte)
 MAX_BODY = 10 * 1024 * 1024
+
+
+def _page_param(query) -> int:
+    """Paramètre ?page= borné pour les listes paginées (V5.5)."""
+    try:
+        return min(100000, max(1, int((query or {}).get("page") or 1)))
+    except (TypeError, ValueError):
+        return 1
 
 
 _ICON_CACHE: dict[int, bytes] = {}
@@ -95,7 +103,7 @@ class Application:
                             " WHERE type='table' AND name='users'"
                         ).fetchone()[0]
                         valid = (integrity == "ok" and tables == 1
-                                 and version <= 6)
+                                 and version <= 7)
                     finally:
                         probe.close()
                 except Exception:
@@ -125,6 +133,9 @@ class Application:
         self.control = ControlService(self.db, self.empire)
         self.v3 = V3Service(self.db, self.empire, self.control, self.assistant)
         self.v5 = V5Service(self.db)
+        web55.register(self)
+        from .empire55 import migrate_v7 as _migrate_v7
+        _migrate_v7(self.db)  # schéma v7 (tables v55_*), sans perte
         self.db_path = db_path
 
 
@@ -264,14 +275,16 @@ def make_handler(app: Application):
                            "/overdrive", "/settings", "/account", "/v5", "/goals",
                            "/maintenance", "/calendar", "/stats",
                            "/automations", "/quality", "/focus", "/wall",
-                           "/fulltext"):
+                           "/fulltext", "/v55", "/install-guide"):
                 if active == prefix or active.startswith(prefix + "/"):
                     active = prefix
                     break
             unread = app.control.unread_count(user) if user else 0
             return self.send_html(
                 views.layout(title, body, user, csrf, active=active,
-                             unread=unread),
+                             unread=unread,
+                             theme_css=(app.v55.theme_css_global(user)
+                                        if user else "")),
                 status, cookies)
 
         def send_json(self, payload: dict, status=HTTPStatus.OK):
@@ -380,9 +393,9 @@ def make_handler(app: Application):
                 # Hors-ligne impérial uniquement : aucune donnée authentifiée
                 # n'est mise en cache (réseau d'abord, repli /offline).
                 sw = (
-                    "const CACHE='imperium-os-v2.5';"
+                    "const CACHE='imperium-os-v5.5';"
                     "const SHELL=['/offline','/icon.svg','/icon-192.png',"
-                    "'/manifest.webmanifest'];"
+                    "'/icon-512.png','/manifest.webmanifest'];"
                     "self.addEventListener('install',e=>{"
                     "e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL))"
                     ".then(()=>self.skipWaiting()));});"
@@ -767,7 +780,8 @@ def make_handler(app: Application):
                 return self.page(user, csrf, "Notifications",
                                  views25.notifications_page(
                                      user, csrf,
-                                     app.control.notifications(user)),
+                                     app.control.notifications(user),
+                                     page=_page_param(query)),
                                  cookies=cookies)
             if path == "/vault":
                 if not user.can("vault.manage"):
@@ -837,7 +851,8 @@ def make_handler(app: Application):
                 status_filter = query.get("status", "")
                 return self.page(user, csrf, "Décisions", views.decisions_page(
                     user, emp.list_decisions(user, status_filter), csrf,
-                    status_filter=status_filter, statuses=STATUSES), cookies=cookies)
+                    status_filter=status_filter, statuses=STATUSES,
+                    page=_page_param(query)), cookies=cookies)
             if path == "/decisions/new":
                 if not user.can("decisions.manage"):
                     return self.forbidden(user)
@@ -868,7 +883,8 @@ def make_handler(app: Application):
                     user, emp.list_documents(user, query.get("category", ""),
                                              query.get("q", "")), csrf,
                     category=query.get("category", ""), query=query.get("q", ""),
-                    categories=ARCHIVE_CATEGORIES), cookies=cookies)
+                    categories=ARCHIVE_CATEGORIES,
+                    page=_page_param(query)), cookies=cookies)
             if path == "/archives/new":
                 if not user.can("archives.manage"):
                     return self.forbidden(user)
@@ -900,7 +916,7 @@ def make_handler(app: Application):
                     return self.forbidden(user)
                 return self.page(user, csrf, "Personnel", views.personnel_page(
                     user, emp.list_personnel(user), emp.grand_chancellor(user),
-                    csrf), cookies=cookies)
+                    csrf, page=_page_param(query)), cookies=cookies)
             if path == "/personnel/new":
                 if not user.can("personnel.manage"):
                     return self.forbidden(user)
@@ -933,7 +949,8 @@ def make_handler(app: Application):
                 if not user.can("audit.view"):
                     return self.forbidden(user)
                 return self.page(user, csrf, "Journal d'audit",
-                                 views.audit_page(app.identity.audit_events(200)),
+                                 views.audit_page(app.identity.audit_events(1000),
+                                              page=_page_param(query)),
                                  cookies=cookies)
             if path == "/system":
                 if not user.can("system.view"):
@@ -1017,6 +1034,8 @@ def make_handler(app: Application):
                 return
             if web50.handle_get(app, self, user, csrf, path, query, cookies):
                 return
+            if web55.handle_get(app, self, user, csrf, path, query, cookies):
+                return
             return self.not_found(user, csrf, cookies)
 
         # -- POST --------------------------------------------------------------
@@ -1072,6 +1091,8 @@ def make_handler(app: Application):
                 if app.v3.siege_active() and user.role != "EMPEREUR":
                     return self.forbidden(user)
                 if web30.handle_post(app, self, user, csrf, path, form, files):
+                    return
+                if web55.handle_post(app, self, user, csrf, path, form, files):
                     return
                 return self.not_found(user, csrf)
             form = self.form()
@@ -1701,6 +1722,8 @@ def make_handler(app: Application):
             if web30.handle_post(app, self, user, csrf, path, form):
                 return
             if web50.handle_post(app, self, user, csrf, path, form):
+                return
+            if web55.handle_post(app, self, user, csrf, path, form):
                 return
             return self.not_found(user, csrf)
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import html
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from . import __version__
 
@@ -27,20 +27,14 @@ FAVICON = "data:image/svg+xml," + quote(_FAVICON_SVG, safe="")
 # Blason impérial animé (intro + connexion) : losange, couronne, étoile.
 CREST_SVG = """
 <svg class="crest-svg" viewBox="0 0 120 120" role="img" aria-label="Blason impérial">
-  <defs>
-    <linearGradient id="goldg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#f6e27a"/><stop offset=".5" stop-color="#d4af37"/>
-      <stop offset="1" stop-color="#8a6d1f"/>
-    </linearGradient>
-  </defs>
   <circle class="crest-ring" cx="60" cy="60" r="54" fill="none"
-          stroke="url(#goldg)" stroke-width="1.5" stroke-dasharray="4 6"/>
+          stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 6"/>
   <rect class="crest-diamond" x="30" y="30" width="60" height="60" fill="none"
-        stroke="url(#goldg)" stroke-width="3" transform="rotate(45 60 60)"/>
+        stroke="currentColor" stroke-width="3" transform="rotate(45 60 60)"/>
   <path class="crest-crown" d="M42 68 L46 50 L55 60 L60 46 L65 60 L74 50 L78 68 Z"
-        fill="url(#goldg)"/>
-  <rect x="42" y="70" width="36" height="4" fill="url(#goldg)"/>
-  <circle class="crest-star" cx="60" cy="84" r="3.2" fill="#f6e27a"/>
+        fill="currentColor"/>
+  <rect x="42" y="70" width="36" height="4" fill="currentColor"/>
+  <circle class="crest-star" cx="60" cy="84" r="3.2" fill="currentColor"/>
 </svg>"""
 
 _ICONS = {
@@ -115,6 +109,7 @@ a:hover{color:#ffe9a3;text-decoration:underline}
 .navlink.active{color:var(--gold2);background:linear-gradient(90deg,rgba(212,175,55,.16),rgba(212,175,55,.03));
  border-color:var(--line-soft)}
 .ico{width:20px;height:20px;flex:none}
+.crest-svg{color:var(--gold)}
 .nav-section{color:var(--faint);font-size:.66rem;letter-spacing:.3em;
  text-transform:uppercase;margin:1rem .8rem .35rem}
 .sidebar-foot{margin-top:auto;border-top:1px solid var(--line-soft);padding-top:1rem}
@@ -183,7 +178,7 @@ tr:last-child td{border-bottom:none}
 .badge.muted-b{background:rgba(167,173,196,.12);color:var(--muted);border-color:rgba(167,173,196,.3)}
 /* ---- boutons & formulaires ---- */
 .btn{display:inline-flex;align-items:center;gap:.5rem;justify-content:center;
- background:linear-gradient(90deg,var(--gold3),var(--gold) 45%,var(--gold2));
+ background:linear-gradient(90deg,var(--gold),var(--gold2));
  color:#171106;border:none;padding:.72rem 1.4rem;border-radius:12px;font-weight:800;
  cursor:pointer;letter-spacing:.03em;font-family:var(--sans);font-size:.95rem;
  box-shadow:0 10px 26px rgba(212,175,55,.22);transition:all .15s}
@@ -538,13 +533,14 @@ CHAT_JS = """
             else fail('Flux interrompu. Rechargez la page.');
             return;}
           buffer+=decoder.decode(chunk.value,{stream:true});
-          var lines=buffer.split('\n');buffer=lines.pop();
+          var lines=buffer.split('\\n');buffer=lines.pop();
           lines.forEach(function(line){
             if(line.trim()){try{handle(JSON.parse(line));}catch(e){}}});
           return pump();});}
       return pump();})
     .catch(function(){
       fail('Liaison interrompue avec IMPERIUM OS. Rechargez la page.');});
+  });
 })();
 """
 
@@ -552,7 +548,8 @@ CHAT_JS = """
 
 A11Y_JS = """
 (function(){
-  // Associe chaque label frère à son champ (nom accessible lecteur d'écran).
+  // Filet de sécurité : les labels sont associés côté serveur
+  // (associer_labels) ; ceci couvre les champs ajoutés en JS.
   var n=0;
   document.querySelectorAll('label:not([for])').forEach(function(label){
     if(label.querySelector('input,select,textarea'))return;
@@ -587,12 +584,321 @@ A11Y_JS = """
 def esc(value) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
+# -- V5.5 « Sans relâche » : qualité, accessibilité, composants --------------
 
-def _alert(message: str, kind: str = "err") -> str:
+CSS55 = """
+/* V5.5 : finitions — espacements, focus, dialogues, pagination, impression */
+:root{--espace:.5rem;--espace-2:1rem;--espace-3:1.6rem;--rayon:14px}
+h1{font-size:clamp(1.75rem,4vw,2.15rem);line-height:1.18;text-wrap:balance}
+h2{line-height:1.3}.sub{line-height:1.65}
+main>*{animation:rise .45s ease both}
+.card{padding:1.4rem}.grid{gap:1.15rem}
+a:focus-visible,button:focus-visible,input:focus-visible,
+select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{
+ outline:3px solid var(--gold2);outline-offset:2px}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--gold);
+ outline-offset:1px}
+kbd{font-family:var(--sans);font-size:.78em;border:1px solid var(--line);
+ border-bottom-width:2px;border-radius:6px;padding:.08rem .42rem;
+ background:rgba(127,127,127,.14);color:var(--text);white-space:nowrap}
+.alert{display:flex;gap:.7rem;align-items:flex-start;line-height:1.55}
+.alert .alert-ico{flex:none;width:20px;height:20px;margin-top:.12rem}
+.alert .alert-conseil{display:block;margin-top:.3rem;opacity:.92}
+.empty{padding:2.4rem 1.6rem}
+.empty-svg{width:64px;height:64px;opacity:.85;margin-bottom:.8rem}
+.empty p{max-width:52ch;margin:0 auto}
+.empty .btn{margin-top:1.1rem}
+tbody tr{transition:background .15s ease}
+.btn{transition:filter .15s ease,transform .15s ease,background .15s ease}
+.navlink{transition:background .15s ease,color .15s ease}
+.palette-box{position:relative}
+.palette-head{display:flex;align-items:center;gap:.6rem}
+.palette-head input{flex:1}
+.palette-close{flex:none;margin-right:.7rem;background:transparent;
+ border:1px solid var(--line);color:var(--muted);border-radius:10px;
+ width:40px;height:40px;cursor:pointer;font-size:1.05rem;line-height:1}
+.palette-close:hover{color:var(--text);border-color:var(--gold)}
+.palette-item[aria-selected="true"]{background:rgba(212,175,55,.16);
+ box-shadow:inset 3px 0 0 var(--gold)}
+.palette-hint{padding:.6rem 1.3rem;color:var(--faint);font-size:.8rem;
+ border-top:1px solid var(--line-soft);display:flex;gap:1.1rem;flex-wrap:wrap}
+#shortcuts{position:fixed;inset:0;z-index:95;background:rgba(3,4,8,.72);
+ display:none;align-items:flex-start;justify-content:center;
+ padding:10vh 1rem 1rem}
+#shortcuts.open{display:flex}
+.shortcuts-box{width:min(560px,100%);max-height:78vh;overflow-y:auto;
+ background:linear-gradient(165deg,var(--panel2),var(--panel));
+ border:1px solid rgba(212,175,55,.4);border-radius:20px;
+ box-shadow:var(--shadow);padding:1.6rem 1.8rem;animation:rise .25s ease both}
+.shortcuts-box h2{margin-bottom:.4rem}
+.shortcuts-box table{min-width:0;background:transparent}
+.shortcuts-box td{border-bottom:1px solid var(--line-soft);padding:.6rem .4rem}
+.shortcuts-box td:first-child{white-space:nowrap;width:38%}
+.pagination{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;
+ margin:1.3rem 0 .4rem}
+.pagination a,.pagination span{padding:.5rem .85rem;border-radius:10px;
+ border:1px solid var(--line);color:var(--muted);font-weight:700;
+ min-height:42px;display:inline-flex;align-items:center}
+.pagination a:hover{color:var(--gold2);border-color:var(--gold);
+ text-decoration:none}
+.pagination [aria-current="page"]{background:linear-gradient(90deg,
+ var(--gold),var(--gold2));color:#171106;border-color:transparent}
+.pagination .page-info{border:none;color:var(--faint);font-weight:600;
+ margin-left:auto}
+.pagination .disabled{opacity:.45}
+@media(max-width:640px){
+ #palette,#shortcuts{padding:4vh .6rem .6rem}
+ .palette-results{max-height:60vh}
+ .palette-item .ptype{min-width:70px}
+ .pagination a,.pagination span{padding:.5rem .65rem}
+ .pagination .page-info{margin-left:0;width:100%}
+ .empty{padding:1.8rem 1rem}
+ .card{padding:1.15rem}
+ .searchbar select,.searchbar .btn{flex:1}
+}
+@media(prefers-reduced-motion:reduce){
+ main>*,.palette-box,.shortcuts-box{animation:none!important}
+}
+@media print{
+ .sidebar,footer,#palette,#shortcuts,.skip-link,.pagination,.btn,
+ .no-print,form{display:none!important}
+ .has-sidebar .main-wrap{margin:0}
+ body{background:#fff!important;color:#111}
+ main{max-width:none;padding:0}
+ .card,.table-wrap,.empty{border:1px solid #999;box-shadow:none;
+  break-inside:avoid;background:#fff}
+ table{background:#fff;min-width:0}th{background:#eee;color:#111}
+ th,td{border-bottom:1px solid #bbb}
+ a{color:#111}.muted,.sub{color:#333}
+ h1,h2{color:#111}
+}
+"""
+
+EMPTY_SVG = (
+    '<svg class="empty-svg" viewBox="0 0 64 64" fill="none" '
+    'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+    'stroke-linejoin="round" aria-hidden="true" focusable="false">'
+    '<rect x="14" y="14" width="36" height="36" fill="none" '
+    'transform="rotate(45 32 32)" opacity=".55"/>'
+    '<path d="M22 40 L25 27 L30 34 L32 25 L34 34 L39 27 L42 40 Z" '
+    'fill="currentColor" stroke="none" opacity=".8"/>'
+    '<path d="M22 44h20"/></svg>')
+
+
+def etat_vide(message: str, action_html: str = "") -> str:
+    """État vide illustré (SVG inline) et annoncé poliment."""
+    action = f"<p>{action_html}</p>" if action_html else ""
+    return (f'<div class="empty" role="status">{EMPTY_SVG}'
+            f'<p>{esc(message)}</p>{action}</div>')
+
+
+def paginer(items, page: int = 1, par_page: int = 25):
+    """Découpe une liste : (tranche, page bornée, pages totales, total)."""
+    items = list(items or [])
+    par_page = max(1, int(par_page or 25))
+    total_pages = max(1, -(-len(items) // par_page))
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    page = min(max(1, page), total_pages)
+    debut = (page - 1) * par_page
+    return items[debut:debut + par_page], page, total_pages, len(items)
+
+
+def pagination_html(page: int, total_pages: int, base_url: str,
+                    params: dict | None = None,
+                    aria_label: str = "Pagination") -> str:
+    """Pagination réutilisable : précédent/suivant, fenêtre de pages, aria.
+
+    Les liens portent ?page=N (et les paramètres de filtre fournis) ;
+    la page courante est marquée aria-current, les bornes désactivées
+    sont des <span aria-disabled> non focalisables.
+    """
+    if total_pages <= 1:
+        return ""
+    page = min(max(1, int(page)), total_pages)
+    params = {k: v for k, v in (params or {}).items()
+              if v not in (None, "")}
+
+    def url(n: int) -> str:
+        q = urlencode({**params, "page": n})
+        sep = "&" if "?" in base_url else "?"
+        return esc(f"{base_url}{sep}{q}")
+
+    fenetre = sorted({1, total_pages, page - 2, page - 1, page,
+                      page + 1, page + 2} & set(range(1, total_pages + 1)))
+    morceaux = []
+    if page > 1:
+        morceaux.append(f'<a href="{url(page - 1)}" rel="prev" '
+                        f'aria-label="Page précédente">← Précédent</a>')
+    else:
+        morceaux.append('<span class="disabled" aria-disabled="true">'
+                        '← Précédent</span>')
+    precedent = 0
+    for n in fenetre:
+        if precedent and n - precedent > 1:
+            morceaux.append('<span class="disabled" aria-hidden="true">…</span>')
+        if n == page:
+            morceaux.append(f'<span aria-current="page" '
+                            f'aria-label="Page {n}, page courante">{n}</span>')
+        else:
+            morceaux.append(f'<a href="{url(n)}" '
+                            f'aria-label="Aller à la page {n}">{n}</a>')
+        precedent = n
+    if page < total_pages:
+        morceaux.append(f'<a href="{url(page + 1)}" rel="next" '
+                        f'aria-label="Page suivante">Suivant →</a>')
+    else:
+        morceaux.append('<span class="disabled" aria-disabled="true">'
+                        'Suivant →</span>')
+    morceaux.append(f'<span class="page-info">Page {page} sur '
+                    f'{total_pages}</span>')
+    return (f'<nav class="pagination" aria-label="{esc(aria_label)}">'
+            + "".join(morceaux) + "</nav>")
+
+
+_NOMS_CHAMPS = {
+    "q": "Recherche", "query": "Recherche", "category": "Catégorie",
+    "status": "Statut", "message": "Message à 7874",
+    "temporary_password": "Mot de passe temporaire",
+    "code": "Code de vérification", "username": "Identifiant",
+    "password": "Mot de passe", "name": "Nom", "title": "Titre",
+    "search": "Recherche",
+}
+
+_CTRL_RE = re.compile(r"<(input|select|textarea)\b([^>]*)>", re.IGNORECASE)
+_ATTR_RE = lambda nom: re.compile(
+    r"\b" + nom + r"\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", re.IGNORECASE)
+
+
+def _attr(attrs: str, nom: str) -> str:
+    m = _ATTR_RE(nom).search(attrs or "")
+    return (m.group(1) or m.group(2) or "") if m else ""
+
+
+def associer_labels(fragment: str) -> str:
+    """Associe labels et champs côté serveur (for/id systématiques).
+
+    Parcourt le HTML rendu (hors <script>/<style>) : chaque <label>
+    sans for= est relié au champ qu'il enveloppe ou au premier champ
+    qui le suit (id unique généré si besoin, jamais de doublon même
+    pour les formulaires répétés en boucle). Tout champ visible sans
+    label reçoit un aria-label dérivé de son placeholder ou de son nom.
+    """
+    if not fragment:
+        return fragment
+    morceaux = re.split(r"(<script\b.*?</script>|<style\b.*?</style>)",
+                        fragment, flags=re.IGNORECASE | re.DOTALL)
+    return "".join(
+        m if m[:7].lower() in ("<script", "<style")
+        else _associer_labels_html(m) for m in morceaux)
+
+
+def _associer_labels_html(s: str) -> str:
+    ids_existants = set(re.findall(r'\bid="([^"]+)"', s))
+    ids_existants |= set(re.findall(r"\bid='([^']+)'", s))
+    compteur = [0]
+
+    def nouvel_id(nom: str) -> str:
+        base = re.sub(r"[^a-zA-Z0-9_-]+", "-",
+                      (nom or "champ").strip()) or "champ"
+        while True:
+            compteur[0] += 1
+            candidat = f"champ-{base}-{compteur[0]}"
+            if candidat not in ids_existants:
+                ids_existants.add(candidat)
+                return candidat
+
+    insertions: list[tuple[int, str]] = []  # (position, texte à insérer)
+    champs_revendiques: set[int] = set()    # positions des champs étiquetés
+    ids_etiquetes: set[str] = set()
+
+    def champ_visible(m) -> bool:
+        return _attr(m.group(2), "type").lower() != "hidden"
+
+    for lab in re.finditer(r"<label\b([^>]*)>(.*?)</label>", s,
+                           flags=re.IGNORECASE | re.DOTALL):
+        attrs, inner = lab.group(1), lab.group(2)
+        cible = _attr(attrs, "for")
+        if cible:
+            ids_etiquetes.add(cible)
+            continue
+        # 1) champ enveloppé par le label ; 2) premier champ suivant.
+        ctrl = None
+        for m in _CTRL_RE.finditer(inner):
+            if champ_visible(m):
+                ctrl = (lab.start(2) + m.start(), m)
+                break
+        if ctrl is None:
+            zone = s[lab.end():lab.end() + 900]
+            stop = min([i for i in (zone.lower().find("<label"),
+                                    zone.lower().find("</form>"))
+                        if i >= 0] or [len(zone)])
+            for m in _CTRL_RE.finditer(zone[:stop]):
+                if champ_visible(m):
+                    ctrl = (lab.end() + m.start(), m)
+                    break
+        if ctrl is None or ctrl[0] in champs_revendiques:
+            continue
+        pos, m = ctrl
+        champs_revendiques.add(pos)
+        cid = _attr(m.group(2), "id")
+        if not cid:
+            cid = nouvel_id(_attr(m.group(2), "name"))
+            insertions.append((pos + 1 + len(m.group(1)), f' id="{cid}"'))
+        ids_etiquetes.add(cid)
+        insertions.append((lab.start() + len("<label"), f' for="{cid}"'))
+
+    # Champs restants sans nom accessible : aria-label serveur.
+    for m in _CTRL_RE.finditer(s):
+        if not champ_visible(m) or m.start() in champs_revendiques:
+            continue
+        attrs = m.group(2)
+        if _attr(attrs, "aria-label") or _attr(attrs, "aria-labelledby"):
+            continue
+        if _attr(attrs, "id") in ids_etiquetes:
+            continue
+        nom = (_attr(attrs, "placeholder").rstrip("… ").strip()
+               or _NOMS_CHAMPS.get(_attr(attrs, "name"))
+               or _attr(attrs, "name").replace("_", " ").strip().capitalize()
+               or "Champ")
+        insertions.append((m.start() + 1 + len(m.group(1)),
+                           f' aria-label="{esc(nom)}"'))
+
+    for pos, texte in sorted(insertions, reverse=True):
+        s = s[:pos] + texte + s[pos:]
+    return s
+
+
+
+_ALERT_ICONS = {
+    "err": '<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5h.01"/>',
+    "ok": '<circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>',
+}
+
+
+def _alert(message: str, kind: str = "err", conseil: str = "") -> str:
+    """Message exemplaire : rôle ARIA, icône, action corrective si utile."""
     if not message:
         return ""
     role = "alert" if kind == "err" else "status"
-    return f'<div class="alert {kind}" role="{role}">{esc(message)}</div>' 
+    if kind == "err" and not conseil:
+        bas = message.lower()
+        if any(mot in bas for mot in ("mot de passe", "identifiant",
+                                      "code", "requis", "invalide",
+                                      "incorrect", "minimum", "format")):
+            conseil = ("Vérifiez les informations saisies, corrigez-les "
+                       "puis réessayez.")
+    conseil_html = (f'<span class="alert-conseil">{esc(conseil)}</span>'
+                    if conseil else "")
+    icone = (f'<svg class="alert-ico" viewBox="0 0 24 24" fill="none" '
+             f'stroke="currentColor" stroke-width="1.9" '
+             f'stroke-linecap="round" stroke-linejoin="round" '
+             f'aria-hidden="true" focusable="false">'
+             f'{_ALERT_ICONS.get(kind, _ALERT_ICONS["err"])}</svg>')
+    return (f'<div class="alert {kind}" role="{role}">{icone}'
+            f'<span>{esc(message)}{conseil_html}</span></div>')
 
 
 def _head(title: str) -> str:
@@ -604,11 +910,11 @@ def _head(title: str) -> str:
 <link rel="icon" href="{FAVICON}">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#0b0c14">
-<style>{CSS}{CSS25}{CSS50}</style></head>"""
+<style>{CSS}{CSS25}{CSS50}{CSS55}</style></head>"""
 
 
 def layout(title: str, body: str, user=None, csrf: str = "",
-           active: str = "", unread: int = 0) -> str:
+           active: str = "", unread: int = 0, theme_css: str = "") -> str:
     sidebar = ""
     if user is not None:
         def link(path, icon, label, permission=None):
@@ -676,6 +982,15 @@ def layout(title: str, body: str, user=None, csrf: str = "",
           {link('/wall', 'globe', 'Écran mural', 'wall.view')}
           {link('/fulltext', 'search', 'Recherche plein texte', 'search.view')}
           {link('/webhooks', 'control', 'Webhooks signés', 'webhooks.manage')}
+          <div class="nav-section">V5.5 Sans relâche</div>
+          {link('/v55', 'control', 'Centre V5.5', 'v55.view')}
+          {link('/v55/messages', 'chat', 'Messagerie interne', 'messages.use')}
+          {link('/v55/files', 'archives', 'Fichiers gérés', 'files.use')}
+          {link('/v55/documents', 'archives', 'Documents riches', 'richdocs.use')}
+          {link('/v55/rules', 'settings', 'Règles visuelles', 'rules.use')}
+          {link('/v55/reports', 'control', 'Rapports et graphiques', 'reports.view')}
+          {link('/v55/guardians-queue', 'personnel', 'File des Gardiens', 'guardians.queue.view')}
+          {link('/v55/help', 'search', "Centre d'aide", 'help.view')}
           <div class="nav-section">Système</div>
           {link('/notifications', 'notifications', 'Notifications' + (f' <span class="notif-badge">{unread}</span>' if unread else ''), 'notifications.view')}
           {link('/vault', 'vault', 'Coffre-fort', 'vault.manage')}
@@ -685,8 +1000,10 @@ def layout(title: str, body: str, user=None, csrf: str = "",
           {link('/api-keys', 'api', 'Clés API', 'api.manage')}
           {link('/overdrive', 'overdrive', 'OVERDRIVE', 'overdrive.view')}
           {link('/settings', 'settings', 'Paramètres', 'settings.manage')}
+          {link('/install-guide', 'system', "Guide d'installation", 'system30.manage')}
           {link('/account', 'account', 'Mon compte', 'account.view')}
-          <button class="navlink palette-open" type="button" id="palette-open">{_icon('search')}Palette <kbd>Ctrl+K</kbd></button>
+          <button class="navlink palette-open" type="button" id="palette-open" aria-haspopup="dialog" aria-controls="palette" aria-expanded="false">{_icon('search')}Palette <kbd>Ctrl+K</kbd></button>
+          <button class="navlink palette-open" type="button" id="shortcuts-open" aria-haspopup="dialog" aria-controls="shortcuts" aria-expanded="false">{_icon('audit')}Raccourcis clavier <kbd>?</kbd></button>
           <div class="sidebar-foot">
             <div class="who"><b>{esc(user.display_name)}</b>
               <span class="muted">{esc(user.username)}</span><br>
@@ -700,12 +1017,12 @@ def layout(title: str, body: str, user=None, csrf: str = "",
     theme = getattr(user, "theme", "noir-or") if user is not None else "noir-or"
     body_class = (f' class="has-sidebar theme-{esc(theme)}"'
                   if user is not None else f' class="theme-{esc(theme)}"')
-    palette = PALETTE_HTML if user is not None else ""
-    return f"""{_head(title)}
-<body{body_class}><a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu">{body}</main>
+    palette = (PALETTE_HTML + SHORTCUTS_HTML) if user is not None else ""
+    return associer_labels(f"""{_head(title)}
+<body{body_class}{f' style="{esc(theme_css)}"' if theme_css else ""}><a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu">{body}</main>
 <footer>IMPERIUM OS v{esc(__version__)} · <span class="gold">« Vie, peuple ensemble »</span> ·
 Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver.</footer>
-</div><script>{PALETTE_JS}</script><script>{A11Y_JS}</script><script>{SW_JS}</script></body></html>"""
+</div><script>{PALETTE_JS}</script><script>{SHORTCUTS_JS}</script><script>{A11Y_JS}</script><script>{SW_JS}</script></body></html>""")
 
 
 def intro_overlay(setup: bool = False) -> str:
@@ -767,7 +1084,7 @@ def auth_page(title: str, heading: str, intro: str, action: str,
       </div>
       <div class="hero-right"><div class="login-card">
         <h2>{esc(heading)}</h2><p class="sub">{esc(intro)}</p>
-        {_alert(error)}
+        {_alert(error, conseil="Vérifiez votre identifiant et votre mot de passe, puis réessayez. Mot de passe oublié : demandez une réinitialisation à l'EMPEREUR.")}
         <form method="post" action="{esc(action)}">
           <input type="hidden" name="csrf" value="{esc(csrf)}">
           <label for="username">Identifiant impérial</label>
@@ -826,8 +1143,8 @@ def auth_page(title: str, heading: str, intro: str, action: str,
         })();</script>'''}
       </div></div>
     </section>"""
-    return f"""{_head(title)}
-<body><main style="max-width:none;padding:0">{body}</main></body></html>"""
+    return associer_labels(f"""{_head(title)}
+<body><main style="max-width:none;padding:0">{body}</main></body></html>""")
 
 
 def error_page(heading: str, message: str) -> str:
@@ -1038,14 +1355,18 @@ def users_page(user, users, csrf: str, error: str = "", notice: str = "") -> str
     {create_form}"""
 
 
-def audit_page(events) -> str:
+def audit_page(events, page: int = 1, par_page: int = 50) -> str:
+    events, page, total_pages, total = paginer(events, page, par_page)
     return f"""
     <div class="kicker">Traçabilité</div>
     <h1>Journal <span class="gold">d'audit</span></h1>
     <p class="sub">Connexions, comptes, chaque écriture des modules et chaque
     échange avec 7874 (sans le contenu des messages) — rien n'échappe aux
     archives.</p>
-    {_events_table(events, with_ip=True)}"""
+    <p class="sub">{total} événement(s) au journal.</p>
+    {_events_table(events, with_ip=True)}
+    {pagination_html(page, total_pages, '/audit',
+                     aria_label="Pagination du journal d'audit")}"""
 
 
 def system_page(stats: dict, module_stats: dict, events, version: str,
@@ -1121,8 +1442,9 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
                  recovery_codes: list | None = None) -> str:
     forced = ""
     if user.must_change_password:
-        forced = ('<div class="alert err">Votre mot de passe est temporaire : '
-                  'veuillez le changer maintenant pour continuer.</div>')
+        forced = ('<div class="alert err" role="alert">Votre mot de passe '
+                  'est temporaire : changez-le ci-dessous pour continuer '
+                  'à utiliser IMPERIUM OS.</div>')
     codes_html = ""
     if recovery_codes:
         items = "".join(f"<li><code class='secret'>{esc(c)}</code></li>"
@@ -1244,8 +1566,8 @@ def totp_login_page(csrf: str, error: str = "") -> str:
         </form>
       </div></div>
     </section>"""
-    return f"""{_head('Vérification')}
-<body><main style="max-width:none;padding:0">{body}</main></body></html>"""
+    return associer_labels(f"""{_head('Vérification')}
+<body><main style="max-width:none;padding:0">{body}</main></body></html>""")
 
 
 def _options(values, current: str) -> str:
@@ -1296,7 +1618,9 @@ def departments_page(user, departments, csrf: str, error: str = "",
 
 
 def decisions_page(user, decisions, csrf: str, status_filter: str = "",
-                   error: str = "", notice: str = "", statuses=()) -> str:
+                   error: str = "", notice: str = "", statuses=(),
+                   page: int = 1, par_page: int = 50) -> str:
+    decisions, page, total_pages, _total = paginer(decisions, page, par_page)
     if decisions:
         rows = "".join(
             f"<tr><td>{esc(d['decision_date'])}</td>"
@@ -1307,9 +1631,11 @@ def decisions_page(user, decisions, csrf: str, status_filter: str = "",
                  f'<th>Titre</th><th>Statut</th><th>Auteur</th></tr></thead>'
                  f'<tbody>{rows}</tbody></table></div>')
     else:
-        table = (f'<div class="empty">{CREST_SVG}<p>Aucune décision au '
-                 f'registre pour ce filtre. Les archives attendent la '
-                 f'première.</p></div>')
+        table = etat_vide(
+            "Aucune décision au registre pour ce filtre. "
+            "Les archives attendent la première.",
+            '<a class="btn" href="/decisions/new">Nouvelle décision</a>'
+            if user.can("decisions.manage") else "")
     new_link = ('<p style="margin-bottom:1.2rem"><a class="btn" href="/decisions/new">'
                 'Nouvelle décision</a></p>') if user.can("decisions.manage") else ""
     filters = " · ".join(
@@ -1322,7 +1648,10 @@ def decisions_page(user, decisions, csrf: str, status_filter: str = "",
     PROPOSÉ, À VÉRIFIER, ARCHIVÉ.</p>
     {_alert(error)}{_alert(notice, 'ok')}{new_link}
     <p class="sub">{filters}</p>
-    {table}"""
+    {table}
+    {pagination_html(page, total_pages, '/decisions',
+                     {'status': status_filter},
+                     aria_label="Pagination des décisions")}"""
 
 
 def decision_form(user, csrf: str, decision=None, error: str = "", statuses=()) -> str:
@@ -1376,7 +1705,9 @@ def decision_detail(user, decision, csrf: str) -> str:
 
 
 def archives_page(user, documents, csrf: str, category: str = "", query: str = "",
-                  error: str = "", notice: str = "", categories=()) -> str:
+                  error: str = "", notice: str = "", categories=(),
+                  page: int = 1, par_page: int = 50) -> str:
+    documents, page, total_pages, _total = paginer(documents, page, par_page)
     if documents:
         rows = "".join(
             f"<tr><td><a href=\"/archives/{d['id']}\"><b>{esc(d['title'])}</b></a></td>"
@@ -1387,8 +1718,10 @@ def archives_page(user, documents, csrf: str, category: str = "", query: str = "
                  f'<th>Catégorie</th><th>Statut</th><th>Modifié le (UTC)</th>'
                  f'</tr></thead><tbody>{rows}</tbody></table></div>')
     else:
-        table = (f'<div class="empty">{CREST_SVG}<p>Aucun document ne '
-                 f'correspond. Les archives sont patientes.</p></div>')
+        table = etat_vide(
+            "Aucun document ne correspond à cette recherche. "
+            "Essayez d'autres mots, ou videz le filtre de catégorie.",
+            '<a class="btn ghost" href="/archives">Tout afficher</a>')
     new_link = ('<p style="margin-bottom:1.2rem"><a class="btn" href="/archives/new">'
                 'Nouveau document</a></p>') if user.can("archives.manage") else ""
     cat_options = '<option value="">Toutes les catégories</option>' + "".join(
@@ -1405,7 +1738,10 @@ def archives_page(user, documents, csrf: str, category: str = "", query: str = "
       <select name="category">{cat_options}</select>
       <button class="btn" type="submit">Rechercher</button>
     </form>
-    {table}"""
+    {table}
+    {pagination_html(page, total_pages, '/archives',
+                     {'q': query, 'category': category},
+                     aria_label="Pagination des archives")}"""
 
 
 def document_form(user, csrf: str, document=None, error: str = "",
@@ -1455,7 +1791,9 @@ def document_detail(user, document, csrf: str) -> str:
 
 
 def personnel_page(user, people, chancellor, csrf: str, error: str = "",
-                   notice: str = "") -> str:
+                   notice: str = "", page: int = 1,
+                   par_page: int = 50) -> str:
+    people, page, total_pages, _total = paginer(people, page, par_page)
     if people:
         rows = "".join(
             f"<tr><td><b>{esc(p['name'])}</b></td><td>{esc(p['rank'])}</td>"
@@ -1469,15 +1807,19 @@ def personnel_page(user, people, chancellor, csrf: str, error: str = "",
                  f'<th>Statut</th><th></th></tr></thead>'
                  f'<tbody>{rows}</tbody></table></div>')
     else:
-        table = (f'<div class="empty">{CREST_SVG}<p>Aucune fiche personnel. '
-                 f'L\'Empire attend ses serviteurs.</p></div>')
+        table = etat_vide(
+            "Aucune fiche personnel. L'Empire attend ses serviteurs.",
+            '<a class="btn" href="/personnel/new">Nouvelle fiche</a>'
+            if user.can("personnel.manage") else "")
     if chancellor:
         chancellor_html = (f'<div class="alert ok">Grand Chancelier en fonction : '
                            f"<b>{esc(chancellor['name'])}</b></div>")
     else:
-        chancellor_html = ('<div class="alert err">Poste de Grand Chancelier : '
-                           '<b>vacant</b> — aucune nomination à ce jour. '
-                           'Le contrat préparé attend la décision de Sa Majesté.</div>')
+        chancellor_html = ('<div class="alert err" role="status">Poste de '
+                           'Grand Chancelier : <b>vacant</b> — aucune '
+                           'nomination à ce jour. Le contrat préparé attend '
+                           'la décision de Sa Majesté : '
+                           '<a href="/nominations">ouvrir les nominations</a>.</div>')
     new_link = ('<p style="margin-bottom:1.2rem"><a class="btn" href="/personnel/new">'
                 'Nouvelle fiche</a></p>') if user.can("personnel.manage") else ""
     return f"""
@@ -1486,7 +1828,9 @@ def personnel_page(user, people, chancellor, csrf: str, error: str = "",
     <p class="sub">Grand Chancelier, directeurs, vice-directeurs, préfets de
     service, commandants d'unité, agents impériaux.</p>
     {_alert(error)}{_alert(notice, 'ok')}{chancellor_html}{new_link}
-    {table}"""
+    {table}
+    {pagination_html(page, total_pages, '/personnel',
+                     aria_label="Pagination du personnel")}"""
 
 
 def person_form(user, csrf: str, departments, person=None, error: str = "",
@@ -1751,7 +2095,7 @@ body.theme-overdrive{--bg:#0c0305;--bg2:#160509;--panel:#20080d;--panel2:#2b0b12
 --panel3:#380e18;--line:#6e1b29;--gold:#ff4655;--gold2:#ffb3ba;--gold3:#a41325;
 --line-soft:rgba(255,70,85,.28)}
 body.theme-clair{--bg:#e9e4d4;--bg2:#f6f1e2;--panel:#fffdf4;--panel2:#fbf7ea;
---panel3:#f3ecd9;--line:#cfc3a3;--gold:#8a6d1f;--gold2:#6d5513;--gold3:#b08d2e;
+--panel3:#f3ecd9;--line:#cfc3a3;--gold:#755c17;--gold2:#6d5513;--gold3:#b08d2e;
 --text:#241d0e;--muted:#5c543e;--faint:#857b5e;--line-soft:rgba(138,109,31,.3);
 --shadow:0 18px 44px rgba(80,64,20,.18)}
 body.theme-clair .sidebar{background:linear-gradient(180deg,#fbf7ea,#efe7d2)}
@@ -1845,11 +2189,28 @@ margin-bottom:1.6rem}
 """
 
 PALETTE_HTML = """
-<div id="palette" role="dialog" aria-label="Palette de commande">
+<div id="palette" role="dialog" aria-modal="true"
+     aria-labelledby="palette-title" hidden>
   <div class="palette-box">
-    <input id="palette-input" type="text" autocomplete="off"
-      placeholder="Rechercher une page, une décision, une archive… (Échap pour fermer)">
-    <div class="palette-results" id="palette-results"></div>
+    <h2 id="palette-title" class="sr-only">Palette de commande</h2>
+    <div class="palette-head">
+      <label class="sr-only" for="palette-input">Rechercher dans l'Empire</label>
+      <input id="palette-input" type="text" autocomplete="off"
+        role="combobox" aria-expanded="true" aria-controls="palette-results"
+        aria-autocomplete="list" aria-activedescendant=""
+        placeholder="Rechercher une page, une décision, une archive…">
+      <button type="button" class="palette-close" id="palette-close"
+        aria-label="Fermer la palette de commande">✕</button>
+    </div>
+    <div class="palette-results" id="palette-results" role="listbox"
+      aria-label="Résultats de la palette"></div>
+    <p class="sr-only" id="palette-status" role="status"
+      aria-live="polite"></p>
+    <div class="palette-hint" aria-hidden="true">
+      <span><kbd>↑</kbd><kbd>↓</kbd> naviguer</span>
+      <span><kbd>Entrée</kbd> ouvrir</span>
+      <span><kbd>Échap</kbd> fermer</span>
+    </div>
   </div>
 </div>"""
 
@@ -1859,44 +2220,187 @@ PALETTE_JS = """
   if(!box)return;
   var input=document.getElementById('palette-input');
   var results=document.getElementById('palette-results');
-  var items=[],sel=0,timer=null;
+  var status=document.getElementById('palette-status');
+  var closeBtn=document.getElementById('palette-close');
+  var opener=document.getElementById('palette-open');
+  var items=[],sel=0,timer=null,lastFocused=null;
+  function isOpen(){return box.classList.contains('open');}
+  function announce(){
+    if(!items.length){status.textContent='Aucun résultat dans l\\'Empire.';
+      input.setAttribute('aria-activedescendant','');return;}
+    var it=items[sel];
+    input.setAttribute('aria-activedescendant','palette-opt-'+sel);
+    status.textContent=items.length+' résultat'+(items.length>1?'s':'')
+      +'. Sélection : '+it.type+', '+it.titre+'.';}
   function render(){
     results.innerHTML='';
     items.forEach(function(it,i){
-      var b=document.createElement('button');
-      b.type='button';b.className='palette-item'+(i===sel?' sel':'');
+      var b=document.createElement('div');
+      b.id='palette-opt-'+i;b.setAttribute('role','option');
+      b.setAttribute('aria-selected',i===sel?'true':'false');
+      b.className='palette-item'+(i===sel?' sel':'');
       var t=document.createElement('span');t.className='ptype';
       t.textContent=it.type;b.appendChild(t);
       b.appendChild(document.createTextNode(it.titre));
       b.addEventListener('click',function(){window.location=it.lien;});
+      b.addEventListener('mousemove',function(){
+        if(sel!==i){sel=i;render();}});
       results.appendChild(b);});
     if(!items.length){
       var d=document.createElement('div');d.className='palette-item';
-      d.textContent='Aucun résultat dans l\\'Empire.';results.appendChild(d);}}
+      d.setAttribute('role','option');d.setAttribute('aria-selected','false');
+      d.setAttribute('aria-disabled','true');
+      d.textContent='Aucun résultat dans l\\'Empire. Essayez un autre mot.';
+      results.appendChild(d);}
+    var current=document.getElementById('palette-opt-'+sel);
+    if(current&&current.scrollIntoView)
+      current.scrollIntoView({block:'nearest'});
+    announce();}
   function query(){
     fetch('/palette?q='+encodeURIComponent(input.value))
     .then(function(r){return r.json();})
     .then(function(d){items=d.resultats||[];sel=0;render();})
-    .catch(function(){items=[];render();});}
-  function open(){box.classList.add('open');input.value='';query();
+    .catch(function(){items=[];render();
+      status.textContent='Palette indisponible : la recherche n\\'a pas '
+        +'répondu. Fermez avec Échap puis réessayez.';});}
+  function setInert(on){
+    document.querySelectorAll('.sidebar,.main-wrap').forEach(function(el){
+      if('inert' in el)el.inert=on;});}
+  function open(){
+    if(isOpen())return;
+    lastFocused=document.activeElement;
+    box.hidden=false;box.classList.add('open');setInert(true);
+    if(opener)opener.setAttribute('aria-expanded','true');
+    input.value='';query();
     setTimeout(function(){input.focus();},30);}
-  function close(){box.classList.remove('open');}
+  function close(){
+    if(!isOpen())return;
+    box.classList.remove('open');box.hidden=true;setInert(false);
+    if(opener)opener.setAttribute('aria-expanded','false');
+    if(lastFocused&&lastFocused.focus)lastFocused.focus();}
+  function move(delta){
+    if(!items.length)return;
+    sel=(sel+delta+items.length)%items.length;render();}
   document.addEventListener('keydown',function(e){
     if((e.ctrlKey||e.metaKey)&&(e.key==='k'||e.key==='K')){
+      e.preventDefault();isOpen()?close():open();return;}
+    if(!isOpen())return;
+    if(e.key==='Escape'){e.preventDefault();close();}
+    else if(e.key==='ArrowDown'){e.preventDefault();move(1);}
+    else if(e.key==='ArrowUp'){e.preventDefault();move(-1);}
+    else if(e.key==='Home'){e.preventDefault();sel=0;render();}
+    else if(e.key==='End'){e.preventDefault();
+      sel=Math.max(items.length-1,0);render();}
+    else if(e.key==='PageDown'){e.preventDefault();
+      sel=Math.min(sel+8,Math.max(items.length-1,0));render();}
+    else if(e.key==='PageUp'){e.preventDefault();
+      sel=Math.max(sel-8,0);render();}
+    else if(e.key==='Enter'&&items[sel]&&document.activeElement===input){
+      e.preventDefault();window.location=items[sel].lien;}
+    else if(e.key==='Tab'){
+      // Piège de focus : seuls le champ et le bouton fermer sont atteignables.
+      var focusables=[input,closeBtn];
+      var idx=focusables.indexOf(document.activeElement);
       e.preventDefault();
-      box.classList.contains('open')?close():open();}
-    if(!box.classList.contains('open'))return;
-    if(e.key==='Escape')close();
-    if(e.key==='ArrowDown'){e.preventDefault();
-      sel=Math.min(sel+1,items.length-1);render();}
-    if(e.key==='ArrowUp'){e.preventDefault();
-      sel=Math.max(sel-1,0);render();}
-    if(e.key==='Enter'&&items[sel]){window.location=items[sel].lien;}});
+      var next=e.shiftKey
+        ? focusables[(idx<=0?focusables.length:idx)-1]
+        : focusables[(idx+1)%focusables.length];
+      next.focus();}});
   box.addEventListener('click',function(e){if(e.target===box)close();});
-  var opener=document.getElementById('palette-open');
+  if(closeBtn)closeBtn.addEventListener('click',close);
   if(opener)opener.addEventListener('click',open);
   input.addEventListener('input',function(){
     clearTimeout(timer);timer=setTimeout(query,140);});
+})();
+"""
+
+SHORTCUTS_HTML = """
+<div id="shortcuts" role="dialog" aria-modal="true"
+     aria-labelledby="shortcuts-title" hidden>
+  <div class="shortcuts-box">
+    <div class="palette-head">
+      <h2 id="shortcuts-title" style="flex:1">Raccourcis clavier</h2>
+      <button type="button" class="palette-close" id="shortcuts-close"
+        aria-label="Fermer l'aide des raccourcis clavier">✕</button>
+    </div>
+    <p class="sub">Les raccourcis à une touche sont inactifs pendant la
+    saisie dans un champ, une zone de texte ou une liste déroulante.</p>
+    <table><tbody>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td>
+          <td>Ouvrir / fermer la palette de commande</td></tr>
+      <tr><td><kbd>?</kbd></td><td>Cette aide</td></tr>
+      <tr><td><kbd>/</kbd></td>
+          <td>Aller au champ de recherche de la page (sinon, la palette)</td></tr>
+      <tr><td><kbd>Échap</kbd></td>
+          <td>Fermer la palette ou cette aide, focus rendu</td></tr>
+      <tr><td><kbd>↑</kbd> <kbd>↓</kbd> <kbd>Entrée</kbd></td>
+          <td>Choisir et ouvrir un résultat de la palette</td></tr>
+      <tr><td><kbd>g</kbd> puis <kbd>d</kbd></td><td>Salle de contrôle</td></tr>
+      <tr><td><kbd>g</kbd> puis <kbd>c</kbd></td><td>Parler à 7874</td></tr>
+      <tr><td><kbd>g</kbd> puis <kbd>a</kbd></td><td>Archives</td></tr>
+      <tr><td><kbd>g</kbd> puis <kbd>t</kbd></td><td>Bureau de l'Empereur (tâches)</td></tr>
+      <tr><td><kbd>g</kbd> puis <kbd>n</kbd></td><td>Notifications</td></tr>
+    </tbody></table>
+  </div>
+</div>"""
+
+SHORTCUTS_JS = """
+(function(){
+  var box=document.getElementById('shortcuts');
+  if(!box)return;
+  var closeBtn=document.getElementById('shortcuts-close');
+  var opener=document.getElementById('shortcuts-open');
+  var lastFocused=null,pendingG=0;
+  function isOpen(){return box.classList.contains('open');}
+  function setInert(on){
+    document.querySelectorAll('.sidebar,.main-wrap').forEach(function(el){
+      if('inert' in el)el.inert=on;});}
+  function open(){
+    if(isOpen())return;
+    lastFocused=document.activeElement;
+    box.hidden=false;box.classList.add('open');setInert(true);
+    if(opener)opener.setAttribute('aria-expanded','true');
+    setTimeout(function(){closeBtn.focus();},30);}
+  function close(){
+    if(!isOpen())return;
+    box.classList.remove('open');box.hidden=true;setInert(false);
+    if(opener)opener.setAttribute('aria-expanded','false');
+    if(lastFocused&&lastFocused.focus)lastFocused.focus();}
+  function enSaisie(el){
+    if(!el)return false;
+    if(el.isContentEditable)return true;
+    return /INPUT|TEXTAREA|SELECT/.test(el.tagName||'');}
+  var destinations={d:'/dashboard',c:'/chat',a:'/archives',
+                    t:'/tasks',n:'/notifications'};
+  document.addEventListener('keydown',function(e){
+    var palette=document.getElementById('palette');
+    if(palette&&palette.classList.contains('open'))return;
+    if(isOpen()){
+      if(e.key==='Escape'){e.preventDefault();close();}
+      else if(e.key==='Tab'){e.preventDefault();closeBtn.focus();}
+      return;}
+    if(e.ctrlKey||e.metaKey||e.altKey)return;
+    if(enSaisie(document.activeElement))return;
+    if(e.key==='?'){e.preventDefault();open();return;}
+    if(e.key==='/'){
+      e.preventDefault();
+      var champ=document.querySelector(
+        'main input[name="q"],main input[type="search"]');
+      if(champ){champ.focus();champ.select&&champ.select();}
+      else{var b=document.getElementById('palette-open');
+        if(b)b.click();}
+      return;}
+    var now=Date.now();
+    if(e.key==='g'||e.key==='G'){pendingG=now;return;}
+    if(pendingG&&now-pendingG<1200&&destinations[e.key]){
+      var lien=document.querySelector(
+        '.sidebar a[href="'+destinations[e.key]+'"]');
+      pendingG=0;
+      if(lien){e.preventDefault();window.location=destinations[e.key];}}
+    else pendingG=0;});
+  box.addEventListener('click',function(e){if(e.target===box)close();});
+  if(closeBtn)closeBtn.addEventListener('click',close);
+  if(opener)opener.addEventListener('click',open);
 })();
 """
 

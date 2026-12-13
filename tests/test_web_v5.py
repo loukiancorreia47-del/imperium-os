@@ -60,9 +60,9 @@ class WebV5(unittest.TestCase):
             status, _ = self.get(path)
             self.assertEqual(status, 200, path)
 
-    def test_version_5(self):
+    def test_version_55(self):
         _, html = self.get("/health")
-        self.assertIn('"5.0.0"', html)
+        self.assertIn('"5.5.0"', html)
 
     def test_creation_objectif_et_equipement(self):
         _, html = self.get("/goals")
