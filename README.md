@@ -27,6 +27,36 @@ vérification. Détail : `docs/ARCHITECTURE_V5_5.md`.
 - **Robustesse** : fuzzing ≈ 4 700 cas sans crash, intégrité au
   démarrage, récupération après crash, contrastes AA vérifiés.
 - Migration automatique V5 → V5.5 (schéma v7) sans perte, testée.
+- **Guide intégré `/aide`** : aide cherchable par mot-clé (accents
+  facultatifs) couvrant chaque module en pas à pas, assistant de
+  première configuration en liste de contrôle interactive (coches non
+  enregistrées, limite affichée), contenu embarqué sans ressource
+  externe (`src/imperium_os/guide.py`). Complète le centre d'aide V5.5
+  `/v55/help` (sujets courts, favoris) sans le remplacer.
+- **Documentation utilisateur** : `docs/GUIDE_UTILISATEUR.md` (chaque
+  module, pas à pas), `docs/DEPANNAGE.md` (chat Ollama, Pont, mise à
+  jour, sauvegarde, ports, Windows), en plus de
+  `docs/INSTALLATION_WINDOWS.md`, `docs/PONT_IMPERIAL.md`, `docs/API.md`.
+
+## V6.0 — nuit du 2026-12-13 (boucles en boucle)
+
+Quatre boucles intégrées, détail : `docs/ARCHITECTURE_V6.md`.
+
+- **Profondeur produit `/v60`** : favoris et épingles, commentaires sur
+  décisions/documents, historique par objet, vues enregistrées, import
+  guidé CSV/JSON avec aperçu (4 cibles, aucune écriture avant
+  confirmation), notifications temps réel SSE + repli polling,
+  corbeille globale unifiée, six listes triables/filtrables.
+- **Design system CSS60** : composants et états complets, modale de
+  confirmation accessible (plus de `confirm()` natif), toasts,
+  squelettes, contrastes WCAG AA mesurés sur les 4 thèmes.
+- **Sécurité adversariale** : fuites FTS/audit vers les AGENT fermées,
+  secret webhook aléatoire 256 bits, chat en flux réparé, rejeu TOTP
+  parallèle sérialisé, injections CSV/ICS neutralisées, matrice de
+  permissions et inventaire CSRF automatisés, fuzzing HTTP.
+- **Tests/docs** : lanceur parallèle stdlib (PBKDF2 réel inchangé),
+  guide utilisateur et dépannage complets, aide intégrée `/aide`.
+- Migration V5.5 → V6.0 (schéma v8 additif) sans perte, testée.
 
 ## V5 — livrée localement (nuit du 2026-12-13)
 
@@ -197,9 +227,13 @@ PYTHONPATH=src python3 -m imperium_os
 Puis ouvrir <http://127.0.0.1:8787/> — le premier lancement affiche l'écran
 « Fonder l'Empire » pour créer le compte EMPEREUR.
 
-Options : `--host`, `--port`, `--db` (ou variables `IMPERIUM_HOST`, `IMPERIUM_PORT`,
-`IMPERIUM_DB`). Par défaut : écoute locale uniquement (`127.0.0.1:8787`),
-base dans `data/imperium.db`.
+Options : `--host`, `--port`, `--db`, `--cert`/`--key` (HTTPS local),
+`--make-cert DOSSIER`, `--check-tls` (ou variables `IMPERIUM_HOST`,
+`IMPERIUM_PORT`, `IMPERIUM_DB`, `IMPERIUM_CERT`, `IMPERIUM_KEY`). Par
+défaut : écoute locale uniquement (`127.0.0.1:8787`), base dans
+`data/imperium.db`. Sous Windows : `INSTALLER.bat` puis
+`DEMARRER_IMPERIUM_OS.bat` (voir `docs/INSTALLATION_WINDOWS.md`).
+Une fois connecté, l'aide complète est sur **`/aide`**.
 
 Sous Windows (PowerShell) :
 
@@ -209,17 +243,28 @@ $env:PYTHONPATH = "src"; python -m imperium_os
 
 ## Tests
 
+Suite complète, en série (référence) :
+
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-65 tests : les 50 jusqu'à la v2.0 (hachage, comptes, TOTP, modules,
-migration, sauvegarde, chat 7874, parcours web), plus v2.5 — salle de
-contrôle et briefing, chronologie, nomination complète, numérotation
-officielle, vote (unicité, changement, clôture), coffre-fort
-(chiffrement, mauvais mot de passe, altération), notifications, clés
-API et limite de débit, thèmes, migration v2.0 → v2.5, parcours web
-v2.5 (PWA, API REST, permissions agent, abandon brutal de connexion).
+La même suite, en parallèle sur plusieurs processus (stdlib
+`multiprocessing`, granularité par classe de test, aucun test supprimé
+ni affaibli, hachage PBKDF2 réel inchangé) :
+
+```bash
+python3 tests/test_perf_suite.py            # parallèle, rapport des lents
+python3 tests/test_perf_suite.py --serial   # même rapport, un processus
+python3 tests/test_perf_suite.py --list     # groupes et poids, sans lancer
+```
+
+Détail, mesures et limites : `tests/README.md`. Ordre de grandeur mesuré
+la nuit du 2026-12-13 : 317 tests en 181,4 s en série (machine de
+développement, 4 cœurs) ; le lanceur parallèle rapporte à chaque passage
+temps mural, somme des durées et tests les plus lents. Le nombre exact
+de tests évolue avec les boucles de nuit (V5.5, puis chantier V6) : le
+lanceur l'affiche, ne pas figer un chiffre ici.
 
 ## Composants
 
@@ -237,16 +282,31 @@ v2.5 (PWA, API REST, permissions agent, abandon brutal de connexion).
 
 - Ordre de construction VALIDÉ : interface de connexion, puis moteur d'identité ;
   chaque composant fonctionnel et testé avant le suivant.
-- **v2.5 livrée localement** le 2026-12-12 (voir `ROADMAP.md` et `docs/ARCHITECTURE_V2_5.md`) ; v2.0, v1.0 et v0.1 le même jour.
+- **V5.5 « Sans relâche » livrée localement** la nuit du 2026-12-13
+  (version 5.5.0, schéma v7 ; voir `docs/ARCHITECTURE_V5_5.md`), après
+  V5, v3.0, v2.5, v2.0, v1.0, v0.1 (voir `ROADMAP.md`).
+- **V6 EN COURS** : chantier de nuit non livré, version toujours 5.5.0.
 - Choix technique réel : Python stdlib + SQLite (voir `docs/ARCHITECTURE_V0_1.md`).
 - Trois mécanismes du protocole OVERDRIVE : À VÉRIFIER.
+- Non testé sur le PC Windows de Sa Majesté ni avec son Ollama réel :
+  installation, chat en flux, runner Gardiens, premier export du Pont
+  restent à confirmer par lui.
 
 ## Structure
 
-- `src/imperium_os/` — package (`security`, `db`, `identity`, `modules`, `assistant`, `control`, `views`, `views25`, `web`)
-- `tests/` — tests unitaires et d'intégration (`unittest`)
+- `src/imperium_os/` — package : cœur (`security`, `db`, `identity`,
+  `modules`, `assistant`, `control`), vues et routage par génération
+  (`views`/`web`, `views25`, `empire30`/`views30`/`web30`,
+  `empire50`/`views50`/`web50`, `empire55`/`views55`/`web55`,
+  chantier `empire60`/`views60`/`web60`/`hardening60`), `guide`
+  (aide intégrée `/aide`), `qr_webauthn`, `hardening55`
+- `tests/` — tests unitaires et d'intégration (`unittest`), lanceur
+  parallèle `tests/test_perf_suite.py` (voir `tests/README.md`)
+- `docs/` — guide utilisateur, dépannage, installation Windows, Pont,
+  API, architectures par version (index : `docs/README.md`)
 - `data/` — base SQLite locale (non versionnée)
-- `CADRAGE.md`, `ROADMAP.md`, `docs/`, `notes/`, `architecture/`
+- `CADRAGE.md`, `ROADMAP.md`, `notes/`, `architecture/`
+- `INSTALLER.bat`, `DEMARRER_IMPERIUM_OS.bat` — installation et lanceur Windows
 
 ## Liens
 

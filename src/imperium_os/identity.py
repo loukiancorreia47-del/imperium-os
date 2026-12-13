@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from .db import Database, iso, utcnow
+from .hardening60 import ConcurrencyGate, Hardening60Error
 from .security import (hash_password, hash_recovery_code, hash_token, new_recovery_codes,
                        new_token, new_totp_secret, totp_counter_for, totp_uri,
                        validate_username, verify_password, verify_totp)
@@ -26,7 +27,9 @@ _READ_MODULES = {"departments.view", "decisions.view", "archives.view",
                  "v55.view", "messages.use", "files.use", "richdocs.use",
                  "dashboard.customize", "theme.customize", "rules.use",
                  "reports.view", "transfer.use", "activity.view",
-                 "help.view", "guardians.queue.view"}
+                 "help.view", "guardians.queue.view", "v60.view",
+                 "favorites.use", "comments.use", "savedviews.use",
+                 "events.stream"}
 PERMISSIONS: dict[str, frozenset[str]] = {
     "EMPEREUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "users.create", "users.revoke",
@@ -63,6 +66,7 @@ _DUMMY_HASH = ("pbkdf2_sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$"
                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 MAX_TOTP_ATTEMPTS = 5
 MAX_FAILURES = 5
+MAX_FAILURES_PER_IP = 30  # V6 : anti password-spraying multi-comptes
 FAILURE_WINDOW = timedelta(minutes=15)
 
 
@@ -119,6 +123,9 @@ def _to_user(row) -> User:
 class IdentityService:
     def __init__(self, db: Database):
         self.db = db
+        # V6 : borne les vérifications PBKDF2 simultanées (flood CPU et
+        # devinettes parallèles contournant la fenêtre d'échecs).
+        self._login_gate = ConcurrencyGate(per_key=2, total=8)
 
     # -- état / initialisation -------------------------------------------------
     def is_initialized(self) -> bool:
@@ -144,7 +151,7 @@ class IdentityService:
     # -- comptes ---------------------------------------------------------------
     def _create_user(self, username, display_name, password, role, created_by) -> User:
         username = validate_username(username)
-        display_name = (display_name or "").strip()[:80] or username
+        display_name = str(display_name or "").strip()[:80] or username
         if role not in ROLES:
             raise IdentityError("Rôle inconnu.")
         try:
@@ -195,6 +202,8 @@ class IdentityService:
                         (1 if active else 0, user_id))
         if not active:
             self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            self.db.execute(
+                "DELETE FROM login_challenges WHERE user_id = ?", (user_id,))
         event = "compte.reactive" if active else "compte.revoque"
         verb = "réactivé" if active else "révoqué"
         self.db.audit(event, actor.id, actor.username,
@@ -210,23 +219,42 @@ class IdentityService:
             (username, ip, since))
         return int(row["n"]) if row else 0
 
+    def _recent_ip_failures(self, ip: str) -> int:
+        if not ip:
+            return 0
+        since = iso(utcnow() - FAILURE_WINDOW)
+        row = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM login_attempts"
+            " WHERE ip = ? AND success = 0 AND created_at >= ?",
+            (ip, since))
+        return int(row["n"]) if row else 0
+
     def _verify_credentials(self, username: str, password: str, ip: str = ""):
         """Vérifie identifiant + mot de passe ; retourne la ligne utilisateur."""
-        username = (username or "").strip()
+        # V6 : identifiant borné avant stockage/audit (un champ de 10 Mio
+        # ne doit pas gonfler login_attempts ni le journal).
+        username = (username or "").strip()[:128]
         generic = "Identifiant ou mot de passe incorrect."
-        if self._recent_failures(username, ip) >= MAX_FAILURES:
+        if self._recent_failures(username, ip) >= MAX_FAILURES \
+                or self._recent_ip_failures(ip) >= MAX_FAILURES_PER_IP:
             self.db.audit("connexion.bloquee", None, username,
                           "Trop de tentatives échouées.", ip)
             raise IdentityError(
                 "Trop de tentatives. Veuillez réessayer dans quelques minutes.")
         row = self.db.query_one("SELECT * FROM users WHERE username = ?", (username,))
-        if row is None or not row["is_active"]:
-            # PBKDF2 factice : le temps de réponse ne révèle pas si le
-            # compte existe (anti-énumération par timing).
-            verify_password(password or "", _DUMMY_HASH)
-            ok = False
-        else:
-            ok = verify_password(password or "", row["password_hash"])
+        try:
+            with self._login_gate.slot((username, ip)):
+                if row is None or not row["is_active"]:
+                    # PBKDF2 factice : le temps de réponse ne révèle pas si
+                    # le compte existe (anti-énumération par timing).
+                    verify_password(password or "", _DUMMY_HASH)
+                    ok = False
+                else:
+                    ok = verify_password(password or "", row["password_hash"])
+        except Hardening60Error:
+            raise IdentityError(
+                "Trop de tentatives simultanées. Veuillez réessayer "
+                "dans un instant.")
         self.db.execute(
             "INSERT INTO login_attempts(username, ip, success, created_at)"
             " VALUES (?, ?, ?, ?)",
@@ -277,7 +305,16 @@ class IdentityService:
 
     def complete_totp_login(self, challenge: str, code: str, ip: str = "",
                             user_agent: str = "") -> tuple[User, str]:
-        """Seconde étape : code TOTP ou code de secours à usage unique."""
+        """Seconde étape : code TOTP ou code de secours à usage unique.
+
+        V6 : section sérialisée — deux requêtes parallèles avec le
+        même code TOTP ou le même code de secours ne peuvent plus
+        réussir toutes les deux (anti-rejeu sous concurrence)."""
+        with self.db.serialized():
+            return self._complete_totp_login(challenge, code, ip, user_agent)
+
+    def _complete_totp_login(self, challenge: str, code: str, ip: str = "",
+                             user_agent: str = "") -> tuple[User, str]:
         row = self.db.query_one(
             "SELECT c.*, u.username, u.totp_secret, u.totp_enabled, u.is_active"
             " FROM login_challenges c JOIN users u ON u.id = c.user_id"
@@ -332,9 +369,9 @@ class IdentityService:
             " AND used_at IS NULL", (user_id, hash_recovery_code(code)))
         if row is None:
             return False
-        self.db.execute("UPDATE recovery_codes SET used_at = ? WHERE id = ?",
-                        (iso(utcnow()), row["id"]))
-        return True
+        return self.db.execute_rowcount(
+            "UPDATE recovery_codes SET used_at = ? WHERE id = ?"
+            " AND used_at IS NULL", (iso(utcnow()), row["id"])) == 1
 
     def _open_session(self, user: User, ip: str = "", user_agent: str = "") -> str:
         token = new_token()
@@ -343,7 +380,7 @@ class IdentityService:
             "INSERT INTO sessions(token_hash, user_id, created_at, expires_at, ip, user_agent)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (hash_token(token), user.id, iso(now), iso(now + SESSION_LIFETIME),
-             ip, user_agent[:200]))
+             ip, str(user_agent or "")[:200]))
         self.db.execute(
             "UPDATE users SET previous_login_at = last_login_at,"
             " last_login_at = ? WHERE id = ?", (iso(now), user.id))
@@ -391,6 +428,8 @@ class IdentityService:
                 (user.id, hash_token(keep_token)))
         else:
             self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user.id,))
+        self.db.execute(
+            "DELETE FROM login_challenges WHERE user_id = ?", (user.id,))
         self.db.audit("compte.mot_de_passe_change", user.id, user.username,
                       "Mot de passe modifié par le titulaire ; autres sessions fermées.", ip)
         return self.get_user(user.id)
@@ -413,6 +452,8 @@ class IdentityService:
             "UPDATE users SET password_hash = ?, must_change_password = 1"
             " WHERE id = ?", (password_hash, user_id))
         self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        self.db.execute(
+            "DELETE FROM login_challenges WHERE user_id = ?", (user_id,))
         self._revoke_webauthn(user_id)
         self.db.audit("compte.mot_de_passe_reinitialise", actor.id, actor.username,
                       f"Mot de passe de {target.username} réinitialisé "
@@ -434,7 +475,8 @@ class IdentityService:
         row = self.db.query_one("SELECT * FROM users WHERE id = ?", (user.id,))
         if row is None or row["totp_enabled"] or not row["totp_secret"]:
             raise IdentityError("Aucune activation de double authentification en cours.")
-        if not verify_totp(row["totp_secret"], code or ""):
+        counter = totp_counter_for(row["totp_secret"], code or "")
+        if counter is None:
             raise IdentityError("Code incorrect : vérifiez l'heure de votre appareil.")
         codes = new_recovery_codes(8)
         self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user.id,))
@@ -444,7 +486,8 @@ class IdentityService:
                 "INSERT INTO recovery_codes(user_id, code_hash, created_at)"
                 " VALUES (?, ?, ?)",
                 (user.id, hash_recovery_code(code_value), now))
-        self.db.execute("UPDATE users SET totp_enabled = 1 WHERE id = ?", (user.id,))
+        self.db.execute("UPDATE users SET totp_enabled = 1 WHERE id = ?",
+                        (user.id,))
         self.db.audit("compte.totp_active", user.id, user.username,
                       "Double authentification TOTP activée ; 8 codes de secours émis.", ip)
         return codes
@@ -475,6 +518,8 @@ class IdentityService:
             (user_id,))
         self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
         self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        self.db.execute(
+            "DELETE FROM login_challenges WHERE user_id = ?", (user_id,))
         self._revoke_webauthn(user_id)
         self.db.audit("compte.totp_reinitialise", actor.id, actor.username,
                       f"Double authentification de {target.username} réinitialisée.", ip)
@@ -558,8 +603,12 @@ class IdentityService:
 
     # -- audit / état ----------------------------------------------------------
     def audit_events(self, limit: int = 100) -> list:
+        try:
+            bounded = max(1, min(1000, int(limit)))
+        except (TypeError, ValueError):
+            bounded = 100
         return self.db.query(
-            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (int(limit),))
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (bounded,))
 
     def stats(self) -> dict:
         users = self.db.query_one(

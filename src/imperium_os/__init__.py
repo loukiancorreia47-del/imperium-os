@@ -1,11 +1,13 @@
-"""IMPERIUM OS V5.5 « Sans relâche » — environnement informatique impérial.
+"""IMPERIUM OS V6.0 — environnement informatique impérial.
 
-V5 : objectifs, maintenance, calendrier, statistiques, automatisations,
-qualité et intégrité, concentration, écran mural, recherche plein texte,
-chat 7874 en flux, Pont Impérial signé, durcissement sécurité complet.
+V6 : favoris/épingles, commentaires, historique par objet, vues
+enregistrées, import guidé CSV/JSON, notifications temps réel SSE,
+corbeille unifiée, listes triables, design system CSS60, durcissement
+adversarial, aide intégrée /aide. V5.5/V5 : messagerie, fichiers,
+documents riches, objectifs, maintenance, Pont Impérial signé.
 Python bibliothèque standard uniquement, SQLite locale, aucune ressource
 externe. Ordinateur Impérial 7874 — « Comprendre. Analyser. Organiser.
 Exécuter. Vérifier. Archiver. »
 """
 
-__version__ = "5.5.0"
+__version__ = "6.0.0"

@@ -28,6 +28,8 @@ from urllib.parse import urlparse
 
 from .db import Database, iso, utcnow
 from .hardening55 import HardeningError, validate_model_name, validate_ollama_url
+from .hardening60 import (ConcurrencyGate, Hardening60Error,
+                          ollama_url_is_base)
 from .identity import IdentityError, User
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -201,15 +203,31 @@ class AssistantService:
         self._probe_transport = probe_transport or self._http_get_json
         self._stream_transport = stream_transport or self._http_post_stream
         self._probe_cache: tuple[float, dict] | None = None
+        # V6 : générations simultanées bornées (un compte ne monopolise
+        # ni le modèle local ni les fils du serveur pendant 300 s).
+        self._chat_gate = ConcurrencyGate(per_key=1, total=4)
 
     # -- réglages (EMPEREUR) ---------------------------------------------------
     def settings(self) -> dict:
         rows = self.db.query(
             "SELECT key, value FROM settings WHERE key LIKE 'ollama_%'")
         values = {r["key"]: r["value"] for r in rows}
+        # V6 : revalidation à la lecture — une base altérée ou un ancien
+        # réglage avec chemin/requête ne doit pas devenir un SSRF local
+        # (« base + /api/chat » vers un autre service).
+        stored_url = values.get("ollama_url") or DEFAULT_OLLAMA_URL
+        try:
+            stored_url = validate_ollama_url(stored_url)
+            if not ollama_url_is_base(stored_url):
+                stored_url = DEFAULT_OLLAMA_URL
+        except HardeningError:
+            stored_url = DEFAULT_OLLAMA_URL
+        stored_model = values.get("ollama_model") or DEFAULT_OLLAMA_MODEL
+        if not _MODEL_RE.match(str(stored_model)):
+            stored_model = DEFAULT_OLLAMA_MODEL
         return {
-            "ollama_url": values.get("ollama_url") or DEFAULT_OLLAMA_URL,
-            "ollama_model": values.get("ollama_model") or DEFAULT_OLLAMA_MODEL,
+            "ollama_url": stored_url,
+            "ollama_model": stored_model,
             "ollama_model_fast": values.get("ollama_model_fast") or "",
             "ollama_model_write": values.get("ollama_model_write") or "",
             "ollama_model_vision": values.get("ollama_model_vision") or "",
@@ -224,6 +242,10 @@ class AssistantService:
                 "Seul l'EMPEREUR peut modifier les paramètres de la liaison.")
         try:
             url = validate_ollama_url(ollama_url)
+            if not ollama_url_is_base(url):
+                raise HardeningError(
+                    "URL Ollama invalide : base http://hôte:port "
+                    "uniquement, sans chemin ni requête.")
             model = validate_model_name(ollama_model)
         except HardeningError as exc:
             raise AssistantError(str(exc)) from exc
@@ -467,10 +489,13 @@ class AssistantService:
                 f"Prompt trop long ({MAX_PROMPT_CHARS} caractères maximum).")
         if not isinstance(system, str):
             system = ""
+        system = system[:20000]
         if images is not None:
             if not isinstance(images, list) or len(images) > MAX_IMAGES \
                     or any(not isinstance(img, str)
-                           or len(img) > MAX_IMAGE_CHARS for img in images):
+                           or len(img) > MAX_IMAGE_CHARS
+                           or not re.fullmatch(r"[A-Za-z0-9+/=\s]+", img)
+                           for img in images):
                 raise AssistantError(
                     f"Images invalides ({MAX_IMAGES} maximum, base64 borné).")
         if timeout is not None:
@@ -532,7 +557,20 @@ class AssistantService:
 
     # -- conversation -------------------------------------------------------------
     def ask(self, user: User, message: str, stats: dict | None = None,
-            ip: str = "", knowledge: str = "", sources: list | None = None) -> dict:
+            ip: str = "", knowledge: str = "",
+            sources: list | None = None) -> dict:
+        try:
+            with self._chat_gate.slot(user.id):
+                return self._ask(user, message, stats, ip, knowledge,
+                                 sources)
+        except Hardening60Error:
+            raise AssistantError(
+                "7874 traite déjà une de vos demandes : attendez sa "
+                "réponse avant d'en envoyer une autre.")
+
+    def _ask(self, user: User, message: str, stats: dict | None = None,
+             ip: str = "", knowledge: str = "",
+             sources: list | None = None) -> dict:
         """Pose une question à 7874 ; retourne {reply, source, liaison}.
 
         source vaut « ollama » si le modèle local a réellement répondu,
@@ -592,11 +630,26 @@ class AssistantService:
                       f"réponse source « {source} » ({len(reply)} caractères).", ip)
         return {"reply": reply, "source": source,
                 "model": config["ollama_model"], "url": config["ollama_url"],
-                "sources": sources or [], "error_detail": result_error}
+                "sources": sources or [],
+                # V6 : diagnostic technique et URL interne, EMPEREUR seul.
+                "error_detail": result_error
+                if user.role == "EMPEREUR" else ""}
 
     def ask_stream(self, user: User, message: str, stats: dict | None = None,
                    ip: str = "", knowledge: str = "",
                    sources: list | None = None):
+        try:
+            with self._chat_gate.slot(user.id):
+                yield from self._ask_stream(user, message, stats, ip,
+                                            knowledge, sources)
+        except Hardening60Error:
+            raise AssistantError(
+                "7874 traite déjà une de vos demandes : attendez sa "
+                "réponse avant d'en envoyer une autre.")
+
+    def _ask_stream(self, user: User, message: str,
+                    stats: dict | None = None, ip: str = "",
+                    knowledge: str = "", sources: list | None = None):
         """Comme ask(), mais génère les fragments au fil de l'eau (V5).
 
         Événements : {"type": "delta", "text": ...} puis
@@ -667,7 +720,9 @@ class AssistantService:
                       f"« {source} » ({len(reply)} caractères).", ip)
         yield {"type": "done", "reply": reply, "source": source,
                "model": config["ollama_model"], "url": config["ollama_url"],
-               "sources": sources or [], "error_detail": result_error}
+               "sources": sources or [],
+               "error_detail": result_error
+               if user.role == "EMPEREUR" else ""}
 
     # -- repli système (sans IA, et il le dit) -------------------------------------
     def fallback_reply(self, user: User, message: str,

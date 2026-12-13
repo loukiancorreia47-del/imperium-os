@@ -80,13 +80,14 @@ def new_token() -> str:
 
 def hash_token(token: str) -> str:
     """Les jetons de session ne sont jamais stockés en clair."""
-    if not isinstance(token, str):
-        token = ""
+    if not isinstance(token, str) or len(token) > 512:
+        token = ""  # V6 : un jeton géant ne correspond à rien, sans coût
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def tokens_match(a: str, b: str) -> bool:
-    if not isinstance(a, str) or not isinstance(b, str):
+    if not isinstance(a, str) or not isinstance(b, str) \
+            or len(a) > 512 or len(b) > 512:
         return False
     # compare_digest refuse les str non-ASCII (fuzz V5.5) : comparer
     # les octets UTF-8, toujours en temps constant.
@@ -136,7 +137,7 @@ def verify_totp(secret: str, code: str, timestamp: float | None = None,
     if not isinstance(code, str) or not isinstance(secret, str):
         return False
     code = code.strip().replace(" ", "")
-    if not secret or len(secret) > 128 or not code.isdigit() or len(code) != 6:
+    if not secret or len(secret) > 128 or not code.isascii() or not code.isdigit() or len(code) != 6:
         return False
     return totp_counter_for(secret, code, timestamp, window) is not None
 
@@ -148,7 +149,7 @@ def totp_counter_for(secret: str, code: str, timestamp: float | None = None,
     if not isinstance(code, str) or not isinstance(secret, str):
         return None
     code = code.strip().replace(" ", "")
-    if not secret or len(secret) > 128 or not code.isdigit() or len(code) != 6:
+    if not secret or len(secret) > 128 or not code.isascii() or not code.isdigit() or len(code) != 6:
         return None
     try:
         ts = _time.time() if timestamp is None else float(timestamp)
@@ -183,7 +184,7 @@ def new_recovery_codes(count: int = 8) -> list[str]:
 
 
 def hash_recovery_code(code: str) -> str:
-    if not isinstance(code, str):
+    if not isinstance(code, str) or len(code) > 128:
         code = ""
     normalized = code.strip().upper().replace("-", "").replace(" ", "")
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
@@ -216,9 +217,10 @@ def _vault_keys(password: str, salt: bytes, iterations: int) -> tuple[bytes, byt
 
 def vault_setup(password: str) -> dict:
     """Prépare sel + vérificateur du coffre (aucune clé stockée)."""
-    if not isinstance(password, str) or len(password) < 12:
+    if not isinstance(password, str) or len(password) < 12 \
+            or len(password) > 256:
         raise ValueError(
-            "Le mot de passe du coffre doit contenir au moins 12 caractères.")
+            "Le mot de passe du coffre doit contenir de 12 à 256 caractères.")
     salt = secrets.token_bytes(16)
     _enc, mac_key = _vault_keys(password, salt, VAULT_ITERATIONS)
     verifier = hmac.new(mac_key, b"imperium-vault-verifier",

@@ -614,7 +614,7 @@ def notifications_page(user, csrf: str, notifications,
                      aria_label="Pagination des notifications")}
     <script>
     document.getElementById('notif-permission').addEventListener('click',function(){{
-      if(!('Notification' in window)){{alert('Notifications non disponibles dans ce navigateur.');return;}}
+      if(!('Notification' in window)){{(window.imperiumToast?window.imperiumToast('Notifications non disponibles dans ce navigateur.','warn'):void 0);return;}}
       Notification.requestPermission().then(function(p){{
         if(p==='granted')new Notification('IMPERIUM OS',
           {{body:'Notifications impériales activées, Votre Majesté.'}});}});}});

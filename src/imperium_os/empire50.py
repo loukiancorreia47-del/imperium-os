@@ -30,6 +30,10 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from .db import iso, utcnow
+from .hardening60 import (Hardening60Error, csv_cell_safe, ics_escape,
+                          ics_fold, validate_webhook_url)
+
+CONFIDENTIAL_CATEGORY = "11 — Documents confidentiels"
 
 GOAL_STATUSES = ("EN COURS", "EN PAUSE", "TERMINÉ", "ABANDONNÉ")
 PROJECTS = ("IMPERIUM OS", "NOVA OS", "ENTRE LES CENDRES", "BTS MSP",
@@ -241,6 +245,10 @@ class V5Service:
                                 (intervention_id,))
         if not row:
             raise V5Error("Intervention introuvable.")
+        if row["status"] in ("Terminée", "Annulée"):
+            raise V5Error(
+                "Intervention déjà clôturée : clôture répétée refusée "
+                "(elle décalerait la maintenance préventive).")
         try:
             duration = max(0, min(100000, int(duration_min or 0)))
         except (TypeError, ValueError):
@@ -359,9 +367,7 @@ class V5Service:
         return weeks
 
     def export_ics(self):
-        def esc(text):
-            return (str(text).replace("\\", "\\\\").replace(";", "\\;")
-                    .replace(",", "\\,").replace("\n", "\\n"))
+        esc = ics_escape  # V6 : CR/LF neutralisés (injection de lignes)
         lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
                  "PRODID:-//IMPERIUM OS//7874//FR", "CALSCALE:GREGORIAN"]
         for ev in self.list_events():
@@ -374,7 +380,8 @@ class V5Service:
                       f"DESCRIPTION:{esc(ev['notes'])}",
                       f"CATEGORIES:{esc(ev['kind'])}", "END:VEVENT"]
         lines.append("END:VCALENDAR")
-        return "\r\n".join(lines) + "\r\n"
+        folded = [part for line in lines for part in ics_fold(line)]
+        return "\r\n".join(folded) + "\r\n"
 
     # ----------------------------------------------------------- automatisations
     def list_automations(self):
@@ -451,17 +458,21 @@ class V5Service:
                 continue
             for hit in self._trigger_hits(rule["trigger_kind"]):
                 marker = f"auto:{rule['id']}:{today}:{hashlib.sha256(hit.encode()).hexdigest()[:12]}"
-                seen = self.db.query_one(
-                    "SELECT id FROM quality_log WHERE kind = 'automatisation'"
-                    " AND summary = ?", (marker,))
-                if seen:
-                    continue
-                text = rule["action_value"] or hit
-                self._apply_action(user, rule["action_kind"], text, hit)
-                self.db.execute(
-                    "INSERT INTO quality_log(created_at, kind, summary, details)"
-                    " VALUES (?, 'automatisation', ?, ?)",
-                    (iso(utcnow()), marker, f"{rule['name']} → {hit}"))
+                # V6 : marqueur + action atomiques (deux exécutions
+                # parallèles ne produisent plus l'alerte en double).
+                with self.db.serialized():
+                    seen = self.db.query_one(
+                        "SELECT id FROM quality_log"
+                        " WHERE kind = 'automatisation' AND summary = ?",
+                        (marker,))
+                    if seen:
+                        continue
+                    text = rule["action_value"] or hit
+                    self._apply_action(user, rule["action_kind"], text, hit)
+                    self.db.execute(
+                        "INSERT INTO quality_log(created_at, kind, summary,"
+                        " details) VALUES (?, 'automatisation', ?, ?)",
+                        (iso(utcnow()), marker, f"{rule['name']} → {hit}"))
                 produced.append(f"{rule['name']} : {hit}")
             self.db.execute(
                 "UPDATE automations SET last_run = ?, run_count = run_count + 1"
@@ -480,10 +491,13 @@ class V5Service:
                     " VALUES (?, ?, ?, ?)",
                     (user.id, "Automatisation impériale", hit, now))
             elif action_kind == "tache":
+                # V6 : l'ancien SQL avait 5 paramètres pour 4 « ? » —
+                # l'action échouait toujours en silence (quality_log).
                 self.db.execute(
                     "INSERT INTO tasks(title, notes, status, priority,"
-                    " created_at, created_by, updated_at) VALUES (?, ?, 'À faire', 'Normale',"
-                    " '', ?, ?)", (_clean(text, 200), hit, now, user.username, now))
+                    " created_at, created_by, updated_at)"
+                    " VALUES (?, ?, 'À faire', 'Normale', ?, ?, ?)",
+                    (_clean(text, 200), hit, now, user.username, now))
             elif action_kind == "note":
                 self.db.execute(
                     "INSERT INTO notes(title, body, created_at, created_by)"
@@ -563,7 +577,10 @@ class V5Service:
         writer = csv.writer(buffer, delimiter=";")
         writer.writerow([c.strip() for c in columns.split(",")])
         for row in rows:
-            writer.writerow([row[c.strip()] for c in columns.split(",")])
+            # V6 : anti-injection de formule (un titre « =cmd… » créé par
+            # un gestionnaire ne doit pas s'exécuter chez l'EMPEREUR).
+            writer.writerow([csv_cell_safe(row[c.strip()])
+                             for c in columns.split(",")])
         return buffer.getvalue()
 
     # ------------------------------------------------- recherche plein texte FTS5
@@ -581,8 +598,10 @@ class V5Service:
         """Reconstruit l'index FTS5 depuis documents/décisions/notes/tâches."""
         sources = []
         for kind, sql in (
-                ("Archive", "SELECT id, title, content AS body, status FROM documents"),
-                ("Décision", "SELECT id, title, body, status FROM decisions")):
+                ("Archive", "SELECT id, title, content AS body, status"
+                            " FROM documents WHERE deleted_at IS NULL"),
+                ("Décision", "SELECT id, title, body, status FROM decisions"
+                             " WHERE deleted_at IS NULL")):
             try:
                 for r in self.db.query(sql):
                     sources.append((kind, r["id"], r["title"], r["body"] or "",
@@ -590,20 +609,25 @@ class V5Service:
             except sqlite3.Error:
                 pass
         for kind, sql in (
-                ("Note", "SELECT id, title, body FROM notes"),
-                ("Tâche", "SELECT id, title, notes AS body FROM tasks")):
+                ("Note", "SELECT id, title, body FROM notes"
+                         " WHERE deleted_at IS NULL"),
+                ("Tâche", "SELECT id, title, notes AS body FROM tasks"
+                          " WHERE deleted_at IS NULL")):
             try:
                 for r in self.db.query(sql):
                     sources.append((kind, r["id"], r["title"], r["body"] or "", ""))
             except sqlite3.Error:
                 pass
         try:
-            self.db.execute("DELETE FROM search_fts")
-            for kind, ref, title, body, status in sources:
-                self.db.execute(
-                    "INSERT INTO search_fts(kind, ref, title, body, status)"
-                    " VALUES (?, ?, ?, ?, ?)",
-                    (kind, str(ref), title, body[:20000], status))
+            # V6 : reconstruction atomique — une recherche concurrente ne
+            # voit jamais un index vide ou doublé.
+            with self.db.transaction():
+                self.db.execute("DELETE FROM search_fts")
+                for kind, ref, title, body, status in sources:
+                    self.db.execute(
+                        "INSERT INTO search_fts(kind, ref, title, body, status)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (kind, str(ref), title, body[:20000], status))
         except sqlite3.Error as exc:
             raise V5Error(f"Index plein texte indisponible sur ce SQLite : {exc}")
         if user:
@@ -611,11 +635,46 @@ class V5Service:
                           f"{len(sources)} entrées", ip)
         return len(sources)
 
-    def search_fulltext(self, query, limit=30):
+    def search_fulltext(self, query, limit=30, user=None):
+        """Recherche plein texte filtrée par visibilité (V6).
+
+        Sans ``user`` ou sans archives.confidential, les documents
+        confidentiels et tout élément en corbeille sont exclus — y
+        compris leurs extraits FTS (fuite corrigée : l'index contient
+        le confidentiel pour l'EMPEREUR, le filtrage se fait à la
+        lecture contre la source)."""
         query = _clean(query, 200)
+        try:
+            limit = max(1, min(100, int(limit)))
+        except (TypeError, ValueError):
+            limit = 30
         if not query:
             return []
-        terms = [t for t in re.findall(r"[\wÀ-ÿ]+", query, re.UNICODE) if len(t) > 1]
+        can_confidential = bool(user is not None
+                                and user.can("archives.confidential"))
+
+        def visible(kind, ref):
+            try:
+                ref_id = int(ref)
+            except (TypeError, ValueError):
+                return False
+            if kind == "Archive":
+                row = self.db.query_one(
+                    "SELECT category FROM documents WHERE id = ?"
+                    " AND deleted_at IS NULL", (ref_id,))
+                return bool(row) and (can_confidential
+                                      or row["category"]
+                                      != CONFIDENTIAL_CATEGORY)
+            table = {"Décision": "decisions", "Note": "notes",
+                     "Tâche": "tasks"}.get(kind)
+            if table is None:
+                return False
+            return self.db.query_one(
+                f"SELECT id FROM {table} WHERE id = ?"
+                " AND deleted_at IS NULL", (ref_id,)) is not None
+
+        terms = [t for t in re.findall(r"[\wÀ-ÿ]+", query, re.UNICODE)
+                 if len(t) > 1]
         if terms and self.fts_available():
             match = " OR ".join(f'"{t}"*' for t in terms[:8])
             try:
@@ -624,22 +683,36 @@ class V5Service:
                     " snippet(search_fts, 3, '«', '»', '…', 18) AS extract,"
                     " bm25(search_fts) AS score FROM search_fts"
                     " WHERE search_fts MATCH ? ORDER BY score LIMIT ?",
-                    (match, max(1, min(100, int(limit)))))
-                return [dict(r) for r in rows]
+                    (match, 500))
+                results = [dict(r) for r in rows
+                           if visible(r["kind"], r["ref"])]
+                return results[:limit]
             except sqlite3.Error:
                 pass
-        # Repli LIKE honnête.
-        like = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        # Repli LIKE honnête, même filtrage de visibilité.
+        like = "%" + query.replace("\\", "\\\\").replace(
+            "%", "\\%").replace("_", "\\_") + "%"
         results = []
-        for kind, sql in (
-                ("Archive", "SELECT id, title, status FROM documents"
-                            " WHERE deleted_at IS NULL AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') LIMIT ?"),
+        archive_sql = (
+            "SELECT id, title, status FROM documents"
+            " WHERE deleted_at IS NULL"
+            + ("" if can_confidential else " AND category != ?")
+            + " AND (title LIKE ? ESCAPE '\\'"
+              " OR content LIKE ? ESCAPE '\\') LIMIT ?")
+        archive_params = (() if can_confidential
+                          else (CONFIDENTIAL_CATEGORY,)) + (like, like, limit)
+        for kind, sql, params in (
+                ("Archive", archive_sql, archive_params),
                 ("Décision", "SELECT id, title, status FROM decisions"
-                             " WHERE deleted_at IS NULL AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\') LIMIT ?")):
+                             " WHERE deleted_at IS NULL AND"
+                             " (title LIKE ? ESCAPE '\\'"
+                             " OR body LIKE ? ESCAPE '\\') LIMIT ?",
+                 (like, like, limit))):
             try:
-                for r in self.db.query(sql, (like, like, limit)):
+                for r in self.db.query(sql, params):
                     results.append({"kind": kind, "ref": str(r["id"]),
-                                    "title": r["title"], "status": r["status"],
+                                    "title": r["title"],
+                                    "status": r["status"],
                                     "extract": "", "score": 0})
             except sqlite3.Error:
                 pass
@@ -767,10 +840,16 @@ class V5Service:
 
     def create_webhook(self, user, name, url, event="test", ip=""):
         name, url = _clean(name, 120), _clean(url, 500)
-        if not name or not re.match(r"^https?://[^\s/]+", url):
+        if not name:
             raise V5Error("Nom et URL http(s) valide obligatoires.")
-        secret = hashlib.sha256(
-            f"{name}:{url}:{iso(utcnow())}:{user.id}".encode()).hexdigest()
+        try:
+            url = validate_webhook_url(url)
+        except Hardening60Error as exc:
+            raise V5Error(str(exc))
+        # V6 : secret aléatoire 256 bits — l'ancien était un SHA-256
+        # déterministe de nom+URL+seconde+id, donc devinable.
+        import secrets as _secrets
+        secret = _secrets.token_hex(32)
         wid = self.db.execute(
             "INSERT INTO webhooks(name, url, event, secret, enabled, created_at,"
             " created_by) VALUES (?, ?, ?, ?, 1, ?, ?)",

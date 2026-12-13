@@ -11,7 +11,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, views, views25, web30, web50, web55
+from . import __version__, guide, views, views25, web30, web50, web55, web60
 from .empire30 import V3Service
 from .empire50 import V5Service
 from .assistant import AssistantError, AssistantService
@@ -20,6 +20,8 @@ from .db import Database
 from .identity import IdentityError, IdentityService
 from .modules import (ARCHIVE_CATEGORIES, DEPARTMENT_STATUSES,
                       PERSONNEL_STATUSES, RANKS, STATUSES, EmpireService)
+from .hardening60 import (host_allowed, parse_content_length,
+                          safe_disposition_filename)
 from .security import new_token, tokens_match
 
 SESSION_COOKIE = "imperium_session"
@@ -103,7 +105,7 @@ class Application:
                             " WHERE type='table' AND name='users'"
                         ).fetchone()[0]
                         valid = (integrity == "ok" and tables == 1
-                                 and version <= 7)
+                                 and version <= 8)
                     finally:
                         probe.close()
                 except Exception:
@@ -136,6 +138,9 @@ class Application:
         web55.register(self)
         from .empire55 import migrate_v7 as _migrate_v7
         _migrate_v7(self.db)  # schéma v7 (tables v55_*), sans perte
+        web60.register(self)
+        from .empire60 import migrate_v8 as _migrate_v8
+        _migrate_v8(self.db)  # schéma v8 (tables v60_*), sans perte
         self.db_path = db_path
 
 
@@ -214,40 +219,37 @@ def make_handler(app: Application):
 
         def redirect(self, location: str, extra_cookies=()):
             self.send_response(HTTPStatus.SEE_OTHER)
-            self.send_header("Location", location)
+            # V6 : jamais de CR/LF dans un en-tête (injection d'en-têtes).
+            self.send_header("Location", str(location).replace(
+                "\r", "").replace("\n", ""))
             self.send_header("Content-Length", "0")
             self._security_headers()
             for cookie in extra_cookies:
                 self.send_header("Set-Cookie", cookie)
             self.end_headers()
 
-        @staticmethod
-        def cookie(name: str, value: str, max_age: int) -> str:
+        def cookie(self, name: str, value: str, max_age: int) -> str:
+            # V6 : Secure dès que la connexion est TLS (la session ne
+            # doit jamais repartir en HTTP clair après un passage HTTPS).
+            secure = "; Secure" if type(
+                getattr(self, "connection", None)).__name__ == "SSLSocket" \
+                else ""
             return (f"{name}={value}; Path=/; Max-Age={max_age}; "
-                    f"HttpOnly; SameSite=Lax")
+                    f"HttpOnly; SameSite=Lax{secure}")
 
         def _content_length(self) -> int:
-            try:
-                return max(0, int(self.headers.get("Content-Length") or 0))
-            except (TypeError, ValueError):
+            # V6 : strict — doublons divergents, signe, underscore ou
+            # Transfer-Encoding (non géré) = -1, connexion fermée par
+            # l'appelant plutôt que désynchronisée en keep-alive.
+            if self.headers.get("Transfer-Encoding"):
                 return -1
+            return parse_content_length(
+                self.headers.get_all("Content-Length") or [])
 
         def _host_ok(self) -> bool:
-            """Anti DNS-rebinding (V5) : seuls loopback, IP privées,
-            localhost et noms .local sont acceptés comme Host."""
-            import ipaddress
-            host = (self.headers.get("Host") or "").strip().lower()
-            if not host:
-                return False
-            hostname = host.rsplit(":", 1)[0].strip("[]") \
-                if host.count(":") <= 1 else host.strip("[]")
-            if hostname in ("localhost",) or hostname.endswith(".local"):
-                return True
-            try:
-                addr = ipaddress.ip_address(hostname)
-                return addr.is_loopback or addr.is_private
-            except ValueError:
-                return False
+            """Anti DNS-rebinding : loopback, IP privées, localhost,
+            .local (IPv6 [::1]:port compris, V6)."""
+            return host_allowed(self.headers.get("Host") or "")
 
         def form(self) -> dict:
             length = self._content_length()
@@ -259,7 +261,7 @@ def make_handler(app: Application):
             if length == 0:
                 return {}
             raw = self.rfile.read(length).decode("utf-8", "replace")
-            return {k: v[0] for k, v in parse_qs(raw).items()}
+            return {k: v[0] for k, v in parse_qs(raw, max_num_fields=1000).items()}
 
         def check_csrf(self, form: dict) -> bool:
             return tokens_match(form.get("csrf", ""),
@@ -275,7 +277,7 @@ def make_handler(app: Application):
                            "/overdrive", "/settings", "/account", "/v5", "/goals",
                            "/maintenance", "/calendar", "/stats",
                            "/automations", "/quality", "/focus", "/wall",
-                           "/fulltext", "/v55", "/install-guide"):
+                           "/fulltext", "/v55", "/v60", "/install-guide"):
                 if active == prefix or active.startswith(prefix + "/"):
                     active = prefix
                     break
@@ -359,6 +361,14 @@ def make_handler(app: Application):
             self.send_header("Content-Type", content_type)
             if disposition:
                 safe = disposition.replace("\r", "").replace("\n", "")
+                # V6 : nom de fichier assaini (guillemets/; retirés).
+                safe = re.sub(
+                    r'filename="[^"]*"',
+                    'filename="%s"' % safe_disposition_filename(
+                        (re.search(r'filename="([^"]*)"', safe)
+                         or [None, "fichier"])[1]
+                        if re.search(r'filename="([^"]*)"', safe)
+                        else "fichier"), safe)
                 self.send_header("Content-Disposition", safe)
             self.send_header("Content-Length", str(len(data)))
             self._security_headers()
@@ -527,11 +537,14 @@ def make_handler(app: Application):
 
         def _json_body(self) -> dict:
             length = self._content_length()
-            if length <= 0 or length > MAX_BODY:
+            if length < 0 or length > MAX_BODY:
+                self.close_connection = True  # corps non consommé (V6)
+                return {}
+            if length == 0:
                 return {}
             try:
                 data = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+            except (ValueError, UnicodeDecodeError, RecursionError):
                 return {}
             return data if isinstance(data, dict) else {}
 
@@ -560,6 +573,108 @@ def make_handler(app: Application):
             except Exception:
                 self.close_connection = True
 
+        def _chat_stream(self, user, form):
+            """Flux NDJSON du chat (POST uniquement, V6).
+
+            Avant : le bloc vivait dans le GET en référençant un ``form``
+            inexistant (500) et le POST du navigateur tombait en 404 —
+            le chat en flux ne pouvait pas fonctionner."""
+            if not user.can("chat.view"):
+                return self.send_json(
+                    {"error": "Votre rôle ne vous autorise pas cette "
+                              "conversation."}, HTTPStatus.FORBIDDEN)
+            # Flux NDJSON en chunked : la réponse de 7874 s'écrit en
+            # direct dans le navigateur (V5).
+            context, sources = app.v3.knowledge_context(
+                user, form.get("message", ""))
+            try:
+                events = app.assistant.ask_stream(
+                    user, form.get("message", ""),
+                    stats=self.chat_stats(user), ip=self.ip,
+                    knowledge=context, sources=sources)
+                first = next(events, None)
+            except AssistantError as exc:
+                return self.send_json({"error": str(exc)},
+                                      HTTPStatus.BAD_REQUEST)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type",
+                             "application/x-ndjson; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Cache-Control", "no-store")
+            self._security_headers()
+            self.end_headers()
+
+            def emit(event):
+                line = (json.dumps(event, ensure_ascii=False)
+                        + "\n").encode("utf-8")
+                self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
+                self.wfile.flush()
+
+            try:
+                pending = first
+                while pending is not None:
+                    event = pending
+                    if event.get("type") == "done" and sources:
+                        suffix = ("\n\nSources (mémoire unifiée) : "
+                                  + "; ".join(
+                                      f"{x['kind']} « {x['title']} » "
+                                      f"[{x['status']}, {x['date']}]"
+                                      for x in sources))
+                        emit({"type": "delta", "text": suffix})
+                        event = dict(event)
+                        event["reply"] = event.get("reply", "") + suffix
+                    emit(event)
+                    pending = next(events, None)
+            except (BrokenPipeError, ConnectionResetError,
+                    ConnectionAbortedError):
+                return
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError,
+                    ConnectionAbortedError):
+                pass
+            return
+
+        def send_error(self, code, message=None, explain=None):
+            # V6 : méthode inconnue (BREW…) = 405 propre, pas le 501
+            # par défaut sans en-têtes de sécurité ni contrôle Host.
+            if code == HTTPStatus.NOT_IMPLEMENTED:
+                return self._method_not_allowed()
+            self.close_connection = True
+            try:
+                body = (f"<!DOCTYPE html><html lang='fr'><head>"
+                        f"<meta charset='utf-8'><title>{int(code)}</title>"
+                        f"</head><body><h1>{int(code)} — requête "
+                        f"refusée</h1></body></html>").encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type",
+                                 "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self._security_headers()
+                self.end_headers()
+                if getattr(self, "command", "") != "HEAD":
+                    self._write(body)
+            except Exception:
+                self.close_connection = True
+
+        def _method_not_allowed(self):
+            self.close_connection = True
+            if not self._host_ok():
+                return self.send_html(
+                    views.layout("Hôte refusé", "<h1>Hôte refusé</h1>"),
+                    HTTPStatus.FORBIDDEN)
+            self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+            self.send_header("Allow", "GET, POST")
+            self.send_header("Content-Length", "0")
+            self._security_headers()
+            self.end_headers()
+
+        # V6 : méthodes exotiques = 405 propre avec en-têtes de sécurité
+        # (avant : 501 par défaut, sans contrôle Host ni en-têtes).
+        do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = \
+            do_TRACE = do_CONNECT = _method_not_allowed
+
         def do_GET(self):
             if not self._host_ok():
                 return self.send_html(
@@ -568,6 +683,10 @@ def make_handler(app: Application):
                                  "<p class='sub'>IMPERIUM OS ne répond qu'en "
                                  "local (127.0.0.1, réseau privé, .local).</p>"),
                     HTTPStatus.FORBIDDEN)
+            if self._content_length() != 0:
+                # Corps sur GET jamais consommé : fermer après réponse
+                # plutôt que désynchroniser le keep-alive (V6).
+                self.close_connection = True
             try:
                 self._do_GET()
             except (ConnectionAbortedError, BrokenPipeError,
@@ -962,62 +1081,9 @@ def make_handler(app: Application):
                     user.can("backup.export"),
                     liaison=app.assistant.probe()), cookies=cookies)
             if path == "/chat/stream":
-                if not user.can("chat.view"):
-                    return self.send_json(
-                        {"error": "Votre rôle ne vous autorise pas cette "
-                                  "conversation."}, HTTPStatus.FORBIDDEN)
-                # Flux NDJSON en chunked : la réponse de 7874 s'écrit en
-                # direct dans le navigateur (V5).
-                context, sources = app.v3.knowledge_context(
-                    user, form.get("message", ""))
-                try:
-                    events = app.assistant.ask_stream(
-                        user, form.get("message", ""),
-                        stats=self.chat_stats(user), ip=self.ip,
-                        knowledge=context, sources=sources)
-                    first = next(events, None)
-                except AssistantError as exc:
-                    return self.send_json({"error": str(exc)},
-                                          HTTPStatus.BAD_REQUEST)
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type",
-                                 "application/x-ndjson; charset=utf-8")
-                self.send_header("Transfer-Encoding", "chunked")
-                self.send_header("Cache-Control", "no-store")
-                self._security_headers()
-                self.end_headers()
-
-                def emit(event):
-                    line = (json.dumps(event, ensure_ascii=False)
-                            + "\n").encode("utf-8")
-                    self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
-                    self.wfile.flush()
-
-                try:
-                    pending = first
-                    while pending is not None:
-                        event = pending
-                        if event.get("type") == "done" and sources:
-                            suffix = ("\n\nSources (mémoire unifiée) : "
-                                      + "; ".join(
-                                          f"{x['kind']} « {x['title']} » "
-                                          f"[{x['status']}, {x['date']}]"
-                                          for x in sources))
-                            emit({"type": "delta", "text": suffix})
-                            event = dict(event)
-                            event["reply"] = event.get("reply", "") + suffix
-                        emit(event)
-                        pending = next(events, None)
-                except (BrokenPipeError, ConnectionResetError,
-                        ConnectionAbortedError):
-                    return
-                try:
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError,
-                        ConnectionAbortedError):
-                    pass
-                return
+                return self.send_json(
+                    {"error": "Méthode POST requise."},
+                    HTTPStatus.METHOD_NOT_ALLOWED)
             if path == "/chat":
                 if not user.can("chat.view"):
                     return self.forbidden(user)
@@ -1030,11 +1096,21 @@ def make_handler(app: Application):
                 return self.page(user, csrf, "Paramètres", views.settings_page(
                     user, csrf, app.assistant.settings(),
                     app.assistant.probe()), cookies=cookies)
+            # Guide intégré cherchable (guide.py) : GET seul, aucun état.
+            if path == "/aide":
+                if not user.can("help.view"):
+                    return self.forbidden(user)
+                return self.page(user, csrf, "Guide impérial",
+                                 guide.render_help(query.get("q", ""),
+                                                   query.get("sujet", "")),
+                                 cookies=cookies)
             if web30.handle_get(app, self, user, csrf, path, query, cookies):
                 return
             if web50.handle_get(app, self, user, csrf, path, query, cookies):
                 return
             if web55.handle_get(app, self, user, csrf, path, query, cookies):
+                return
+            if web60.handle_get(app, self, user, csrf, path, query, cookies):
                 return
             return self.not_found(user, csrf, cookies)
 
@@ -1047,10 +1123,14 @@ def make_handler(app: Application):
             content_type = self.headers.get("Content-Type", "")
             if path.startswith("/webauthn/"):
                 length = self._content_length()
+                if length < 0 or length > MAX_BODY:
+                    self.close_connection = True
                 raw = self.rfile.read(length) if 0 < length <= MAX_BODY else b"{}"
                 try:
                     payload = json.loads(raw.decode("utf-8", "replace") or "{}")
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
+                    payload = {}
+                if not isinstance(payload, dict):
                     payload = {}
                 user = self.current_user()
                 # CSRF exigé dès qu'une session existe ; la connexion par clé
@@ -1070,12 +1150,25 @@ def make_handler(app: Application):
                     return self.send_json(
                         {"error": "Mode siège : accès EMPEREUR seul."},
                         HTTPStatus.FORBIDDEN)
-                if web30.handle_webauthn(app, self, user, path, payload):
+                try:
+                    handled = web30.handle_webauthn(
+                        app, self, user, path, payload)
+                except RecursionError:
+                    return self.send_json(
+                        {"error": "Données WebAuthn illisibles."},
+                        HTTPStatus.BAD_REQUEST)
+                if handled:
                     return
                 return self.send_json({"error": "Route inconnue."},
                                       HTTPStatus.NOT_FOUND)
             if content_type.startswith("multipart/form-data"):
-                form, files = web30.parse_multipart(self)
+                try:
+                    form, files = web30.parse_multipart(self)
+                except Exception:
+                    # V6 : en-têtes de partie non-UTF8 etc. = refus propre,
+                    # jamais 500 ; corps possiblement non consommé.
+                    self.close_connection = True
+                    form, files = {}, {}
                 if not self.check_csrf(form):
                     return self.send_html(
                         views.layout("Requête refusée",
@@ -1093,6 +1186,8 @@ def make_handler(app: Application):
                 if web30.handle_post(app, self, user, csrf, path, form, files):
                     return
                 if web55.handle_post(app, self, user, csrf, path, form, files):
+                    return
+                if web60.handle_post(app, self, user, csrf, path, form, files):
                     return
                 return self.not_found(user, csrf)
             form = self.form()
@@ -1390,6 +1485,8 @@ def make_handler(app: Application):
                                          365 * 24 * 3600),))
 
             # -- Ordinateur Impérial 7874 (chat)
+            if path == "/chat/stream":
+                return self._chat_stream(user, form)
             if path == "/chat/prewarm":
                 if not user.can("chat.view"):
                     return self.send_json(
@@ -1725,6 +1822,8 @@ def make_handler(app: Application):
                 return
             if web55.handle_post(app, self, user, csrf, path, form):
                 return
+            if web60.handle_post(app, self, user, csrf, path, form):
+                return
             return self.not_found(user, csrf)
 
         def _account(self, user, csrf, error="", notice="", totp_setup=None,
@@ -1780,6 +1879,35 @@ def make_handler(app: Application):
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
+    # V6 : plafond de fils — un flood de connexions lentes ne crée plus
+    # des milliers de threads (slowloris borné à 64 connexions).
+    _slots = None
+
+    def process_request(self, request, client_address):
+        import threading as _threading
+        if self._slots is None:
+            self._slots = _threading.BoundedSemaphore(64)
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if self._slots is not None:
+                self._slots.release()
 
     def handle_error(self, request, client_address):
         # Abandon de connexion côté navigateur (WinError 10053, etc.) :

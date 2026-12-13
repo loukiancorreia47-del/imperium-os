@@ -40,7 +40,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8  # v7 (V5.5) et v8 (V6.0) additifs, voir empire55/empire60
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS users (
@@ -894,15 +894,19 @@ class Database:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 # Hygiène V5 : purges bornées, jamais de données métier.
                 try:
+                    # Comparaisons au format iso() de l'application
+                    # (V6 : datetime('now') produit un espace là où iso()
+                    # produit un « T », ce qui faussait la purge du jour).
+                    from datetime import timedelta as _td
                     conn.execute(
-                        "DELETE FROM login_attempts WHERE created_at <"
-                        " datetime('now', '-30 days')")
+                        "DELETE FROM login_attempts WHERE created_at < ?",
+                        (iso(utcnow() - _td(days=30)),))
                     conn.execute(
-                        "DELETE FROM sessions WHERE expires_at <"
-                        " datetime('now')")
+                        "DELETE FROM sessions WHERE expires_at < ?",
+                        (iso(utcnow()),))
                     conn.execute(
-                        "DELETE FROM login_challenges WHERE expires_at <"
-                        " datetime('now')")
+                        "DELETE FROM login_challenges WHERE expires_at < ?",
+                        (iso(utcnow()),))
                     conn.commit()
                 except Exception:
                     conn.rollback()
@@ -1207,6 +1211,16 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
                 if self._memory is None:
                     conn.close()
 
+    @contextlib.contextmanager
+    def serialized(self):
+        """Sérialise une section critique multi-requêtes sans transaction.
+
+        Contrairement à transaction(), les écritures déjà faites (compteur
+        d'échecs TOTP, audit) survivent à une exception métier : c'est le
+        comportement voulu pour l'anti-force-brute sous concurrence."""
+        with self._lock:
+            yield
+
     def in_transaction(self) -> bool:
         return bool(getattr(self._local, "depth", 0))
 
@@ -1237,6 +1251,27 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
                 cur = conn.execute(sql, params)
                 conn.commit()
                 return cur.lastrowid
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                if self._memory is None:
+                    conn.close()
+
+    def execute_rowcount(self, sql: str, params: tuple = ()) -> int:
+        """Comme execute(), mais retourne le nombre de lignes touchées.
+
+        Indispensable aux mises à jour conditionnelles atomiques
+        (réclamation de mission, compteur TOTP…) : 0 = course perdue."""
+        with self._lock:
+            active = self._tx_conn()
+            if active is not None:
+                return active.execute(sql, params).rowcount
+            conn = self._memory or self._connect()
+            try:
+                cur = conn.execute(sql, params)
+                conn.commit()
+                return cur.rowcount
             except BaseException:
                 conn.rollback()
                 raise
@@ -1289,10 +1324,14 @@ CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE
 
     def audit(self, event: str, actor_id=None, actor_username: str = "",
               details: str = "", ip: str = "") -> None:
+        # Bornes V6 : une entrée d'audit ne doit jamais gonfler la base
+        # (identifiant de connexion géant, titre, erreur réseau…).
         self.execute(
             "INSERT INTO audit_log(created_at, actor_id, actor_username, event, details, ip)"
             " VALUES (?, ?, ?, ?, ?, ?)",
-            (iso(utcnow()), actor_id, actor_username, event, details, ip),
+            (iso(utcnow()), actor_id, str(actor_username or "")[:128],
+             str(event or "")[:128], str(details or "")[:2000],
+             str(ip or "")[:64]),
         )
 
     # -- mémoire unifiée indexée (V5.5) -----------------------------------------

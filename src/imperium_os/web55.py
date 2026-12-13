@@ -174,15 +174,18 @@ def can55(user, permission):
 
 
 def _int(form, key, default=0):
+    raw = str(form.get(key) or default)
+    if len(raw) > 12:  # V6 : pas d'entier géant vers SQLite
+        raise V55Error(f"Valeur numérique invalide : {key}.")
     try:
-        return int(form.get(key) or default)
+        return int(raw)
     except (TypeError, ValueError):
         raise V55Error(f"Valeur numérique invalide : {key}.")
 
 
 def _page(query):
     try:
-        return max(1, int((query or {}).get("page") or 1))
+        return max(1, min(100000, int((query or {}).get("page") or 1)))
     except (TypeError, ValueError):
         return 1
 

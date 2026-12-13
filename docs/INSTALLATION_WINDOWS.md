@@ -1,4 +1,8 @@
-# IMPERIUM OS V5 — installation Windows et dépannage
+# IMPERIUM OS V5.5 — installation Windows et dépannage
+
+Guide complet : `GUIDE_UTILISATEUR.md` · Dépannage détaillé :
+`DEPANNAGE.md` · Aide intégrée au site : page `/aide` (cherchable,
+assistant de première configuration) et `/v55/help` (favoris).
 
 ## Installation (5 minutes)
 
@@ -7,7 +11,8 @@
    `C:\Imperium\imperium-os`. Ne lancez rien depuis l'intérieur du ZIP.
 3. **Mise à jour depuis une version précédente** : copiez votre ancien
    dossier `data\` dans le nouveau dossier, à côté de `src\`. La base est
-   migrée automatiquement, sans perte (v3.0 → V5 testé). Gardez une copie
+   migrée automatiquement, sans perte (jusqu'à V5.5, schéma v7, testé).
+   Gardez une copie
    de l'ancien dossier tant que tout n'est pas vérifié.
 4. Double-cliquez **`INSTALLER.bat`** : il vérifie Python (3.10 minimum),
    les fichiers, crée `data\`, teste les modules et pose un raccourci sur
@@ -41,7 +46,7 @@
 | « Trop de tentatives » (2FA) | 5 codes faux d'affilée | Recommencer la connexion ; protection anti-force-brute V5 |
 | Import Pont refusé | Signature absente/invalide | Le fichier doit être signé avec la clé partagée affichée sur la page **Pont Impérial** (voir `PONT_IMPERIAL.md`) |
 | Téléphone : QR injoignable | Écoute locale uniquement | Lancer avec `--host 0.0.0.0` sur votre réseau domestique seulement ; un avertissement HTTP clair s'affiche. Jamais sur Wi-Fi public |
-| HTTPS souhaité | Certificat à fournir | `python -m imperium_os --cert cert.pem --key cle.pem` (auto-signé accepté après avertissement navigateur) |
+| HTTPS souhaité | Certificat à générer | `python -m imperium_os --make-cert data`, vérifier avec `--check-tls --cert data/imperium-cert.pem --key data/imperium-key.pem`, démarrer avec `--cert`/`--key`, ouvrir https://localhost:8787/ (avertissement navigateur normal tant que le certificat auto-signé n'est pas importé) |
 
 ## Sauvegardes
 

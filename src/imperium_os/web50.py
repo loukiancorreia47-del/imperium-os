@@ -25,8 +25,11 @@ POST_ROUTES = {"/goals", "/goals/step", "/goals/step/toggle", "/goals/status",
 
 
 def _int(form, key, default=0):
+    raw = str(form.get(key) or default)
+    if len(raw) > 12:
+        raise V5Error(f"Valeur numérique invalide : {key}.")
     try:
-        return int(form.get(key) or default)
+        return int(raw)
     except (TypeError, ValueError):
         raise V5Error(f"Valeur numérique invalide : {key}.")
 
@@ -86,7 +89,7 @@ def _render(app, handler, user, csrf, path, notice="", error="",
                                  notice, error)
     elif path == "/fulltext":
         q = (query.get("q") or "") if isinstance(query, dict) else ""
-        body = views50.fulltext_page(user, csrf, q, v5.search_fulltext(q),
+        body = views50.fulltext_page(user, csrf, q, v5.search_fulltext(q, user=user),
                                      v5.fts_available(), notice, error)
     elif path == "/webhooks":
         body = views50.webhooks_page(user, csrf, v5.list_webhooks(),
@@ -155,7 +158,7 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
         "/automations/toggle": ("/automations", "automations.manage"),
         "/quality/repair": ("/quality", "quality.manage"),
         "/focus": ("/focus", "focus.view"),
-        "/fulltext/reindex": ("/fulltext", "search.view"),
+        "/fulltext/reindex": ("/fulltext", "quality.manage"),  # V6 : coûteux, EMPEREUR
         "/webhooks": ("/webhooks", "webhooks.manage"),
         "/webhooks/test": ("/webhooks", "webhooks.manage"),
         "/webhooks/toggle": ("/webhooks", "webhooks.manage"),

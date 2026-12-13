@@ -562,24 +562,118 @@ A11Y_JS = """
     .forEach(function(el){
       if(!el.getAttribute('aria-label')&&!el.id)
         el.setAttribute('aria-label',el.getAttribute('placeholder'));});
+  // Toasts impériaux : window.imperiumToast(message, type) où type
+  // vaut ok, err, warn ou info. Annoncés aux lecteurs d'écran,
+  // fermables au clavier, disparition automatique après 6 s.
+  window.imperiumToast=function(message,type){
+    var zone=document.getElementById('toasts');
+    if(!zone)return;
+    var kind=['ok','err','warn','info'].indexOf(type)>=0?type:'info';
+    var toast=document.createElement('div');
+    toast.className='toast '+kind;
+    toast.setAttribute('role',kind==='err'?'alert':'status');
+    var texte=document.createElement('p');
+    texte.textContent=message;
+    var fermer=document.createElement('button');
+    fermer.type='button';fermer.className='toast-close';
+    fermer.setAttribute('aria-label','Fermer cette notification');
+    fermer.textContent='✕';
+    toast.appendChild(texte);toast.appendChild(fermer);
+    zone.appendChild(toast);
+    function retirer(){
+      toast.classList.add('sortie');
+      setTimeout(function(){toast.remove();},220);}
+    fermer.addEventListener('click',retirer);
+    setTimeout(retirer,6000);};
+  // Modale de confirmation élégante (remplace confirm() natif) :
+  // piège de focus, Échap annule, focus initial sur « Annuler »
+  // (choix sûr), focus rendu au bouton d'origine après fermeture.
+  var modal=document.getElementById('confirm-modal');
+  var modalTexte=document.getElementById('confirm-texte');
+  var btnOui=document.getElementById('confirm-oui');
+  var btnNon=document.getElementById('confirm-non');
+  var enAttente=null;
+  function fermerModal(){
+    if(!modal)return;
+    modal.classList.remove('open');modal.hidden=true;
+    document.querySelectorAll('.sidebar,.main-wrap').forEach(function(el){
+      if('inert' in el)el.inert=false;});
+    if(enAttente&&enAttente.bouton&&enAttente.bouton.focus)
+      enAttente.bouton.focus();
+    enAttente=null;}
+  function ouvrirModal(form,bouton,label,message){
+    enAttente={form:form,bouton:bouton};
+    modalTexte.textContent=message||
+      (label+' — confirmez-vous, Votre Majesté ? '
+       +'Cette action sera journalisée.');
+    btnOui.textContent=label||'Confirmer';
+    modal.hidden=false;modal.classList.add('open');
+    document.querySelectorAll('.sidebar,.main-wrap').forEach(function(el){
+      if('inert' in el)el.inert=true;});
+    setTimeout(function(){btnNon.focus();},30);}
+  if(modal&&btnOui&&btnNon){
+    btnNon.addEventListener('click',fermerModal);
+    modal.addEventListener('click',function(e){
+      if(e.target===modal)fermerModal();});
+    btnOui.addEventListener('click',function(){
+      if(!enAttente){fermerModal();return;}
+      var form=enAttente.form,bouton=enAttente.bouton;
+      form.dataset.confirme='1';
+      enAttente=null;
+      modal.classList.remove('open');modal.hidden=true;
+      document.querySelectorAll('.sidebar,.main-wrap').forEach(
+        function(el){if('inert' in el)el.inert=false;});
+      if(form.requestSubmit){form.requestSubmit(bouton||undefined);}
+      else{form.submit();}});
+    document.addEventListener('keydown',function(e){
+      if(!modal.classList.contains('open'))return;
+      if(e.key==='Escape'){e.preventDefault();fermerModal();}
+      else if(e.key==='Tab'){
+        e.preventDefault();
+        var cible=document.activeElement===btnOui?btnNon:btnOui;
+        cible.focus();}});}
   // Anti-double-soumission + confirmation des actions destructrices.
+  // Un formulaire peut aussi porter data-confirm="message…" pour
+  // exiger la modale quel que soit le libellé du bouton.
+  var destructeur=/^(Supprimer|Révoquer|Effacer|Détruire|Retirer|Purger|Vider)/;
   document.querySelectorAll('form[method="post"],form[method="POST"]')
     .forEach(function(form){
       form.addEventListener('submit',function(e){
-        var btn=form.querySelector('button[type="submit"],button:not([type])');
+        var btn=e.submitter||
+          form.querySelector('button[type="submit"],button:not([type])');
         var label=btn?btn.textContent.trim():'';
-        if(/^(Supprimer|Révoquer|Effacer|Détruire)/.test(label)
-           &&!form.dataset.confirme){
-          if(!window.confirm(label+' — confirmez-vous, Votre Majesté ?')){
-            e.preventDefault();return;}
-          form.dataset.confirme='1';}
+        var message=form.getAttribute('data-confirm')||
+          (btn?btn.getAttribute('data-confirm'):null);
+        if((message||destructeur.test(label))&&!form.dataset.confirme){
+          if(modal){e.preventDefault();
+            ouvrirModal(form,btn,label,message);return;}
+          // Repli sans modale dans le DOM : ne jamais soumettre
+          // une action destructrice sans confirmation explicite.
+          e.preventDefault();return;}
         if(form.dataset.envoi){e.preventDefault();return;}
         form.dataset.envoi='1';
+        if(btn)btn.setAttribute('aria-busy','true');
         setTimeout(function(){
           form.querySelectorAll('button[type="submit"]').forEach(
             function(b){b.disabled=true;});},0);});});
 })();
 """
+
+# Modale de confirmation partagée + zone de toasts (layout uniquement).
+CONFIRM_HTML = """
+<div id="confirm-modal" role="alertdialog" aria-modal="true"
+     aria-labelledby="confirm-titre" aria-describedby="confirm-texte" hidden>
+  <div class="confirm-box">
+    <div class="kicker">Confirmation impériale</div>
+    <h2 id="confirm-titre">Votre Majesté, confirmez-vous ?</h2>
+    <p id="confirm-texte"></p>
+    <div class="confirm-actions">
+      <button type="button" class="btn secondary" id="confirm-non">Annuler</button>
+      <button type="button" class="btn danger-solid" id="confirm-oui">Confirmer</button>
+    </div>
+  </div>
+</div>
+<div id="toasts"></div>"""
 
 def esc(value) -> str:
     return html.escape("" if value is None else str(value), quote=True)
@@ -674,6 +768,386 @@ tbody tr{transition:background .15s ease}
 }
 """
 
+CSS60 = """
+/* ================================================================
+   V6 — système de composants impérial (couche finale, prioritaire)
+   Jetons d'espacement / typographie / rayons / ombres, composants
+   cohérents (boutons, champs, badges, cartes, tableaux, alertes,
+   toasts, modale de confirmation, squelettes), états complets
+   (hover / focus-visible / active / disabled), responsive tactile,
+   thèmes clair / sombre / OVERDRIVE / pourpre aux contrastes AA.
+   Aucune ressource externe. Les alias sémantiques sont définis sur
+   body{} pour suivre aussi le thème personnalisé injecté en style
+   inline sur <body> par le Pont (variables --bg/--panel/--gold…). */
+/* ---- jetons : échelles ---- */
+:root{
+--space-1:.25rem;--space-2:.5rem;--space-3:.75rem;--space-4:1rem;
+--space-5:1.25rem;--space-6:1.5rem;--space-7:2rem;--space-8:2.75rem;
+--text-xs:.74rem;--text-sm:.86rem;--text-base:1rem;--text-lg:1.13rem;
+--text-xl:1.32rem;--text-2xl:clamp(1.75rem,4vw,2.15rem);
+--leading-tight:1.22;--leading:1.58;--leading-loose:1.75;
+--radius-sm:9px;--radius-md:13px;--radius-lg:18px;--radius-xl:24px;
+--radius-pill:999px;--radius:var(--radius-lg);
+--shadow-sm:0 4px 14px rgba(0,0,0,.32);
+--shadow-md:0 14px 36px rgba(0,0,0,.42);
+--shadow-lg:0 28px 70px rgba(0,0,0,.58);--shadow:var(--shadow-lg);
+--cible:44px;--cible-petite:40px;
+--duree:.16s;--duree-lente:.32s;
+--mono:"Consolas","SF Mono","Liberation Mono",monospace}
+/* ---- jetons sémantiques par thème (défaut : noir et or) ---- */
+body{
+--surface:var(--panel);--surface-2:var(--panel2);--surface-3:var(--panel3);
+--accent:var(--gold);--accent-fort:var(--gold2);--on-accent:#171106;
+--lien:var(--gold2);--lien-survol:#ffe9a3;
+--champ-fond:#0a0c15;--champ-bord:#5a628c;--champ-bord-survol:#7c84ad;
+--table-fond:rgba(13,15,26,.88);--table-entete:rgba(28,33,56,.92);
+--table-zebre:rgba(255,255,255,.025);--table-survol:rgba(212,175,55,.07);
+--voile:rgba(3,4,8,.74);--focus:var(--gold2);
+--danger-fort:#c81e2b;--danger-fort-survol:#a81624;--on-danger:#ffffff;
+--badge-ok-fond:#123528;--badge-ok-texte:#3ddc97;
+--badge-err-fond:#3a1620;--badge-err-texte:#ff8a94;
+--badge-warn-fond:#38270e;--badge-warn-texte:#ffb84d;
+--badge-info-fond:#122f45;--badge-info-texte:#5db9ff;
+--badge-violet-fond:#2a2145;--badge-violet-texte:#b79cff;
+--badge-neutre-fond:#232842;--badge-neutre-texte:#c3c9dd;
+--badge-or-fond:#38300f;--badge-or-texte:#f3d97b;
+--alerte-err-fond:#2b1218;--alerte-err-texte:#ffb3ba;
+--alerte-ok-fond:#0f2b20;--alerte-ok-texte:#a9f2d2;
+--alerte-warn-fond:#2e2110;--alerte-warn-texte:#ffd9a0;
+--alerte-info-fond:#102636;--alerte-info-texte:#b3ddff;
+--squelette:rgba(167,173,196,.16);--squelette-reflet:rgba(240,237,223,.13)}
+body.theme-pourpre{--champ-fond:#140a1f;--champ-bord:#7a5aa8;
+--champ-bord-survol:#9a7cc4;--lien-survol:#f2e7ff;
+--table-fond:rgba(20,10,32,.9);--table-entete:rgba(48,28,78,.92);
+--table-survol:rgba(201,162,255,.09)}
+body.theme-overdrive{--champ-fond:#140408;--champ-bord:#9c4453;
+--champ-bord-survol:#c05a6a;--lien-survol:#ffd6da;
+--table-fond:rgba(24,5,9,.9);--table-entete:rgba(56,14,24,.94);
+--table-survol:rgba(255,70,85,.09);
+--badge-err-fond:#451019;--badge-err-texte:#ffb3ba}
+body.theme-clair{
+--warn:#7a4e00;--faint:#665c42;
+--on-accent:#fffdf4;--lien:#6d5513;--lien-survol:#4a3d0e;
+--champ-fond:#fffef8;--champ-bord:#8a7c55;--champ-bord-survol:#6d6248;
+--table-fond:rgba(255,253,244,.94);--table-entete:#f3ecd9;
+--table-zebre:rgba(117,92,23,.05);--table-survol:rgba(117,92,23,.1);
+--voile:rgba(46,38,16,.55);--focus:#6d5513;
+--shadow-sm:0 4px 14px rgba(80,64,20,.14);
+--shadow-md:0 14px 34px rgba(80,64,20,.17);
+--shadow-lg:0 26px 60px rgba(80,64,20,.22);--shadow:var(--shadow-lg);
+--badge-ok-fond:#dff2e6;--badge-ok-texte:#0a5c3c;
+--badge-err-fond:#fbe3e5;--badge-err-texte:#8f1d27;
+--badge-warn-fond:#f7ead0;--badge-warn-texte:#7a4e00;
+--badge-info-fond:#ddebf8;--badge-info-texte:#0a4d8f;
+--badge-violet-fond:#e9e2fb;--badge-violet-texte:#5b3ea8;
+--badge-neutre-fond:#ece7d8;--badge-neutre-texte:#5c543e;
+--badge-or-fond:#f3e5bd;--badge-or-texte:#6d5513;
+--alerte-err-fond:#fbe3e5;--alerte-err-texte:#8f1d27;
+--alerte-ok-fond:#dff2e6;--alerte-ok-texte:#0a5c3c;
+--alerte-warn-fond:#f7ead0;--alerte-warn-texte:#7a4e00;
+--alerte-info-fond:#ddebf8;--alerte-info-texte:#0a4d8f;
+--squelette:rgba(92,84,62,.16);--squelette-reflet:rgba(255,253,244,.65)}
+/* ---- base ---- */
+html{overflow-x:clip}
+body{font-size:var(--text-base);line-height:var(--leading);
+ overflow-x:clip;-webkit-text-size-adjust:100%}
+main{min-width:0}
+h1{font-size:var(--text-2xl);line-height:var(--leading-tight)}
+h2{font-size:var(--text-xl);line-height:1.3}
+h3{line-height:1.35}
+p,li,td,th{overflow-wrap:break-word}
+code,kbd,.mono{font-family:var(--mono)}
+a{color:var(--lien)}
+a:hover{color:var(--lien-survol)}
+a:active{color:var(--accent)}
+::selection{background:var(--accent);color:var(--on-accent)}
+:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+.skip-link{background:var(--accent);color:var(--on-accent);
+ border-radius:0 0 var(--radius-md) 0;min-height:var(--cible);
+ align-items:center}
+.skip-link:focus{left:0;display:inline-flex}
+/* ---- boutons : primaire / secondaire / ghost / danger, tailles ---- */
+.btn,.btn.primary,.btn-primary{min-height:var(--cible);
+ padding:.72rem 1.4rem;border-radius:var(--radius-md);
+ font-size:.97rem;line-height:1.25;text-align:center;
+ background:linear-gradient(90deg,var(--gold),var(--gold2));
+ color:var(--on-accent);border:1px solid transparent;
+ box-shadow:var(--shadow-sm);cursor:pointer;
+ transition:filter var(--duree),transform var(--duree),
+ background var(--duree),border-color var(--duree),color var(--duree)}
+.btn:hover,.btn.primary:hover{filter:brightness(1.08);
+ transform:translateY(-1px);color:var(--on-accent);text-decoration:none}
+.btn:active{transform:translateY(0);filter:brightness(.96)}
+.btn.secondary,.btn-secondary{background:var(--surface-3);
+ color:var(--text);border:1px solid var(--champ-bord);box-shadow:none}
+.btn.secondary:hover,.btn-secondary:hover{filter:none;
+ border-color:var(--accent);color:var(--text);
+ background:var(--surface-2)}
+.btn.ghost{background:transparent;color:var(--lien);
+ border:1px solid var(--accent);box-shadow:none}
+.btn.ghost:hover{background:var(--table-survol);color:var(--lien-survol);
+ filter:none}
+.btn.danger{background:transparent;color:var(--badge-err-texte);
+ border:1px solid var(--danger);box-shadow:none;
+ padding:.55rem 1rem;min-height:var(--cible-petite)}
+.btn.danger:hover{background:var(--badge-err-fond);
+ color:var(--badge-err-texte);filter:none}
+.btn.danger-solid{background:var(--danger-fort);color:var(--on-danger);
+ border:1px solid transparent;box-shadow:var(--shadow-sm)}
+.btn.danger-solid:hover{background:var(--danger-fort-survol);
+ color:var(--on-danger);filter:none}
+.btn.small{min-height:var(--cible-petite);padding:.5rem 1rem;
+ font-size:var(--text-sm)}
+.btn.large,.btn-lg{min-height:52px;padding:.9rem 1.9rem;
+ font-size:var(--text-lg);border-radius:var(--radius-lg)}
+.btn.block{width:100%}
+.btn:disabled,button:disabled,.btn[aria-disabled="true"]{
+ opacity:.48;cursor:not-allowed;transform:none!important;
+ filter:grayscale(.35);pointer-events:none}
+.btn[aria-busy="true"]{cursor:progress;opacity:.85}
+.btn[aria-busy="true"]::after{content:"";width:1em;height:1em;flex:none;
+ border-radius:50%;border:2px solid currentColor;
+ border-top-color:transparent;animation:tourne .8s linear infinite}
+@keyframes tourne{to{transform:rotate(360deg)}}
+/* ---- champs ---- */
+label{font-size:var(--text-sm);margin:var(--space-4) 0 var(--space-2)}
+input,select,textarea{background:var(--champ-fond);
+ border:1px solid var(--champ-bord);color:var(--text);
+ padding:.78rem .95rem;border-radius:var(--radius-md);
+ font-size:1rem;line-height:1.4;min-height:var(--cible)}
+textarea{min-height:calc(var(--cible) * 2)}
+input:hover,select:hover,textarea:hover{border-color:var(--champ-bord-survol)}
+input:focus,select:focus,textarea:focus{outline:3px solid var(--focus);
+ outline-offset:1px;border-color:var(--accent);box-shadow:none}
+input::placeholder,textarea::placeholder{color:var(--faint);opacity:1}
+input:disabled,select:disabled,textarea:disabled{opacity:.55;
+ cursor:not-allowed;background:var(--surface-2)}
+input[readonly],textarea[readonly]{background:var(--surface-2);
+ border-style:dashed}
+input[aria-invalid="true"],select[aria-invalid="true"],
+textarea[aria-invalid="true"]{border-color:var(--danger);
+ box-shadow:0 0 0 2px var(--badge-err-fond)}
+input[type="checkbox"],input[type="radio"]{width:22px;height:22px;
+ min-height:0;flex:none;accent-color:var(--accent);cursor:pointer}
+input[type="color"]{padding:.3rem;cursor:pointer}
+input[type="file"]{padding:.55rem .8rem;cursor:pointer}
+input[type="range"]{accent-color:var(--accent);padding:0;border:none;
+ background:transparent}
+.field{margin-bottom:var(--space-4)}
+.field-hint{display:block;color:var(--muted);font-size:var(--text-sm);
+ margin-top:var(--space-1);line-height:1.5}
+.field-error{display:block;color:var(--badge-err-texte);
+ font-size:var(--text-sm);font-weight:700;margin-top:var(--space-1)}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));
+ gap:var(--space-4)}
+.switch{min-height:var(--cible);padding:var(--space-1) 0}
+.switch input{transform:none}
+/* ---- badges ---- */
+.badge{font-size:var(--text-xs);padding:.22rem .68rem;
+ border-radius:var(--radius-pill);line-height:1.45}
+.badge.on,.badge.ok{background:var(--badge-ok-fond);
+ color:var(--badge-ok-texte);border-color:var(--badge-ok-texte)}
+.badge.off,.badge.err,.badge.err-b{background:var(--badge-err-fond);
+ color:var(--badge-err-texte);border-color:var(--badge-err-texte)}
+.badge.warn{background:var(--badge-warn-fond);
+ color:var(--badge-warn-texte);border-color:var(--badge-warn-texte)}
+.badge.info{background:var(--badge-info-fond);
+ color:var(--badge-info-texte);border-color:var(--badge-info-texte)}
+.badge.violet{background:var(--badge-violet-fond);
+ color:var(--badge-violet-texte);border-color:var(--badge-violet-texte)}
+.badge.muted-b,.badge.neutral{background:var(--badge-neutre-fond);
+ color:var(--badge-neutre-texte);border-color:var(--badge-neutre-texte)}
+.badge.gold{background:var(--badge-or-fond);color:var(--badge-or-texte);
+ border-color:var(--badge-or-texte)}
+.role{background:linear-gradient(90deg,var(--gold),var(--gold2));
+ color:var(--on-accent)}
+.notif-badge{background:var(--danger-fort);color:var(--on-danger)}
+/* ---- cartes ---- */
+.grid{grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr));
+ gap:var(--space-5)}
+.grid>*{min-width:0}
+.card{border-radius:var(--radius-lg);padding:var(--space-6);
+ box-shadow:var(--shadow-md);min-width:0;overflow-wrap:break-word}
+.card.hoverable,.link-card{transition:transform var(--duree),
+ border-color var(--duree),box-shadow var(--duree)}
+.card.hoverable:hover,.link-card:hover{transform:translateY(-3px);
+ border-color:var(--accent);box-shadow:var(--shadow-lg)}
+.link-card:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+.card:focus-within{border-color:var(--accent)}
+.empty{border-radius:var(--radius-lg);color:var(--muted)}
+pre.doc{border-radius:var(--radius-lg);overflow-x:auto;
+ line-height:var(--leading-loose)}
+/* ---- tableaux : défilement, en-tête collant, zébrure ---- */
+.table-wrap{overflow:auto;-webkit-overflow-scrolling:touch;
+ max-height:min(78vh,900px);border-radius:var(--radius-lg);
+ box-shadow:var(--shadow-md);overscroll-behavior:contain}
+table{background:var(--table-fond)}
+thead th{position:sticky;top:0;z-index:2;background:var(--table-entete);
+ color:var(--muted);box-shadow:inset 0 -1px 0 var(--line)}
+tbody tr:nth-child(even){background:var(--table-zebre)}
+tbody tr:hover{background:var(--table-survol)}
+tbody tr:focus-within{background:var(--table-survol)}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+caption{caption-side:top;text-align:left;padding:var(--space-3) var(--space-4);
+ color:var(--muted);font-weight:700}
+/* ---- alertes ---- */
+.alert{border-radius:var(--radius-md);padding:var(--space-4) var(--space-5);
+ border-left-width:5px}
+.alert.err{background:var(--alerte-err-fond);color:var(--alerte-err-texte);
+ border-color:var(--danger)}
+.alert.ok{background:var(--alerte-ok-fond);color:var(--alerte-ok-texte);
+ border-color:var(--badge-ok-texte)}
+.alert.warn{background:var(--alerte-warn-fond);color:var(--alerte-warn-texte);
+ border-color:var(--badge-warn-texte)}
+.alert.info{background:var(--alerte-info-fond);color:var(--alerte-info-texte);
+ border-color:var(--badge-info-texte)}
+/* ---- navigation ---- */
+.navlink{min-height:var(--cible)}
+.navlink:active{background:var(--table-survol)}
+.navlink[aria-current="page"]{color:var(--lien);
+ background:linear-gradient(90deg,var(--table-survol),transparent);
+ border-color:var(--line-soft);box-shadow:inset 3px 0 0 var(--accent)}
+.palette-open{min-height:var(--cible)}
+.pagination a,.pagination span{min-height:var(--cible)}
+.pagination [aria-current="page"]{color:var(--on-accent)}
+/* ---- toasts ---- */
+#toasts{position:fixed;right:var(--space-4);bottom:var(--space-4);
+ z-index:120;display:flex;flex-direction:column;gap:var(--space-3);
+ width:min(380px,calc(100vw - 2rem));pointer-events:none}
+.toast{pointer-events:auto;display:flex;gap:var(--space-3);
+ align-items:flex-start;background:linear-gradient(165deg,
+ var(--surface-2),var(--surface));color:var(--text);
+ border:1px solid var(--line);border-left:5px solid var(--accent);
+ border-radius:var(--radius-md);box-shadow:var(--shadow-lg);
+ padding:var(--space-4);line-height:1.5;
+ animation:toast-in var(--duree-lente) ease both}
+.toast.ok{border-left-color:var(--badge-ok-texte)}
+.toast.err{border-left-color:var(--danger)}
+.toast.warn{border-left-color:var(--badge-warn-texte)}
+.toast.info{border-left-color:var(--badge-info-texte)}
+.toast p{flex:1;min-width:0}
+.toast-close{flex:none;width:var(--cible-petite);height:var(--cible-petite);
+ border-radius:var(--radius-sm);border:1px solid var(--line);
+ background:transparent;color:var(--muted);cursor:pointer;font-size:1rem}
+.toast-close:hover{color:var(--text);border-color:var(--accent)}
+.toast.sortie{opacity:0;transform:translateY(8px);
+ transition:opacity var(--duree),transform var(--duree)}
+@keyframes toast-in{from{opacity:0;transform:translateY(14px)}
+ to{opacity:1;transform:none}}
+/* ---- modale de confirmation (remplace confirm() natif) ---- */
+#confirm-modal{position:fixed;inset:0;z-index:130;background:var(--voile);
+ display:none;align-items:center;justify-content:center;
+ padding:var(--space-4)}
+#confirm-modal.open{display:flex}
+.confirm-box{width:min(480px,100%);max-height:calc(100vh - 2rem);
+ overflow-y:auto;background:linear-gradient(165deg,var(--surface-2),
+ var(--surface));border:1px solid var(--accent);
+ border-radius:var(--radius-xl);box-shadow:var(--shadow-lg);
+ padding:var(--space-7);animation:rise var(--duree-lente) ease both}
+.confirm-box h2{margin-bottom:var(--space-3)}
+.confirm-box p{color:var(--muted);line-height:var(--leading-loose)}
+.confirm-actions{display:flex;gap:var(--space-3);flex-wrap:wrap;
+ justify-content:flex-end;margin-top:var(--space-6)}
+.confirm-actions .btn{flex:1 1 160px}
+/* ---- squelettes de chargement ---- */
+.skeleton{position:relative;overflow:hidden;background:var(--squelette);
+ border-radius:var(--radius-md);min-height:1rem}
+.skeleton::after{content:"";position:absolute;inset:0;
+ background:linear-gradient(100deg,transparent 30%,
+ var(--squelette-reflet) 50%,transparent 70%);
+ animation:squelette 1.5s ease-in-out infinite}
+@keyframes squelette{from{transform:translateX(-100%)}
+ to{transform:translateX(100%)}}
+.skeleton-card{padding:var(--space-6);display:grid;gap:var(--space-3);
+ border:1px solid var(--line);border-radius:var(--radius-lg);
+ background:var(--surface)}
+.skeleton-title{height:1.5rem;width:55%}
+.skeleton-line{height:.95rem}
+.skeleton-line.courte{width:68%}
+.skeleton-avatar{width:52px;height:52px;border-radius:50%}
+/* ---- divers composants existants harmonisés ---- */
+.gauge,.progress,.poll-bar{background:var(--squelette)}
+.chat-shell{border-radius:var(--radius-lg)}
+.suggestions button{min-height:var(--cible-petite);color:var(--lien);
+ border-color:var(--accent)}
+.suggestions button:hover{color:var(--lien-survol)}
+.suggestions button:active{transform:translateY(1px)}
+#intro-skip{min-height:var(--cible)}
+.palette-close{min-width:var(--cible);min-height:var(--cible)}
+.actions{gap:var(--space-2)}
+.searchbar{gap:var(--space-3)}
+.searchbar input{min-width:min(200px,100%)}
+::-webkit-scrollbar{width:11px;height:11px}
+::-webkit-scrollbar-thumb{background:var(--champ-bord);
+ border-radius:var(--radius-pill);border:2px solid transparent;
+ background-clip:content-box}
+::-webkit-scrollbar-track{background:transparent}
+/* ---- responsive ---- */
+@media(max-width:920px){
+ .sidebar{max-height:none}
+ .navlink{min-height:var(--cible);padding:.55rem .75rem}
+ .sidebar-foot .btn{min-height:var(--cible-petite)}
+ main{padding:1.5rem 1rem 2.4rem}
+ .table-wrap{max-height:min(72vh,760px)}
+}
+@media(max-width:640px){
+ :root{--cible:46px}
+ h1{font-size:1.68rem}
+ .grid,.stats-grid{grid-template-columns:1fr}
+ .card{padding:var(--space-5)}
+ .actions .btn{flex:1 1 auto}
+ .searchbar{flex-direction:column;align-items:stretch}
+ .searchbar select,.searchbar .btn{width:100%}
+ .inline-form{flex-direction:column;align-items:stretch}
+ .inline-form .btn{width:100%}
+ table{min-width:520px}
+ th,td{padding:.75rem .8rem}
+ .confirm-box{padding:var(--space-6)}
+ .confirm-actions{flex-direction:column-reverse}
+ .confirm-actions .btn{width:100%}
+ #toasts{right:.6rem;bottom:.6rem;width:calc(100vw - 1.2rem)}
+ .hero-left{padding:2.2rem 1.2rem .5rem}
+ .hero-right{padding:1.1rem}
+ .login-card{padding:1.6rem 1.3rem;border-radius:var(--radius-xl)}
+ .chat-form{flex-direction:column}
+ .chat-form .btn{width:100%}
+ .msg{max-width:94%}
+ footer{padding:1.2rem .8rem}
+}
+/* ---- mouvement réduit, couleurs forcées, impression ---- */
+@media(prefers-reduced-motion:reduce){
+ *,*::before,*::after{animation-duration:.001s!important;
+  animation-iteration-count:1!important;transition-duration:.001s!important;
+  scroll-behavior:auto!important}
+ .skeleton::after,.btn[aria-busy="true"]::after{animation:none!important}
+ .card.hoverable:hover,.link-card:hover,.btn:hover{transform:none}
+}
+@media(forced-colors:active){
+ .btn,.badge,.alert,.card,.toast,.confirm-box,input,select,textarea{
+  border:1px solid ButtonText}
+ :focus-visible{outline:3px solid Highlight}
+ .skeleton{background:GrayText}
+}
+@media print{
+ #toasts,#confirm-modal,#palette,#shortcuts,.sidebar,footer,.btn,
+ .pagination,.skip-link,form,.no-print{display:none!important}
+ body{background:#fff!important;color:#111}
+ .has-sidebar .main-wrap{margin:0}
+ main{max-width:none;padding:0}
+ .card,.table-wrap,.empty,.alert{border:1px solid #999;box-shadow:none;
+  break-inside:avoid;background:#fff!important;color:#111}
+ .table-wrap{overflow:visible;max-height:none}
+ table{background:#fff;min-width:0}
+ thead th{position:static;background:#eee;color:#111}
+ tbody tr{background:#fff!important}
+ th,td{border-bottom:1px solid #bbb}
+ a{color:#111;text-decoration:underline}
+ .muted,.sub,.field-hint{color:#333}
+ h1,h2,h3,.big{color:#111}
+ @page{margin:16mm}
+}
+"""
+
 EMPTY_SVG = (
     '<svg class="empty-svg" viewBox="0 0 64 64" fill="none" '
     'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
@@ -683,6 +1157,31 @@ EMPTY_SVG = (
     '<path d="M22 40 L25 27 L30 34 L32 25 L34 34 L39 27 L42 40 Z" '
     'fill="currentColor" stroke="none" opacity=".8"/>'
     '<path d="M22 44h20"/></svg>')
+
+
+def squelette_html(lignes: int = 3,
+                   message: str = "Chargement en cours, Votre Majesté…"
+                   ) -> str:
+    """Squelette de chargement accessible (annoncé, décor masqué).
+
+    À afficher pendant une attente côté client ; le bloc visuel est
+    aria-hidden, seul le message role=status est lu. L'animation de
+    reflet est coupée par prefers-reduced-motion (CSS60).
+    """
+    try:
+        lignes = int(lignes)
+    except (TypeError, ValueError):
+        lignes = 3
+    lignes = min(max(lignes, 1), 8)
+    corps = ['<div class="skeleton skeleton-title"></div>']
+    for i in range(lignes):
+        courte = " courte" if i == lignes - 1 else ""
+        corps.append(f'<div class="skeleton skeleton-line{courte}"></div>')
+    return (f'<div class="skeleton-card" role="status" '
+            f'aria-label="{esc(message)}">'
+            f'<span class="sr-only">{esc(message)}</span>'
+            f'<div aria-hidden="true" style="display:contents">'
+            + "".join(corps) + "</div></div>")
 
 
 def etat_vide(message: str, action_html: str = "") -> str:
@@ -875,6 +1374,8 @@ def _associer_labels_html(s: str) -> str:
 _ALERT_ICONS = {
     "err": '<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5h.01"/>',
     "ok": '<circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>',
+    "warn": '<path d="M12 3 22 20H2Z"/><path d="M12 10v5M12 17.8h.01"/>',
+    "info": '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/>',
 }
 
 
@@ -882,6 +1383,8 @@ def _alert(message: str, kind: str = "err", conseil: str = "") -> str:
     """Message exemplaire : rôle ARIA, icône, action corrective si utile."""
     if not message:
         return ""
+    if kind not in _ALERT_ICONS:
+        kind = "err"
     role = "alert" if kind == "err" else "status"
     if kind == "err" and not conseil:
         bas = message.lower()
@@ -910,7 +1413,7 @@ def _head(title: str) -> str:
 <link rel="icon" href="{FAVICON}">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#0b0c14">
-<style>{CSS}{CSS25}{CSS50}{CSS55}</style></head>"""
+<style>{CSS}{CSS25}{CSS50}{CSS55}{CSS60}</style></head>"""
 
 
 def layout(title: str, body: str, user=None, csrf: str = "",
@@ -921,7 +1424,9 @@ def layout(title: str, body: str, user=None, csrf: str = "",
             if permission and not user.can(permission):
                 return ""
             cls = "navlink active" if active == path else "navlink"
-            return f'<a class="{cls}" href="{path}">{_icon(icon)}{label}</a>'
+            courant = ' aria-current="page"' if active == path else ""
+            return (f'<a class="{cls}" href="{path}"{courant}>'
+                    f'{_icon(icon)}{label}</a>')
 
         sidebar = f"""
         <aside class="sidebar"><nav aria-label="Navigation impériale">
@@ -991,6 +1496,14 @@ def layout(title: str, body: str, user=None, csrf: str = "",
           {link('/v55/reports', 'control', 'Rapports et graphiques', 'reports.view')}
           {link('/v55/guardians-queue', 'personnel', 'File des Gardiens', 'guardians.queue.view')}
           {link('/v55/help', 'search', "Centre d'aide", 'help.view')}
+          <div class="nav-section">V6.0 Profondeur</div>
+          {link('/v60', 'control', 'Centre V6.0', 'v60.view')}
+          {link('/v60/favoris', 'archives', 'Vos favoris', 'favorites.use')}
+          {link('/v60/listes/decisions', 'decisions', 'Listes et vues', 'savedviews.use')}
+          {link('/v60/import', 'archives', 'Import guidé', 'v60.view')}
+          {link('/v60/notifications', 'notifications', 'Temps réel', 'events.stream')}
+          {link('/v60/corbeille', 'archives', 'Corbeille unifiée', 'trash.manage')}
+          {link('/aide', 'search', 'Guide impérial', 'help.view')}
           <div class="nav-section">Système</div>
           {link('/notifications', 'notifications', 'Notifications' + (f' <span class="notif-badge">{unread}</span>' if unread else ''), 'notifications.view')}
           {link('/vault', 'vault', 'Coffre-fort', 'vault.manage')}
@@ -1017,7 +1530,8 @@ def layout(title: str, body: str, user=None, csrf: str = "",
     theme = getattr(user, "theme", "noir-or") if user is not None else "noir-or"
     body_class = (f' class="has-sidebar theme-{esc(theme)}"'
                   if user is not None else f' class="theme-{esc(theme)}"')
-    palette = (PALETTE_HTML + SHORTCUTS_HTML) if user is not None else ""
+    palette = ((PALETTE_HTML + SHORTCUTS_HTML + CONFIRM_HTML)
+               if user is not None else "")
     return associer_labels(f"""{_head(title)}
 <body{body_class}{f' style="{esc(theme_css)}"' if theme_css else ""}><a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu">{body}</main>
 <footer>IMPERIUM OS v{esc(__version__)} · <span class="gold">« Vie, peuple ensemble »</span> ·

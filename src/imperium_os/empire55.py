@@ -53,6 +53,8 @@ from datetime import datetime, timezone
 
 from .db import iso, utcnow
 from .empire30 import GUARDIANS
+from .hardening60 import (Hardening60Error, loads_json_bounded,
+                          strip_bidi_controls)
 
 SCHEMA_VERSION_55 = 7
 
@@ -169,6 +171,12 @@ MAX_IMPORT_CHARS = 2 * 1024 * 1024
 MAX_IMPORT_ITEMS = 200
 PAGE_SIZE_DEFAULT = 20
 PAGE_SIZE_MAX = 100
+# Plafonds V6 anti-gonflement (par compte sauf mention contraire).
+MAX_MESSAGES_PER_USER = 5000
+MAX_DOCS_PER_USER = 1000
+MAX_DOC_VERSIONS = 50
+MAX_RULES_PER_USER = 100
+MAX_QUEUE_PENDING = 500
 
 VISIBILITIES = ("privé", "partagé")
 PRIORITIES = ("Basse", "Normale", "Haute", "Impériale")
@@ -322,7 +330,7 @@ def render_markdown_safe(source):
     """Rend un sous-ensemble Markdown sûr : titres, paragraphes, listes,
     citations, code, gras/italique, liens http(s). Le HTML brut est
     échappé, jamais interprété."""
-    source = str(source or "")[:MAX_DOC_BODY]
+    source = str(source or "").replace("\x00", "")[:MAX_DOC_BODY]
     out, paragraph, list_items, list_tag = [], [], [], None
     in_code, code_lines = False, []
 
@@ -770,7 +778,10 @@ HELP_TOPICS = (
              "signature : version, taille et empreinte SHA-256 du ZIP y "
              "sont scellées. Avant installation, IMPERIUM OS vérifie "
              "l'empreinte, la taille, la signature et la version "
-             "(rétrogradation refusée). En politique stricte (défaut), "
+             "(rétrogradation refusée). En politique permissive (défaut, "
+             "car le ZIP GitHub de Sa Majesté n'est pas signé), un "
+             "paquet non signé est accepté avec avertissement ; en "
+             "politique stricte, "
              "un paquet non signé est refusé ; une signature présente "
              "mais invalide est toujours refusée, quelle que soit la "
              "politique. Limite honnête : HMAC est symétrique, la clé "
@@ -1045,6 +1056,11 @@ class V55Service:
             if not original:
                 raise V55Error("Message d'origine introuvable.")
             reply_to = original["id"]
+        if self._count(
+                "SELECT COUNT(*) FROM v55_messages WHERE sender_id = ?",
+                (user.id,)) >= MAX_MESSAGES_PER_USER:
+            raise V55Error("Boîte d'envoi pleine : supprimez d'anciens "
+                           "messages avant d'en envoyer d'autres.")
         message_id = self.db.execute(
             "INSERT INTO v55_messages(sender_id, recipient_id, reply_to_id,"
             " subject, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1123,7 +1139,7 @@ class V55Service:
     # --------------------------------------------------------------- fichiers
     @staticmethod
     def sanitize_filename(name):
-        name = str(name or "").replace("\\", "/").split("/")[-1]
+        name = strip_bidi_controls(name).replace("\\", "/").split("/")[-1]
         name = re.sub(r"[\x00-\x1f\x7f\"']", "", name).strip(" .")
         return name[:180]
 
@@ -1138,6 +1154,12 @@ class V55Service:
                 "percent": round(100 * used / QUOTA_BYTES_PER_USER, 1)}
 
     def upload_file(self, user, filename, data, visibility="privé", ip=""):
+        # V6 : quota vérifié et insertion sérialisés — des dépôts
+        # parallèles ne dépassent plus le quota ni le nombre de fichiers.
+        with self.db.serialized():
+            return self._upload_file(user, filename, data, visibility, ip)
+
+    def _upload_file(self, user, filename, data, visibility="privé", ip=""):
         name = self.sanitize_filename(filename)
         if not name or "." not in name:
             raise V55Error("Nom de fichier invalide (extension requise).")
@@ -1166,6 +1188,19 @@ class V55Service:
                 data.decode("utf-8")
             except UnicodeDecodeError:
                 raise V55Error("Fichier texte non UTF-8 : dépôt refusé.")
+        digest = hashlib.sha256(data).hexdigest()
+        existing = self.db.query_one(
+            "SELECT id FROM v55_files WHERE owner_id = ? AND sha256 = ?",
+            (user.id, digest))
+        if existing:
+            # Anti-doublon : même contenu, même compte. Le nom et la
+            # visibilité demandés sont appliqués (V6 : avant, un dépôt
+            # « partagé » d'un contenu déjà privé restait privé en
+            # silence), sans consommer de quota supplémentaire.
+            self.db.execute(
+                "UPDATE v55_files SET name = ?, visibility = ? WHERE id = ?",
+                (name, visibility, existing["id"]))
+            return existing["id"]
         usage = self.quota_usage(user)
         if usage["files"] >= MAX_FILES_PER_USER:
             raise V55Error(f"Nombre maximal de fichiers atteint "
@@ -1175,12 +1210,6 @@ class V55Service:
                 "Quota dépassé : "
                 f"{usage['used_bytes']} / {QUOTA_BYTES_PER_USER} octets "
                 "déjà utilisés.")
-        digest = hashlib.sha256(data).hexdigest()
-        existing = self.db.query_one(
-            "SELECT id FROM v55_files WHERE owner_id = ? AND sha256 = ?",
-            (user.id, digest))
-        if existing:  # anti-doublon : même contenu, même compte
-            return existing["id"]
         file_id = self.db.execute(
             "INSERT INTO v55_files(owner_id, name, content_type, size,"
             " sha256, visibility, data, created_at)"
@@ -1249,6 +1278,10 @@ class V55Service:
         if visibility not in VISIBILITIES:
             raise V55Error("Visibilité inconnue (privé ou partagé).")
         body_md = str(body_md or "")[:MAX_DOC_BODY]
+        if self._count(
+                "SELECT COUNT(*) FROM v55_rich_documents WHERE owner_id = ?",
+                (user.id,)) >= MAX_DOCS_PER_USER:
+            raise V55Error("Nombre maximal de documents atteint.")
         now = iso(utcnow())
         doc_id = self.db.execute(
             "INSERT INTO v55_rich_documents(owner_id, title, body_md,"
@@ -1310,16 +1343,30 @@ class V55Service:
         if visibility not in VISIBILITIES:
             raise V55Error("Visibilité inconnue (privé ou partagé).")
         body_md = str(body_md or "")[:MAX_DOC_BODY]
-        new_version = document["version"] + 1
         now = iso(utcnow())
-        self.db.execute(
-            "UPDATE v55_rich_documents SET title = ?, body_md = ?,"
-            " visibility = ?, version = ?, updated_at = ? WHERE id = ?",
-            (title, body_md, visibility, new_version, now, document["id"]))
-        self.db.execute(
-            "INSERT INTO v55_rich_document_versions(document_id, version,"
-            " title, body_md, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
-            (document["id"], new_version, title, body_md, now, user.username))
+        # V6 : version incrémentée atomiquement (UPDATE conditionnel sur
+        # l'ancienne version) et historique borné aux 50 dernières.
+        with self.db.serialized():
+            current = self._owned_document(user, document["id"])
+            new_version = current["version"] + 1
+            changed = self.db.execute_rowcount(
+                "UPDATE v55_rich_documents SET title = ?, body_md = ?,"
+                " visibility = ?, version = ?, updated_at = ?"
+                " WHERE id = ? AND version = ?",
+                (title, body_md, visibility, new_version, now,
+                 document["id"], current["version"]))
+            if changed != 1:
+                raise V55Error("Document modifié entre-temps : rechargez.")
+            self.db.execute(
+                "INSERT INTO v55_rich_document_versions(document_id,"
+                " version, title, body_md, created_at, created_by)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (document["id"], new_version, title, body_md, now,
+                 user.username))
+            self.db.execute(
+                "DELETE FROM v55_rich_document_versions"
+                " WHERE document_id = ? AND version <= ?",
+                (document["id"], new_version - MAX_DOC_VERSIONS))
         self.db.audit("v55.document.maj", user.id, user.username,
                       f"{title} (v{new_version})", ip)
         return new_version
@@ -1608,6 +1655,10 @@ class V55Service:
         if not name:
             raise V55Error("Le nom de la règle est obligatoire.")
         spec, clean_actions = self.validate_rule(conditions, actions, logic)
+        if self._count(
+                "SELECT COUNT(*) FROM v55_visual_rules WHERE owner_id = ?",
+                (user.id,)) >= MAX_RULES_PER_USER:
+            raise V55Error("Nombre maximal de règles atteint (100).")
         rule_id = self.db.execute(
             "INSERT INTO v55_visual_rules(owner_id, name, conditions_json,"
             " actions_json, enabled, created_at) VALUES (?, ?, ?, ?, 1, ?)",
@@ -1683,8 +1734,9 @@ class V55Service:
                     "INSERT INTO quality_log(created_at, kind, summary,"
                     " details) VALUES (?, 'regle-visuelle', ?, ?)",
                     (now, text[:500], rule_name))
-        except sqlite3.Error as exc:
-            raise V55Error(f"Action {action['kind']} impossible : {exc}")
+        except sqlite3.Error:
+            raise V55Error(
+                f"Action {action['kind']} impossible pour le moment.")
 
     def run_visual_rules(self, user, ip=""):
         """Exécute vos règles actives. Anti-doublon : un même
@@ -1709,19 +1761,26 @@ class V55Service:
             marker = hashlib.sha256(json.dumps(
                 [rule["id"], today, relevant], sort_keys=True).encode()
             ).hexdigest()
-            if self.db.query_one(
-                    "SELECT id FROM v55_visual_rule_runs WHERE marker = ?",
-                    (marker,)):
-                continue
             summary = "; ".join(
                 f"{RULE_FIELDS[c['field']]} = {relevant[c['field']]}"
                 f" {c['op']} {c['value']}" for c in spec["conditions"])
-            for action in rule["actions"]:
-                self._apply_rule_action(user, action, rule["name"])
-            self.db.execute(
-                "INSERT INTO v55_visual_rule_runs(rule_id, marker, summary,"
-                " created_at) VALUES (?, ?, ?, ?)",
-                (rule["id"], marker, summary[:500], iso(utcnow())))
+            # V6 : marqueur réservé AVANT les actions, le tout sérialisé —
+            # ni doublon parallèle, ni actions rejouées après un échec
+            # partiel (le marqueur UNIQUE tranche).
+            with self.db.serialized():
+                if self.db.query_one(
+                        "SELECT id FROM v55_visual_rule_runs"
+                        " WHERE marker = ?", (marker,)):
+                    continue
+                try:
+                    self.db.execute(
+                        "INSERT INTO v55_visual_rule_runs(rule_id, marker,"
+                        " summary, created_at) VALUES (?, ?, ?, ?)",
+                        (rule["id"], marker, summary[:500], iso(utcnow())))
+                except sqlite3.IntegrityError:
+                    continue
+                for action in rule["actions"]:
+                    self._apply_rule_action(user, action, rule["name"])
             produced.append(f"{rule['name']} : {summary}")
         if produced:
             self.db.audit("v55.regles.executees", user.id, user.username,
@@ -1729,18 +1788,23 @@ class V55Service:
         return produced
 
     # ------------------------------------------------ rapports et graphiques
-    def activity_by_day(self, days=14):
+    def activity_by_day(self, days=14, user=None):
         days = _bounded_int(days, 14, 1, 90)
+        # V6 : sans audit.view, seuls vos propres événements comptent.
+        scope, params = "", (f"-{days - 1} days",)
+        if user is not None and not user.can("audit.view"):
+            scope, params = " AND actor_id = ?", (f"-{days - 1} days",
+                                                  user.id)
         rows = self.db.query(
             "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n"
-            " FROM audit_log WHERE created_at >= date('now', ?)"
-            " GROUP BY day ORDER BY day", (f"-{days - 1} days",))
+            f" FROM audit_log WHERE created_at >= date('now', ?){scope}"
+            " GROUP BY day ORDER BY day", params)
         return [(row["day"][5:], row["n"]) for row in rows]
 
     def chart_series(self, user):
         summary = self.hub_summary(user)
         return {
-            "activite": self.activity_by_day(14),
+            "activite": self.activity_by_day(14, user=user),
             "modules": [
                 ("Messages non lus", summary["unread"]),
                 ("Fichiers", summary["files"]),
@@ -1754,9 +1818,18 @@ class V55Service:
     def report_sections(self, user):
         summary = self.hub_summary(user)
         quota = self.quota_usage(user)
-        recent = [dict(r) for r in self.db.query(
-            "SELECT created_at, actor_username, event, details FROM audit_log"
-            " ORDER BY id DESC LIMIT 30")]
+        # V6 : l'audit global est réservé à audit.view (fuite corrigée :
+        # tout AGENT lisait les 30 derniers événements de l'Empire dans
+        # son rapport). Sans ce droit : vos événements uniquement.
+        if user.can("audit.view"):
+            recent = [dict(r) for r in self.db.query(
+                "SELECT created_at, actor_username, event, details"
+                " FROM audit_log ORDER BY id DESC LIMIT 30")]
+        else:
+            recent = [dict(r) for r in self.db.query(
+                "SELECT created_at, actor_username, event, details"
+                " FROM audit_log WHERE actor_id = ?"
+                " ORDER BY id DESC LIMIT 30", (user.id,))]
         return [
             ("État de vos modules V5.5", [
                 f"Messages non lus : {summary['unread']}",
@@ -1825,7 +1898,8 @@ class V55Service:
                 " s.username AS sender, r.username AS recipient"
                 " FROM v55_messages m JOIN users s ON s.id = m.sender_id"
                 " JOIN users r ON r.id = m.recipient_id"
-                " WHERE m.sender_id = ? OR m.recipient_id = ?"
+                " WHERE (m.sender_id = ? AND m.sender_deleted = 0)"
+                " OR (m.recipient_id = ? AND m.recipient_deleted = 0)"
                 " ORDER BY m.id LIMIT ?", (user.id, user.id, MAX_IMPORT_ITEMS))]
         if module == "favoris":
             return [{"topic_id": row["topic_id"]} for row in self.db.query(
@@ -1892,9 +1966,10 @@ class V55Service:
         if not isinstance(payload, str) or len(payload) > MAX_IMPORT_CHARS:
             raise V55Error("Charge d'import trop volumineuse (2 Mio max).")
         try:
-            parsed = json.loads(payload)
-        except ValueError:
-            raise V55Error("JSON invalide.")
+            parsed = loads_json_bounded(payload,
+                                        max_chars=MAX_IMPORT_CHARS)
+        except (ValueError, Hardening60Error):
+            raise V55Error("JSON invalide ou trop imbriqué.")
         if not isinstance(parsed, dict) \
                 or parsed.get("format") != "imperium-v55/1":
             raise V55Error("Format attendu : imperium-v55/1 "
@@ -1963,20 +2038,31 @@ class V55Service:
     def import_csv_documents(self, user, payload, ip=""):
         if not isinstance(payload, str) or len(payload) > MAX_IMPORT_CHARS:
             raise V55Error("Charge d'import trop volumineuse (2 Mio max).")
+        if "\x00" in payload:
+            raise V55Error("CSV illisible (octet NUL interdit) : "
+                           "import refusé.")
         first_line = payload.splitlines()[0] if payload.splitlines() else ""
         delimiter = ";" if ";" in first_line else ","
         reader = csv.DictReader(io.StringIO(payload), delimiter=delimiter)
         if not reader.fieldnames or "title" not in reader.fieldnames:
             raise V55Error("CSV attendu avec en-tête title;body_md;visibility.")
         imported = ignored = 0
-        for row in list(reader)[:MAX_IMPORT_ITEMS]:
-            try:
-                self.create_rich_document(
-                    user, row.get("title"), row.get("body_md", ""),
-                    row.get("visibility") or "privé", ip)
-                imported += 1
-            except V55Error:
-                ignored += 1
+        try:
+            # V6 : lecture bornée ligne à ligne (pas de matérialisation
+            # complète), erreurs CSV (champ géant, NUL) = refus propre.
+            for index, row in enumerate(reader):
+                if index >= MAX_IMPORT_ITEMS:
+                    break
+                try:
+                    self.create_rich_document(
+                        user, row.get("title"), row.get("body_md", ""),
+                        row.get("visibility") or "privé", ip)
+                    imported += 1
+                except V55Error:
+                    ignored += 1
+        except csv.Error:
+            raise V55Error("CSV illisible (champ trop grand ou octet "
+                           "interdit) : import refusé.")
         self.db.audit("v55.transfert.import", user.id, user.username,
                       f"documents (csv) : {imported} importé(s),"
                       f" {ignored} ignoré(s)", ip)
@@ -2112,6 +2198,12 @@ class V55Service:
             if parsed is None:
                 raise V55Error("Échéance invalide (AAAA-MM-JJ HH:MM).")
             scheduled_for = parsed.strftime("%Y-%m-%d %H:%M")
+        if self._count(
+                "SELECT COUNT(*) FROM v55_guardian_queue"
+                " WHERE status IN ('En file','Prête','En cours')"
+                ) >= MAX_QUEUE_PENDING:
+            raise V55Error("File des Gardiens pleine : traitez ou annulez "
+                           "des missions avant d'en ajouter.")
         now = iso(utcnow())
         mission_id = self.db.execute(
             "INSERT INTO v55_guardian_queue(guardian, title, detail,"
@@ -2168,9 +2260,13 @@ class V55Service:
         if mission["status"] not in ("En file", "Prête"):
             raise V55Error("Seule une mission en file ou prête peut être "
                            "annulée.")
-        self.db.execute(
-            "UPDATE v55_guardian_queue SET status = 'Annulée',"
-            " updated_at = ? WHERE id = ?", (iso(utcnow()), mission["id"]))
+        if self.db.execute_rowcount(
+                "UPDATE v55_guardian_queue SET status = 'Annulée',"
+                " updated_at = ? WHERE id = ?"
+                " AND status IN ('En file','Prête')",
+                (iso(utcnow()), mission["id"])) != 1:
+            raise V55Error("Mission déjà prise en charge : annulation "
+                           "impossible.")
         self.db.audit("v55.gardiens.file.annulation", user.id, user.username,
                       mission["title"], ip)
 
@@ -2180,9 +2276,12 @@ class V55Service:
         if mission["status"] not in ("Échouée", "Annulée"):
             raise V55Error("Seule une mission échouée ou annulée peut être "
                            "remise en file.")
-        self.db.execute(
-            "UPDATE v55_guardian_queue SET status = 'En file', result = '',"
-            " updated_at = ? WHERE id = ?", (iso(utcnow()), mission["id"]))
+        if self.db.execute_rowcount(
+                "UPDATE v55_guardian_queue SET status = 'En file',"
+                " result = '', updated_at = ? WHERE id = ?"
+                " AND status IN ('Échouée','Annulée')",
+                (iso(utcnow()), mission["id"])) != 1:
+            raise V55Error("Mission déjà reprise entre-temps.")
         self.db.audit("v55.gardiens.file.reprise", user.id, user.username,
                       mission["title"], ip)
 
@@ -2207,6 +2306,16 @@ class V55Service:
             " LIMIT ?", (now_text, limit))]
         outcomes = []
         for mission in due:
+            # V6 : réclamation atomique — deux traitements parallèles ne
+            # traitent plus la même mission, une annulation concurrente
+            # n'est plus écrasée.
+            claimed = self.db.execute_rowcount(
+                "UPDATE v55_guardian_queue SET status = 'En cours',"
+                " attempts = attempts + 1, updated_at = ? WHERE id = ?"
+                " AND status IN ('En file','Prête')",
+                (iso(utcnow()), mission["id"]))
+            if claimed != 1:
+                continue
             if runner is None:
                 note = ("Prête : en attente du modèle local (Ollama). "
                         "Aucune exécution prétendue.")
@@ -2219,10 +2328,6 @@ class V55Service:
                                  "status": "Prête", "executed": False,
                                  "result": note})
                 continue
-            self.db.execute(
-                "UPDATE v55_guardian_queue SET status = 'En cours',"
-                " attempts = attempts + 1, updated_at = ? WHERE id = ?",
-                (iso(utcnow()), mission["id"]))
             try:
                 raw = runner(mission)
                 if not isinstance(raw, str) or not raw.strip():
