@@ -12,7 +12,7 @@ Même contrat que views65 : corps de page HTML (layout par web.py),
 échappement systématique via esc(), aucune ressource externe, français
 avec vouvoiement, états honnêtes. Le rendu 3D est du WebGL/canvas
 écrit à la main, inline (compatible avec la CSP existante :
-``script-src 'unsafe-inline'``, aucun eval, aucune source externe).
+nonce CSP par réponse V7, aucun eval, aucune source externe).
 
 Données : produites par empire3d depuis les tables réelles, injectées
 en JSON sûr (``safe_json`` : <, >, & et séparateurs U+2028/U+2029
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 
+from .hardening75 import safe_internal_href
 from .views import esc
 
 ROUTES_3D = (
@@ -100,7 +101,8 @@ _CSS3D = """
 .v3d-wrap canvas:focus-visible{outline:3px solid var(--gold2,#e8c766);
  outline-offset:-3px}
 .v3d-labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
-.v3d-label{position:absolute;transform:translate(-50%,-140%);white-space:nowrap;
+.v3d-label{position:absolute;left:0;top:0;will-change:transform;
+ white-space:nowrap;
  font-size:.72rem;color:#f3e5bb;background:rgba(7,10,20,.72);
  padding:.08rem .4rem;border-radius:999px;border:1px solid rgba(212,175,55,.45)}
 .v3d-controls{display:flex;flex-wrap:wrap;gap:.5rem;margin:.6rem 0}
@@ -118,8 +120,14 @@ _CSS3D = """
  to{opacity:1;transform:none}}
 .v3d-tour-progress{font-weight:600}
 .v3d-perf{font-size:.82rem;color:var(--muted,#b8ad8f)}
+.v3d-tooltip{position:absolute;left:0;top:0;pointer-events:none;z-index:3;
+ max-width:16rem;color:#f3e5bb;background:rgba(7,10,20,.92);
+ border:1px solid rgba(212,175,55,.65);border-radius:8px;
+ padding:.3rem .55rem;font-size:.8rem;will-change:transform}
+.v3d-runtime{font-size:.82rem;color:var(--muted,#b8ad8f)}
 @media (prefers-reduced-motion: reduce){
- .v3d-wrap *,.v3d-controls *{animation:none!important;transition:none!important}}
+ .v3d,.v3d-wrap *,.v3d-controls *{animation:none!important;
+  transition:none!important}}
 </style>
 """
 
@@ -144,14 +152,22 @@ def _scene(scene, data, items, aria_label, hint, throne_controls=False,
     ``items`` : dicts {id, label, detail, status?} — la liste texte
     équivalente, complète même sans JavaScript ni WebGL.
     """
+    def _item_link(item):
+        # Liste blanche de forme : l'échappement seul ne neutralise
+        # pas javascript:/data:// (voir hardening75).
+        href = safe_internal_href(item.get("href", ""))
+        if not href:
+            return ""
+        label = ("Ouvrir cette vue 3D" if href.startswith("/3d")
+                 else "Ouvrir la fiche correspondante")
+        return f'<p><a href="{esc(href)}">{label}</a></p>'
     buttons = "".join(
         '<li><button type="button" data-v3d-select="' + esc(item["id"])
         + '">' + esc(item["label"]) + "</button>"
         + (f' <span class="v3d-status">{esc(item["status"])}</span>'
            if item.get("status") else "")
         + f'<p>{esc(item.get("detail", ""))}</p>'
-        + (f'<p><a href="{esc(item["href"])}">Ouvrir cette vue 3D</a></p>'
-           if item.get("href") else "")
+        + _item_link(item)
         + '</li>'
         for item in items)
     if throne_controls:
@@ -177,19 +193,28 @@ def _scene(scene, data, items, aria_label, hint, throne_controls=False,
         + f'<canvas data-v3d-canvas tabindex="0" role="img" '
           f'aria-label="{esc(aria_label)}"></canvas>'
         + '<div class="v3d-labels" data-v3d-labels aria-hidden="true"></div>'
+        + '<div class="v3d-tooltip" data-v3d-tooltip role="tooltip" '
+          'aria-hidden="true" hidden></div>'
         + '<div class="v3d-fallback" data-v3d-fallback role="status" hidden>'
           'WebGL n\'est pas disponible dans votre navigateur : vous voyez '
           'un repli 2D simplifié, et la liste texte complète ci-dessous '
           'contient exactement les mêmes informations.</div>'
         + '</div>'
-        + f'<p class="muted">{esc(hint)}</p>'
+        + f'<p class="muted">{esc(hint)} Sélection au clavier, canvas '
+          'focalisé : [ et ] (ou Page préc./suiv.) pour passer d\'un '
+          'élément à l\'autre, Début/Fin pour le premier/dernier, '
+          'Entrée pour l\'élément le plus proche du centre, Échap pour '
+          'effacer la sélection.</p>'
+        + '<p class="v3d-runtime" data-v3d-runtime aria-hidden="true"></p>'
         + _perf_line(data)
         + '<article class="card v3d-panel" data-v3d-panel aria-live="polite">'
           '<h2 data-v3d-panel-title>Sélectionnez un élément</h2>'
           '<p class="v3d-status" data-v3d-panel-status></p>'
           '<p data-v3d-panel-detail>Cliquez un marqueur dans la scène, ou '
           'choisissez dans la liste texte ci-dessous : le détail '
-          's\'affichera ici, Votre Majesté.</p></article>'
+          's\'affichera ici, Votre Majesté.</p>'
+          '<p><a data-v3d-panel-link href="/3d" hidden>'
+          'Ouvrir la fiche correspondante</a></p></article>'
         + '<h2>Équivalent texte de la scène</h2>'
         + f'<ul class="v3d-list">{buttons}</ul>'
         + '<noscript><p class="alert err" role="note">JavaScript est '
@@ -227,6 +252,7 @@ def hub_page(user, csrf, summary, notice="", error=""):
 def globe_page(user, csrf, data, notice="", error=""):
     items = [{
         "id": m["id"], "label": m["label"], "status": m.get("status", ""),
+        "href": m.get("href", ""),
         "detail": (m.get("detail", "")
                    + (f' Directeur : {m["director"]}.'
                       if m.get("director") else "")
@@ -256,7 +282,8 @@ def globe_page(user, csrf, data, notice="", error=""):
 
 def hierarchy_page(user, csrf, data, notice="", error=""):
     items = [{"id": n["id"], "label": n["label"],
-              "status": n.get("status", ""), "detail": n.get("detail", "")}
+              "status": n.get("status", ""), "detail": n.get("detail", ""),
+              "href": n.get("href", "")}
              for n in data.get("nodes", [])]
     vacant = data.get("chancellor_vacant")
     return (
@@ -281,6 +308,7 @@ def reigns_page(user, csrf, data, notice="", error=""):
         "id": p["id"],
         "label": f'{p["number"]}e règne — {p["label"]}',
         "status": p["status"], "detail": p.get("detail", ""),
+        "href": p.get("href", ""),
     } for p in data.get("points", [])]
     return (
         _head("Les 150 règnes en 3D", "L'hélice des règnes",
@@ -313,7 +341,8 @@ def relief_page(user, csrf, data, notice="", error=""):
             detail = (f'{b.get("kind", "")} — valeur réelle : '
                       f'{b.get("value")}. {b.get("detail", "")}')
         items.append({"id": b["id"], "label": b["label"],
-                      "status": b.get("status", ""), "detail": detail})
+                      "status": b.get("status", ""), "detail": detail,
+                      "href": b.get("href", "")})
     activity = data.get("activity", {})
     if data.get("sufficient"):
         intro = ("Territoires réels en prismes symboliques, activité "
@@ -391,6 +420,7 @@ def data_page(user, csrf, data, notice="", error=""):
         "id": b["id"], "label": b["label"], "status": b.get("status", ""),
         "detail": (f'{b.get("kind", "")} — valeur réelle : '
                    f'{b.get("value")}. {b.get("detail", "")}'),
+        "href": b.get("href", ""),
     } for b in data.get("bars", [])]
     notes = []
     economy = sections.get("economie", {})
@@ -440,7 +470,7 @@ def data_page(user, csrf, data, notice="", error=""):
 
 def throne_page(user, csrf, data, notice="", error=""):
     items = [{"id": s["id"], "label": s["label"], "status": "Écran réel",
-              "detail": s.get("detail", "")}
+              "detail": s.get("detail", ""), "href": s.get("href", "")}
              for s in data.get("screens", [])]
     items.append({
         "id": "trone", "label": "Trône impérial (symbolique)",
@@ -465,8 +495,13 @@ def throne_page(user, csrf, data, notice="", error=""):
 
 # Moteur 3D maison, statique : aucune donnée interpolée (les données
 # arrivent par le bloc JSON voisin). WebGL1, shaders minimaux, matrices
-# écrites à la main. Bornes : sphère 36x24, points <= 160, étiquettes
-# <= 24, DPR <= 2, boucle suspendue hors écran / onglet caché.
+# écrites à la main et réutilisées (aucune allocation par frame dans
+# le chemin chaud : matrices, tampons points et emplacements
+# d'attributs mis en cache). Qualité adaptative selon le temps de
+# frame mesuré (DPR puis étiquettes), culling des étiquettes hors
+# champ et au dos du globe, boucle annulée hors écran / onglet caché,
+# sélection clavier et infobulles. Bornes : sphère 36x24, points
+# <= 256, étiquettes <= 24, DPR <= 2.
 _JS3D = r"""
 <script>
 (function () {
@@ -480,12 +515,16 @@ _JS3D = r"""
   var panelTitle = section.querySelector("[data-v3d-panel-title]");
   var panelStatus = section.querySelector("[data-v3d-panel-status]");
   var panelDetail = section.querySelector("[data-v3d-panel-detail]");
+  var panelLink = section.querySelector("[data-v3d-panel-link]");
+  var tooltip = section.querySelector("[data-v3d-tooltip]");
+  var runtimeLine = section.querySelector("[data-v3d-runtime]");
   var data = {};
   try {
     data = JSON.parse(section.querySelector("[data-v3d-data]").textContent);
   } catch (e) { data = {}; }
-  var reduced = window.matchMedia &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var motionQuery = window.matchMedia ?
+    window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  var reduced = !!(motionQuery && motionQuery.matches);
 
   var GOLD = [0.83, 0.69, 0.22], PALE = [0.95, 0.90, 0.74];
   var BLUE = [0.35, 0.55, 0.85], GREY = [0.45, 0.50, 0.60];
@@ -517,9 +556,15 @@ _JS3D = r"""
     });
     return [cx, y1, cz];
   }
-  function addPoint(id, label, detail, status, pos, col, size, always) {
+  function safeHref(href) {
+    return (typeof href === "string" && /^\/[A-Za-z0-9][A-Za-z0-9/_.-]*$/
+      .test(href)) ? href : "";
+  }
+  function addPoint(id, label, detail, status, pos, col, size, always,
+                    href) {
     points.push({id: id, label: label, detail: detail, status: status,
-                 x: pos[0], y: pos[1], z: pos[2], col: col, size: size});
+                 x: pos[0], y: pos[1], z: pos[2], col: col, size: size,
+                 href: safeHref(href)});
     if (always && labelDefs.length < 24) {
       labelDefs.push({id: id, text: label, x: pos[0], y: pos[1], z: pos[2]});
     }
@@ -558,7 +603,7 @@ _JS3D = r"""
         (m.alert ? " Alerte : " + m.alert : "") +
         " Position symbolique (lat. " + m.lat + ", lon. " + m.lon + ").",
         m.status, [m.x, m.y, m.z], col,
-        m.kind === "capitale" ? 3.4 : 2.2, m.kind !== "territoire");
+        m.kind === "capitale" ? 3.4 : 2.2, m.kind !== "territoire", m.href);
     });
   } else if (scene === "hierarchie") {
     var byId = {};
@@ -577,7 +622,7 @@ _JS3D = r"""
                 n.kind === "chancelier" ? (n.vacant ? GREY : PALE) :
                 n.kind === "gardien" ? BLUE : shade(GOLD, 0.75);
       addPoint(n.id, n.label, n.detail, n.status || n.kind,
-               [n.x, n.y, n.z], col, n.size || 1.8, true);
+               [n.x, n.y, n.z], col, n.size || 1.8, true, n.href);
     });
   } else if (scene === "regnes") {
     var prev = null;
@@ -589,7 +634,7 @@ _JS3D = r"""
       addPoint(p.id, p.number + "e règne — " + p.label, p.detail,
                p.status, [p.x, p.y, p.z], col,
                p.current ? 3.6 : (p.size || 1.4),
-               p.validated || p.current);
+               p.validated || p.current, p.href);
     });
   } else if (scene === "relief" || scene === "donnees") {
     var bars = (data.bars || []).slice(0, 96);
@@ -621,7 +666,7 @@ _JS3D = r"""
       }
       addPoint(bar.id, bar.label, detail, bar.status,
                [top[0], baseY < 0 ? baseY : top[1], top[2]],
-               PALE, 1.6, bars.length <= 24);
+               PALE, 1.6, bars.length <= 24, bar.href);
     });
   } else if (scene === "visite") {
     var steps = (data.steps || []).slice(0, 12), prevStep = null;
@@ -634,7 +679,7 @@ _JS3D = r"""
           idx === steps.length - 1 ? GOLD : shade(BLUE, 0.8));
       addPoint(step.id, "Étape " + step.order + " — " + step.title,
                step.body, step.status, [step.x, step.y, step.z],
-               idx === 0 ? PALE : GOLD, 2.6, true);
+               idx === 0 ? PALE : GOLD, 2.6, true, step.href);
     });
   } else if (scene === "trone") {
     var gx, gz;
@@ -657,7 +702,7 @@ _JS3D = r"""
     addPoint("trone", "Trône impérial (symbolique)",
       "Décor symbolique : aucune donnée fictive. Seuls les écrans " +
       "affichent des compteurs réels.", "Spectacle", [0, 0.6, -5.5],
-      GOLD, 2.0, true);
+      GOLD, 2.0, true, "/throne");
     var screens = data.screens || [];
     var spots = [[-4.75, 0.8, -2.5, 0], [4.75, 0.8, -2.5, 0],
                  [-4.75, 0.8, 0.5, 0], [4.75, 0.8, 0.5, 0],
@@ -667,7 +712,7 @@ _JS3D = r"""
       if (sp[3]) { box(sp[0], sp[1] - 0.8, sp[2], 3.2, 1.6, 0.15, GREEN); }
       else { box(sp[0], sp[1] - 0.8, sp[2], 0.15, 1.6, 2.2, GREEN); }
       addPoint(s.id, s.label, s.detail, "Écran réel",
-               [sp[0], sp[1], sp[2]], PALE, 2.0, true);
+               [sp[0], sp[1], sp[2]], PALE, 2.0, true, s.href);
     });
   }
 
@@ -766,8 +811,35 @@ _JS3D = r"""
     panelTitle.textContent = found.label;
     panelStatus.textContent = found.status || "";
     panelDetail.textContent = found.detail || "";
+    if (panelLink) {
+      if (found.href) {
+        panelLink.href = found.href;
+        panelLink.textContent = found.href.indexOf("/3d") === 0 ?
+          "Ouvrir cette vue 3D" : "Ouvrir la fiche correspondante";
+        panelLink.hidden = false;
+      } else { panelLink.hidden = true; }
+    }
+    hideTooltip();
     framePoint(found);
     drawOnce();
+  }
+  function clearSelection() {
+    selected = null;
+    panelTitle.textContent = "Sélectionnez un élément";
+    panelStatus.textContent = "";
+    panelDetail.textContent = "Cliquez un marqueur dans la scène, ou " +
+      "choisissez dans la liste texte ci-dessous : le détail " +
+      "s'affichera ici, Votre Majesté.";
+    if (panelLink) { panelLink.hidden = true; }
+    hideTooltip();
+    drawOnce();
+  }
+  function selectByOffset(offset) {
+    if (!points.length) { return; }
+    var index = selected ? points.indexOf(selected) : -1;
+    index = ((index + offset) % points.length + points.length) %
+      points.length;
+    select(points[index].id);
   }
   section.querySelectorAll("[data-v3d-select]").forEach(function (btn) {
     btn.addEventListener("click", function () {
@@ -813,6 +885,7 @@ _JS3D = r"""
       pauseBtn.setAttribute("aria-pressed", "true");
     }
     pauseBtn.addEventListener("click", function () {
+      if (reduced) { return; }
       userPaused = !userPaused;
       pauseBtn.setAttribute("aria-pressed", userPaused ? "true" : "false");
       pauseBtn.textContent = userPaused ? "Reprendre la rotation"
@@ -845,51 +918,101 @@ _JS3D = r"""
     });
   });
 
-  // ---- matrices (column-major, écrites à la main)
-  function perspective(fov, aspect, near, far) {
-    var f = 1 / Math.tan(fov / 2), nf = 1 / (near - far);
-    return [f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1,
-            0,0,2*far*near*nf,0];
-  }
-  function multiply(a, b) {
-    var out = new Array(16), col, row, k;
-    for (col = 0; col < 4; col++) {
-      for (row = 0; row < 4; row++) {
-        var sum = 0;
-        for (k = 0; k < 4; k++) { sum += a[k*4+row] * b[col*4+k]; }
-        out[col*4+row] = sum;
-      }
-    }
+  // ---- matrices (column-major, écrites à la main, réutilisées :
+  // aucune allocation par frame dans le chemin chaud)
+  var _proj = new Float32Array(16), _tmpA = new Float32Array(16);
+  var _tmpB = new Float32Array(16), _mvp = new Float32Array(16);
+  var cssWidth = 300, cssHeight = 200;
+  function perspectiveInto(out, fov, aspect, near, far) {
+    var f = 1 / Math.tan(fov / 2), nf = 1 / (near - far), i;
+    for (i = 0; i < 16; i++) { out[i] = 0; }
+    out[0] = f / aspect; out[5] = f;
+    out[10] = (far + near) * nf; out[11] = -1;
+    out[14] = 2 * far * near * nf;
     return out;
   }
-  function rotXm(a) { var c=Math.cos(a), s=Math.sin(a);
-    return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]; }
-  function rotYm(a) { var c=Math.cos(a), s=Math.sin(a);
-    return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]; }
-  function transM(x, y, z) { return [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]; }
+  function multiplyInto(out, a, b) {
+    var a00=a[0],a01=a[1],a02=a[2],a03=a[3],a10=a[4],a11=a[5],
+        a12=a[6],a13=a[7],a20=a[8],a21=a[9],a22=a[10],a23=a[11],
+        a30=a[12],a31=a[13],a32=a[14],a33=a[15];
+    var b0,b1,b2,b3;
+    b0=b[0];b1=b[1];b2=b[2];b3=b[3];
+    out[0]=b0*a00+b1*a10+b2*a20+b3*a30;
+    out[1]=b0*a01+b1*a11+b2*a21+b3*a31;
+    out[2]=b0*a02+b1*a12+b2*a22+b3*a32;
+    out[3]=b0*a03+b1*a13+b2*a23+b3*a33;
+    b0=b[4];b1=b[5];b2=b[6];b3=b[7];
+    out[4]=b0*a00+b1*a10+b2*a20+b3*a30;
+    out[5]=b0*a01+b1*a11+b2*a21+b3*a31;
+    out[6]=b0*a02+b1*a12+b2*a22+b3*a32;
+    out[7]=b0*a03+b1*a13+b2*a23+b3*a33;
+    b0=b[8];b1=b[9];b2=b[10];b3=b[11];
+    out[8]=b0*a00+b1*a10+b2*a20+b3*a30;
+    out[9]=b0*a01+b1*a11+b2*a21+b3*a31;
+    out[10]=b0*a02+b1*a12+b2*a22+b3*a32;
+    out[11]=b0*a03+b1*a13+b2*a23+b3*a33;
+    b0=b[12];b1=b[13];b2=b[14];b3=b[15];
+    out[12]=b0*a00+b1*a10+b2*a20+b3*a30;
+    out[13]=b0*a01+b1*a11+b2*a21+b3*a31;
+    out[14]=b0*a02+b1*a12+b2*a22+b3*a32;
+    out[15]=b0*a03+b1*a13+b2*a23+b3*a33;
+    return out;
+  }
+  function rotXInto(out, a) {
+    var c = Math.cos(a), sn = Math.sin(a), i;
+    for (i = 0; i < 16; i++) { out[i] = 0; }
+    out[0]=1; out[5]=c; out[6]=sn; out[9]=-sn; out[10]=c; out[15]=1;
+    return out;
+  }
+  function rotYInto(out, a) {
+    var c = Math.cos(a), sn = Math.sin(a), i;
+    for (i = 0; i < 16; i++) { out[i] = 0; }
+    out[0]=c; out[2]=-sn; out[5]=1; out[8]=sn; out[10]=c; out[15]=1;
+    return out;
+  }
+  function transInto(out, x, y, z) {
+    var i;
+    for (i = 0; i < 16; i++) { out[i] = 0; }
+    out[0]=1; out[5]=1; out[10]=1; out[15]=1;
+    out[12]=x; out[13]=y; out[14]=z;
+    return out;
+  }
   function mvp() {
     var aspect = canvas.width / Math.max(1, canvas.height);
-    var proj = perspective(0.9, aspect, 0.1, 60);
+    perspectiveInto(_proj, 0.9, aspect, 0.1, 60);
     if (throne) {
-      return multiply(proj, multiply(rotXm(cam.pitch),
-        multiply(rotYm(cam.yaw), transM(-cam.x, -cam.y, -cam.z))));
+      multiplyInto(_tmpA, rotYInto(_tmpB, cam.yaw),
+                   transInto(_mvp, -cam.x, -cam.y, -cam.z));
+      multiplyInto(_tmpB, rotXInto(_mvp, cam.pitch), _tmpA);
+    } else {
+      multiplyInto(_tmpA, rotXInto(_tmpB, rotX), rotYInto(_mvp, rotY));
+      multiplyInto(_tmpB, transInto(_mvp, 0, 0, -dist), _tmpA);
     }
-    return multiply(proj, multiply(transM(0, 0, -dist),
-      multiply(rotXm(rotX), rotYm(rotY))));
+    return multiplyInto(_mvp, _proj, _tmpB);
   }
+  var _projOut = {sx: 0, sy: 0, behind: false, ndcX: 0, ndcY: 0};
   function project(p, m) {
     var x=p.x, y=p.y, z=p.z;
     var cx=m[0]*x+m[4]*y+m[8]*z+m[12], cy=m[1]*x+m[5]*y+m[9]*z+m[13];
     var cz=m[2]*x+m[6]*y+m[10]*z+m[14], cw=m[3]*x+m[7]*y+m[11]*z+m[15];
     if (cw <= 0.01) { return null; }
-    var rect = canvas.getBoundingClientRect();
-    return {sx: (cx/cw*0.5+0.5) * rect.width,
-            sy: (0.5-cy/cw*0.5) * rect.height,
-            behind: cz/cw < -1 || cz/cw > 1};
+    _projOut.ndcX = cx / cw; _projOut.ndcY = cy / cw;
+    _projOut.sx = (_projOut.ndcX * 0.5 + 0.5) * cssWidth;
+    _projOut.sy = (0.5 - _projOut.ndcY * 0.5) * cssHeight;
+    _projOut.behind = cz / cw < -1 || cz / cw > 1;
+    return _projOut;
+  }
+  function globeOccluded(p) {
+    // Marqueur au dos du globe : ni cliquable, ni étiqueté.
+    var cy = Math.cos(rotY), sy = Math.sin(rotY);
+    var cx = Math.cos(rotX), sx = Math.sin(rotX);
+    var z1 = -p.x * sy + p.z * cy;
+    return p.y * sx + z1 * cx < 0.12;
   }
 
   // ---- WebGL
-  var gl = null, program = null, buffers = {};
+  var gl = null, program = null, buffers = {}, glLoc = null;
+  var haloData = new Float32Array(7);
   function initGL() {
     try {
       gl = canvas.getContext("webgl", {antialias: true}) ||
@@ -927,24 +1050,43 @@ _JS3D = r"""
     }
     buffers.lines = makeBuffer(lines);
     buffers.tris = makeBuffer(tris);
+    // Points statiques téléversés une fois ; seul le halo de
+    // sélection (1 point) est dynamique.
+    var pointData = new Float32Array(points.length * 7);
+    points.forEach(function (p, idx) {
+      var o = idx * 7;
+      pointData[o] = p.x; pointData[o+1] = p.y; pointData[o+2] = p.z;
+      pointData[o+3] = p.col[0]; pointData[o+4] = p.col[1];
+      pointData[o+5] = p.col[2]; pointData[o+6] = p.size * 3;
+    });
     buffers.points = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers.points);
+    gl.bufferData(gl.ARRAY_BUFFER, pointData, gl.STATIC_DRAW);
+    buffers.halo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers.halo);
+    gl.bufferData(gl.ARRAY_BUFFER, haloData.byteLength,
+                  gl.DYNAMIC_DRAW);
+    glLoc = {
+      aPos: gl.getAttribLocation(program, "aPos"),
+      aCol: gl.getAttribLocation(program, "aCol"),
+      aSize: gl.getAttribLocation(program, "aSize"),
+      uMvp: gl.getUniformLocation(program, "uMvp"),
+      uPoint: gl.getUniformLocation(program, "uPoint")
+    };
     return true;
   }
   function bindAttribs(withSize) {
     var stride = withSize ? 28 : 24;
-    var aPos = gl.getAttribLocation(program, "aPos");
-    var aCol = gl.getAttribLocation(program, "aCol");
-    var aSize = gl.getAttribLocation(program, "aSize");
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(aCol);
-    gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, stride, 12);
+    gl.enableVertexAttribArray(glLoc.aPos);
+    gl.vertexAttribPointer(glLoc.aPos, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(glLoc.aCol);
+    gl.vertexAttribPointer(glLoc.aCol, 3, gl.FLOAT, false, stride, 12);
     if (withSize) {
-      gl.enableVertexAttribArray(aSize);
-      gl.vertexAttribPointer(aSize, 1, gl.FLOAT, false, stride, 24);
-    } else if (aSize >= 0) {
-      gl.disableVertexAttribArray(aSize);
-      gl.vertexAttrib1f(aSize, 1.0);
+      gl.enableVertexAttribArray(glLoc.aSize);
+      gl.vertexAttribPointer(glLoc.aSize, 1, gl.FLOAT, false, stride, 24);
+    } else if (glLoc.aSize >= 0) {
+      gl.disableVertexAttribArray(glLoc.aSize);
+      gl.vertexAttrib1f(glLoc.aSize, 1.0);
     }
   }
   function drawGL() {
@@ -952,10 +1094,8 @@ _JS3D = r"""
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clearColor(DARK[0], DARK[1], DARK[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.uniformMatrix4fv(gl.getUniformLocation(program, "uMvp"),
-                        false, m);
-    var uPoint = gl.getUniformLocation(program, "uPoint");
-    gl.uniform1f(uPoint, 0);
+    gl.uniformMatrix4fv(glLoc.uMvp, false, m);
+    gl.uniform1f(glLoc.uPoint, 0);
     if (buffers.tris.count) {
       gl.bindBuffer(gl.ARRAY_BUFFER, buffers.tris.buf);
       bindAttribs(false);
@@ -966,20 +1106,21 @@ _JS3D = r"""
       bindAttribs(false);
       gl.drawArrays(gl.LINES, 0, buffers.lines.count);
     }
-    var arr = [];
-    points.forEach(function (p) {
-      arr.push(p.x, p.y, p.z, p.col[0], p.col[1], p.col[2], p.size * 3);
-    });
-    if (selected) {
-      arr.push(selected.x, selected.y, selected.z, 1, 1, 1,
-               selected.size * 5.2);
+    gl.uniform1f(glLoc.uPoint, 1);
+    if (points.length) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffers.points);
+      bindAttribs(true);
+      gl.drawArrays(gl.POINTS, 0, points.length);
     }
-    gl.uniform1f(uPoint, 1);
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffers.points);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr),
-                  gl.DYNAMIC_DRAW);
-    bindAttribs(true);
-    gl.drawArrays(gl.POINTS, 0, arr.length / 7);
+    if (selected) {
+      haloData[0] = selected.x; haloData[1] = selected.y;
+      haloData[2] = selected.z; haloData[3] = 1; haloData[4] = 1;
+      haloData[5] = 1; haloData[6] = selected.size * 5.2;
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffers.halo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, haloData);
+      bindAttribs(true);
+      gl.drawArrays(gl.POINTS, 0, 1);
+    }
     updateLabels(m);
   }
 
@@ -990,18 +1131,22 @@ _JS3D = r"""
     var w = canvas.width, h = canvas.height;
     ctx.fillStyle = "#101827"; ctx.fillRect(0, 0, w, h);
     var m = mvp();
+    var _px = [0, 0];
     function px(p) {
       var pr = project(p, m);
-      if (!pr) { return null; }
-      var rect = canvas.getBoundingClientRect();
-      return [pr.sx / rect.width * w, pr.sy / rect.height * h];
+      if (!pr || pr.behind) { return null; }
+      _px[0] = pr.sx / cssWidth * w; _px[1] = pr.sy / cssHeight * h;
+      return _px;
     }
     ctx.strokeStyle = "rgba(120,160,220,0.55)"; ctx.lineWidth = 1;
     ctx.beginPath();
+    var _p = {x: 0, y: 0, z: 0};
     for (var i = 0; i + 11 < lines.length; i += 12) {
-      var a = px({x: lines[i], y: lines[i+1], z: lines[i+2]});
-      var b = px({x: lines[i+6], y: lines[i+7], z: lines[i+8]});
-      if (a && b) { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
+      _p.x = lines[i]; _p.y = lines[i+1]; _p.z = lines[i+2];
+      var a = px(_p), ax = a ? a[0] : 0, ay = a ? a[1] : 0;
+      _p.x = lines[i+6]; _p.y = lines[i+7]; _p.z = lines[i+8];
+      var b = px(_p);
+      if (a && b) { ctx.moveTo(ax, ay); ctx.lineTo(b[0], b[1]); }
     }
     ctx.stroke();
     points.forEach(function (p) {
@@ -1024,30 +1169,91 @@ _JS3D = r"""
     labelsBox.appendChild(el);
     return {def: def, el: el};
   });
+  var labelCap = 24;
   function updateLabels(m) {
-    labelEls.forEach(function (item) {
+    labelEls.forEach(function (item, idx) {
+      if (idx >= labelCap ||
+          (scene === "globe" && globeOccluded(item.def))) {
+        item.el.style.display = "none"; return;
+      }
       var pr = project(item.def, m);
-      if (!pr || pr.behind) { item.el.style.display = "none"; return; }
+      // Culling : hors champ (avec marge) ou derrière le plan lointain.
+      if (!pr || pr.behind || pr.ndcX < -1.15 || pr.ndcX > 1.15 ||
+          pr.ndcY < -1.15 || pr.ndcY > 1.15) {
+        item.el.style.display = "none"; return;
+      }
       item.el.style.display = "";
-      item.el.style.left = pr.sx + "px";
-      item.el.style.top = pr.sy + "px";
+      item.el.style.transform = "translate(-50%,-140%) translate(" +
+        pr.sx.toFixed(1) + "px," + pr.sy.toFixed(1) + "px)";
     });
   }
 
-  // ---- boucle bornée : pause hors écran, onglet caché, bouton pause
+  // ---- boucle bornée + qualité adaptative selon FPS mesuré
+  // Niveaux : 0 = DPR<=2 + 24 étiquettes, 1 = DPR<=1.5 + 12,
+  // 2 = DPR<=1 + étiquettes coupées. Descente rapide si frame
+  // moyenne > 24 ms, remontée lente si < 12 ms (hystérésis).
   var glOk = initGL();
   if (!glOk) { fallback.hidden = false; }
-  function resize() {
+  var quality = 0, frameEma = 16, framesAtQuality = 0;
+  var lastFrameAt = 0, lastRuntimeAt = 0, fpsShown = 0;
+  var QUALITY_DPR = [2, 1.5, 1], QUALITY_LABELS = [24, 12, 0];
+  var QUALITY_NAMES = ["haute", "moyenne", "économique"];
+  function applyQuality() {
+    labelCap = QUALITY_LABELS[quality];
+    section.setAttribute("data-v3d-quality", QUALITY_NAMES[quality]);
+    resize(true);
+  }
+  function noteFrame(now) {
+    if (lastFrameAt && now > lastFrameAt) {
+      var delta = now - lastFrameAt;
+      if (delta < 250) {  // ignore les reprises après pause
+        frameEma = frameEma * 0.92 + delta * 0.08;
+        framesAtQuality += 1;
+        if (frameEma > 24 && quality < 2 && framesAtQuality > 30) {
+          quality += 1; framesAtQuality = 0; applyQuality();
+        } else if (frameEma < 12 && quality > 0 &&
+                   framesAtQuality > 300) {
+          quality -= 1; framesAtQuality = 0; applyQuality();
+        }
+      }
+    }
+    lastFrameAt = now;
+    if (runtimeLine && now - lastRuntimeAt > 1000) {
+      lastRuntimeAt = now;
+      fpsShown = Math.round(1000 / Math.max(1, frameEma));
+      runtimeLine.textContent = "Rendu mesuré : ~" + fpsShown +
+        " images/s, qualité " + QUALITY_NAMES[quality] +
+        (reduced ? " (animations réduites)" :
+         userPaused ? " (rotation en pause)" : "") + ".";
+    }
+  }
+  function resize(force) {
     var rect = canvas.getBoundingClientRect();
-    var dpr = Math.min(2, window.devicePixelRatio || 1);
-    canvas.width = Math.max(50, Math.round(rect.width * dpr));
-    canvas.height = Math.max(50, Math.round(rect.height * dpr));
+    cssWidth = Math.max(50, rect.width);
+    cssHeight = Math.max(50, rect.height);
+    var dpr = Math.min(2, window.devicePixelRatio || 1,
+                       QUALITY_DPR[quality]);
+    var w = Math.max(50, Math.round(rect.width * dpr));
+    var h = Math.max(50, Math.round(rect.height * dpr));
+    if (force || Math.abs(w - canvas.width) > 1 ||
+        Math.abs(h - canvas.height) > 1) {
+      canvas.width = w; canvas.height = h;
+    }
     drawOnce();
+  }
+  var resizeQueued = false;
+  function queueResize() {
+    if (resizeQueued) { return; }
+    resizeQueued = true;
+    requestAnimationFrame(function () {
+      resizeQueued = false; resize(false);
+    });
   }
   function drawOnce() { if (glOk) { drawGL(); } else { draw2D(); } }
   function loop(now) {
     raf = null;
     if (!visible || document.hidden) { return; }
+    noteFrame(now || 0);
     var transitioning = stepTransition(now || 0);
     if (autoRotate && !userPaused && !transitioning) { rotY += 0.0035; }
     drawOnce();
@@ -1057,19 +1263,41 @@ _JS3D = r"""
   }
   function schedule() {
     if (raf === null && visible && !document.hidden) {
+      lastFrameAt = 0;
       raf = requestAnimationFrame(loop);
     }
+  }
+  function stopLoop() {
+    if (raf !== null) { cancelAnimationFrame(raf); raf = null; }
+    lastFrameAt = 0;
   }
   if ("IntersectionObserver" in window) {
     new IntersectionObserver(function (entries) {
       visible = entries[0].isIntersecting;
-      if (visible) { schedule(); }
+      if (visible) { schedule(); } else { stopLoop(); }
     }).observe(canvas);
   }
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) { schedule(); }
+    if (document.hidden) { stopLoop(); hideTooltip(); }
+    else { schedule(); }
   });
-  window.addEventListener("resize", resize);
+  window.addEventListener("resize", queueResize);
+  if (motionQuery && motionQuery.addEventListener) {
+    motionQuery.addEventListener("change", function (ev) {
+      reduced = !!ev.matches;
+      autoRotate = !reduced && !throne;
+      if (reduced) { cancelTransition(); stopLoop(); }
+      if (pauseBtn) {
+        pauseBtn.textContent = reduced ?
+          "Rotation automatique désactivée (animations réduites)" :
+          (userPaused ? "Reprendre la rotation" :
+                        "Mettre la rotation en pause");
+        pauseBtn.setAttribute("aria-pressed",
+                              reduced || userPaused ? "true" : "false");
+      }
+      drawOnce(); schedule();
+    });
+  }
 
   // ---- interactions : glisser, molette, pincement, clic de sélection
   var pointers = {}, dragMoved = 0, lastX = 0, lastY = 0, pinchDist = 0;
@@ -1082,7 +1310,7 @@ _JS3D = r"""
       "contient exactement les mêmes informations.";
   });
   canvas.addEventListener("pointerdown", function (ev) {
-    cancelTransition();
+    cancelTransition(); hideTooltip();
     pointers[ev.pointerId] = {x: ev.clientX, y: ev.clientY};
     lastX = ev.clientX; lastY = ev.clientY; dragMoved = 0;
     canvas.setPointerCapture(ev.pointerId);
@@ -1111,30 +1339,50 @@ _JS3D = r"""
     }
     drawOnce();
   });
+  function pick(mx, my, radius) {
+    var m = mvp(), best = null, bestD = radius;
+    points.forEach(function (p) {
+      if (scene === "globe" && globeOccluded(p)) { return; }
+      var pr = project(p, m);
+      if (!pr || pr.behind) { return; }
+      var d = Math.hypot(pr.sx - mx, pr.sy - my);
+      if (d < bestD) { bestD = d; best = p; }
+    });
+    return best;
+  }
+  function hideTooltip() { if (tooltip) { tooltip.hidden = true; } }
+  function showTooltip(point, mx, my) {
+    if (!tooltip || !point) { hideTooltip(); return; }
+    // textContent uniquement : jamais de HTML issu des données.
+    tooltip.textContent = point.label +
+      (point.status ? " — " + point.status : "");
+    tooltip.hidden = false;
+    tooltip.style.transform = "translate(12px,-140%) translate(" +
+      mx.toFixed(0) + "px," + my.toFixed(0) + "px)";
+  }
+  var hoverQueued = false, hoverX = 0, hoverY = 0;
+  canvas.addEventListener("pointermove", function (ev) {
+    if (pointers[ev.pointerId] || ev.pointerType === "touch") {
+      hideTooltip(); return;
+    }
+    var rect = canvas.getBoundingClientRect();
+    hoverX = ev.clientX - rect.left; hoverY = ev.clientY - rect.top;
+    if (hoverQueued) { return; }
+    hoverQueued = true;
+    requestAnimationFrame(function () {
+      hoverQueued = false;
+      showTooltip(pick(hoverX, hoverY, 26), hoverX, hoverY);
+    });
+  });
+  canvas.addEventListener("pointerleave", hideTooltip);
+  canvas.addEventListener("blur", hideTooltip);
   function endPointer(ev) {
     var wasDrag = dragMoved > 6;
     delete pointers[ev.pointerId];
     if (Object.keys(pointers).length < 2) { pinchDist = 0; }
     if (wasDrag) { return; }
     var rect = canvas.getBoundingClientRect();
-    var mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
-    var m = mvp(), best = null, bestD = 30;
-    points.forEach(function (p) {
-      if (scene === "globe") {
-        // marqueur au dos du globe : non cliquable
-        var cy = Math.cos(rotY), sy = Math.sin(rotY);
-        var cx = Math.cos(rotX), sx = Math.sin(rotX);
-        var z1 = -p.x * sy + p.z * cy;
-        var y1 = p.y * cx - z1 * sx;
-        var z2 = p.y * sx + z1 * cx;
-        if (z2 < 0.12) { return; }
-        void y1;
-      }
-      var pr = project(p, m);
-      if (!pr || pr.behind) { return; }
-      var d = Math.hypot(pr.sx - mx, pr.sy - my);
-      if (d < bestD) { bestD = d; best = p; }
-    });
+    var best = pick(ev.clientX - rect.left, ev.clientY - rect.top, 30);
     if (best) { select(best.id); }
   }
   canvas.addEventListener("pointerup", endPointer);
@@ -1150,27 +1398,49 @@ _JS3D = r"""
     drawOnce();
   }, {passive: false});
   canvas.addEventListener("keydown", function (ev) {
-    cancelTransition();
     var key = ev.key;
-    if (throne) {
+    // Sélection clavier (toutes scènes) avant les déplacements.
+    if (key === "[" || key === "PageUp") { selectByOffset(-1); }
+    else if (key === "]" || key === "PageDown") { selectByOffset(1); }
+    else if (key === "Home" && points.length) { select(points[0].id); }
+    else if (key === "End" && points.length) {
+      select(points[points.length - 1].id);
+    }
+    else if (key === "Escape") { clearSelection(); }
+    else if (key === "Enter" || key === " ") {
+      var centre = pick(cssWidth / 2, cssHeight / 2, 1e9);
+      if (centre) { select(centre.id); }
+    } else if (throne) {
+      cancelTransition();
       var k = key.toLowerCase();
       if (key === "ArrowUp" || k === "z" || k === "w") { move("avant"); }
       else if (key === "ArrowDown" || k === "s") { move("arriere"); }
-      else if (key === "ArrowLeft" || k === "q" || k === "a") { move("gauche"); }
+      else if (key === "ArrowLeft" || k === "q" || k === "a") {
+        move("gauche");
+      }
       else if (key === "ArrowRight" || k === "d") { move("droite"); }
       else { return; }
-      ev.preventDefault(); return;
+    } else {
+      cancelTransition();
+      if (key === "ArrowLeft") { rotY -= 0.12; }
+      else if (key === "ArrowRight") { rotY += 0.12; }
+      else if (key === "ArrowUp") {
+        rotX = Math.max(-1.4, rotX - 0.1);
+      }
+      else if (key === "ArrowDown") {
+        rotX = Math.min(1.4, rotX + 0.1);
+      }
+      else if (key === "+" || key === "=") {
+        dist = Math.max(2.2, dist * 0.9);
+      }
+      else if (key === "-") { dist = Math.min(10, dist * 1.1); }
+      else if (key === "0") {
+        rotX = home.rotX; rotY = home.rotY; dist = home.dist;
+      }
+      else { return; }
+      drawOnce();
     }
-    if (key === "ArrowLeft") { rotY -= 0.12; }
-    else if (key === "ArrowRight") { rotY += 0.12; }
-    else if (key === "ArrowUp") { rotX = Math.max(-1.4, rotX - 0.1); }
-    else if (key === "ArrowDown") { rotX = Math.min(1.4, rotX + 0.1); }
-    else if (key === "+" || key === "=") { dist = Math.max(2.2, dist * 0.9); }
-    else if (key === "-") { dist = Math.min(10, dist * 1.1); }
-    else if (key === "0") { rotX = home.rotX; rotY = home.rotY; dist = home.dist; }
-    else { return; }
     ev.preventDefault();
-    drawOnce();
   });
 
   resize();

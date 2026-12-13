@@ -397,6 +397,229 @@ def _count(db, sql, params=()):
         return 0
 
 
+
+def _table_exists(db, name) -> bool:
+    try:
+        return db.query_one(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+            " AND name = ?", (name,)) is not None
+    except Exception:
+        return False
+
+
+def _rows_safe(db, sql, params=(), limit=500):
+    try:
+        return [dict(r) for r in db.query(sql, params)][:limit]
+    except Exception:
+        return []
+
+
+def _v75_checks(db, checks, now) -> None:
+    """Contrôles V7.5 sur les nouveautés V7 (état réel, scorés).
+
+    Ordonnanceur (battement, créneaux abandonnés/échoués), règles
+    avancées (actions dupliquées, spec corrompu, cadence agressive),
+    rapports/quotas (génération manuelle en rafale, quota dépassé),
+    archivage froid (tronqué, jamais vérifié). Tables v70 absentes =
+    alerte basse explicite, jamais un vert silencieux.
+    """
+    if not _table_exists(db, "v70_rules"):
+        _check(checks, "v70_automatisations", "Automatisations V7",
+               "alerte", "basse",
+               "Tables v70_* absentes : ordonnanceur, règles avancées, "
+               "rapports programmés et quotas V7 ne sont pas installés "
+               "dans cette base.",
+               "Démarrer le serveur une fois (migration v10 additive) "
+               "puis relancer l'audit.")
+        return
+    since24 = iso(now - timedelta(hours=24))
+    stale_before = iso(now - timedelta(minutes=15))
+
+    # -- Ordonnanceur
+    state_rows = _rows_safe(
+        db, "SELECT heartbeat_at, stopped_at FROM v70_scheduler_state"
+            " WHERE id = 1", limit=1)
+    heartbeat = state_rows[0]["heartbeat_at"] if state_rows else ""
+    stopped = state_rows[0]["stopped_at"] if state_rows else ""
+    stale_jobs = _count(
+        db, "SELECT COUNT(*) AS n FROM v70_job_runs"
+            " WHERE status = 'en_cours' AND started_at < ?",
+        (stale_before,))
+    failed_jobs = _count(
+        db, "SELECT COUNT(*) AS n FROM v70_job_runs"
+            " WHERE status = 'echoue' AND finished_at >= ?", (since24,))
+    heartbeat_moment = _parse_iso(heartbeat) if heartbeat else None
+    heartbeat_stale = bool(
+        heartbeat_moment and (not stopped or stopped < heartbeat)
+        and (now - heartbeat_moment).total_seconds() > 900)
+    if stale_jobs or failed_jobs >= 3 or heartbeat_stale:
+        _check(checks, "ordonnanceur_v7", "Ordonnanceur de fond V7",
+               "alerte", "moyenne",
+               f"{stale_jobs} créneau(x) « en cours » abandonné(s) "
+               f"(> 15 min), {failed_jobs} échec(s) sur 24 h, "
+               f"battement de cœur {'périmé' if heartbeat_stale else 'récent'}. "
+               "Un job qui échoue en boucle peut bloquer récurrences, "
+               "rapports et règles des autres propriétaires.",
+               "Page Ordonnanceur : lire l'erreur du job, corriger la "
+               "cause ; un créneau abandonné est récupérable après "
+               "15 min, sinon redémarrer le serveur.")
+    elif not heartbeat:
+        _check(checks, "ordonnanceur_v7", "Ordonnanceur de fond V7",
+               "alerte", "basse",
+               "Aucun battement de cœur enregistré : l'ordonnanceur "
+               "n'a jamais démarré sur cette base (récurrences, "
+               "rapports programmés et règles ne tournent pas seuls).",
+               "Vérifier que le serveur démarre l'ordonnanceur "
+               "(build_scheduler + start) ou exécuter manuellement "
+               "depuis la page Ordonnanceur.")
+    else:
+        _check(checks, "ordonnanceur_v7", "Ordonnanceur de fond V7",
+               "ok", "info",
+               f"Battement récent, {failed_jobs} échec(s) sur 24 h, "
+               "aucun créneau abandonné. Idempotence par créneau "
+               "(contrainte UNIQUE job + créneau).",
+               "Aucune action ; surveiller les échecs répétés.")
+
+    # -- Règles avancées
+    rules = _rows_safe(
+        db, "SELECT actions_json, spec_json, cooldown_minutes,"
+            " max_runs_per_day FROM v70_rules WHERE enabled = 1"
+            " LIMIT 500")
+    duplicated = corrupted = aggressive = 0
+    for rule in rules:
+        try:
+            actions = json.loads(rule["actions_json"])
+            json.loads(rule["spec_json"])
+            kinds = [a.get("kind") for a in actions
+                     if isinstance(a, dict)]
+            if len(kinds) != len(set(kinds)):
+                duplicated += 1
+        except (ValueError, TypeError, AttributeError):
+            corrupted += 1
+        if not rule["cooldown_minutes"] \
+                and (rule["max_runs_per_day"] or 0) >= 48:
+            aggressive += 1
+    if corrupted or duplicated:
+        _check(checks, "regles_avancees_v75", "Règles avancées V7",
+               "alerte", "haute" if corrupted else "moyenne",
+               f"{len(rules)} règle(s) active(s) : {corrupted} spec(s) "
+               f"illisible(s) (peut bloquer l'exécution des autres "
+               f"propriétaires), {duplicated} avec actions dupliquées "
+               f"(chaque doublon multiplie tâches/missions/rapports), "
+               f"{aggressive} à cadence agressive (refroidissement 0, "
+               "plafond >= 48/jour).",
+               "Supprimer ou recréer les règles concernées ; la "
+               "validation stricte V7.5 (hardening75) refuse doublons "
+               "et specs mal formés.")
+    elif aggressive:
+        _check(checks, "regles_avancees_v75", "Règles avancées V7",
+               "alerte", "basse",
+               f"{len(rules)} règle(s) active(s), dont {aggressive} à "
+               "cadence agressive (refroidissement 0, plafond "
+               ">= 48/jour) : risque de rafale de tâches, missions "
+               "ou rapports.",
+               "Relever le refroidissement ou baisser le plafond "
+               "quotidien des règles concernées.")
+    else:
+        _check(checks, "regles_avancees_v75", "Règles avancées V7",
+               "ok", "info",
+               f"{len(rules)} règle(s) active(s), aucun doublon "
+               "d'action ni spec illisible détecté.",
+               "Aucune action.")
+
+    # -- Rapports manuels en rafale + quotas dépassés
+    burst = _rows_safe(
+        db, "SELECT owner_id, COUNT(*) AS n FROM v70_report_archives"
+            " WHERE schedule_id IS NULL AND created_at >= ?"
+            " GROUP BY owner_id ORDER BY n DESC LIMIT 1", (since24,),
+        limit=1)
+    burst_max = int(burst[0]["n"]) if burst else 0
+    exceeded = []
+    for quota in _rows_safe(
+            db, "SELECT scope, limit_bytes FROM v70_quotas LIMIT 100"):
+        scope, limit = quota["scope"], int(quota["limit_bytes"] or 0)
+        if scope == "global":
+            try:
+                used = int(db.size_bytes())
+            except Exception:
+                used = 0
+        elif scope.startswith("user:") and scope[5:].isdigit():
+            used = _count(
+                db, "SELECT COALESCE(SUM(size), 0) AS n"
+                    " FROM v70_report_archives WHERE owner_id = ?",
+                (int(scope[5:]),))
+            if _table_exists(db, "v55_files"):
+                used += _count(
+                    db, "SELECT COALESCE(SUM(size), 0) AS n"
+                        " FROM v55_files WHERE owner_id = ?",
+                    (int(scope[5:]),))
+        else:
+            continue
+        if limit and used > limit:
+            exceeded.append(scope)
+    if burst_max > 20 or exceeded:
+        _check(checks, "rapports_quotas_v75", "Rapports et quotas V7",
+               "alerte", "haute" if burst_max > 100 else "moyenne",
+               f"Génération manuelle maximale sur 24 h : {burst_max} "
+               f"rapport(s) pour un compte (aucune rétention sur les "
+               f"rapports manuels). Quotas dépassés : "
+               f"{', '.join(exceeded) if exceeded else 'aucun'}. "
+               "Les quotas V7 alertent mais ne bloquent pas les "
+               "écritures : la croissance reste possible.",
+               "Purger les rapports manuels anciens, relever ou "
+               "faire respecter les quotas, limiter la génération "
+               "manuelle (RateLimiter V7.5).")
+    else:
+        _check(checks, "rapports_quotas_v75", "Rapports et quotas V7",
+               "ok", "info",
+               f"Au plus {burst_max} rapport(s) manuel(s) sur 24 h "
+               "pour un compte, aucun quota configuré dépassé. "
+               "Reste : les quotas alertent sans bloquer.",
+               "Aucune action immédiate.")
+
+    # -- Archivage froid
+    cold = _rows_safe(
+        db, "SELECT manifest_json, status, created_at"
+            " FROM v70_cold_archives ORDER BY id DESC LIMIT 100")
+    truncated = unverified_old = 0
+    for archive in cold:
+        try:
+            manifest = json.loads(archive["manifest_json"] or "{}")
+            if any(info.get("truncated")
+                   for info in (manifest.get("tables") or {}).values()
+                   if isinstance(info, dict)):
+                truncated += 1
+        except ValueError:
+            truncated += 1
+        moment = _parse_iso(archive["created_at"])
+        if archive["status"] == "creee" and moment \
+                and (now - moment).days > 30:
+            unverified_old += 1
+    if truncated or unverified_old:
+        _check(checks, "archives_froides_v75", "Archivage froid V7",
+               "alerte", "moyenne" if truncated else "basse",
+               f"{len(cold)} archive(s) froide(s) récente(s) : "
+               f"{truncated} tronquée(s) ou au manifeste illisible "
+               f"(restauration incomplète possible), "
+               f"{unverified_old} jamais vérifiée(s) depuis plus de "
+               "30 jours. L'archive contient documents (confidentiels "
+               "inclus) et journal d'audit, non chiffrés.",
+               "Vérifier chaque archive après création, la stocker "
+               "chiffrée hors machine, ne jamais la considérer "
+               "comme une sauvegarde complète si tronquée.")
+    else:
+        _check(checks, "archives_froides_v75", "Archivage froid V7",
+               "ok" if cold else "alerte",
+               "info" if cold else "basse",
+               f"{len(cold)} archive(s) froide(s), aucune tronquée "
+               "ni ancienne non vérifiée détectée. Contenu non "
+               "chiffré (documents et audit inclus) : stockage "
+               "protégé indispensable." if cold else
+               "Aucune archive froide créée : l'archivage froid V7 "
+               "n'a jamais été utilisé.",
+               "Créer puis vérifier une archive froide, la stocker "
+               "chiffrée hors de la machine.")
+
 def run_security_audit(db, bind_host: str | None = None,
                        is_tls: bool | None = None,
                        now: datetime | None = None) -> dict:
@@ -416,12 +639,17 @@ def run_security_audit(db, bind_host: str | None = None,
     script_directives = [directives.get(name, "") for name in
                          ("script-src", "script-src-elem",
                           "script-src-attr")]
+    # V7.5 : les vues n'émettent plus d'attribut style=, donc
+    # style-src-attr 'none' est exigé et 'unsafe-inline' ne doit
+    # subsister dans aucune directive.
     csp_ok = all(fragment in csp for fragment in (
         "default-src 'none'", "object-src 'none'", "base-uri 'none'",
         "frame-ancestors 'none'", "form-action 'self'",
         "script-src 'nonce-sonde-audit' 'strict-dynamic'",
-        "script-src-attr 'none'", "style-src-elem 'nonce-sonde-audit'")) \
-        and not any("unsafe-inline" in d for d in script_directives)
+        "script-src-attr 'none'", "style-src-elem 'nonce-sonde-audit'",
+        "style-src-attr 'none'")) \
+        and not any("unsafe-inline" in d for d in script_directives) \
+        and "unsafe-inline" not in csp
     _check(checks, "en_tetes", "En-têtes de sécurité et CSP",
            "ok" if csp_ok else "alerte",
            "info" if csp_ok else "haute",
@@ -432,11 +660,12 @@ def run_security_audit(db, bind_host: str | None = None,
                      " COOP/COEP/CORP same-origin, Permissions-Policy"
                      " fermée, no-store."
                      if csp_ok else "incomplète : " + csp)
-           + " Reste assumé : style-src-attr 'unsafe-inline' pour les"
-             " attributs style=\"…\" des vues (ni nonce ni hash ne"
-             " s'y appliquent ; risque limité au style, pas au script).",
-           "Refonte des attributs style=\"…\" en classes CSS si l'on"
-           " veut retirer le dernier 'unsafe-inline'.")
+           + " V7.5 : style-src-attr 'none' (les vues n'émettent plus"
+             " d'attribut style=\"…\", classes CSS utilitaires) ;"
+             " plus aucun 'unsafe-inline' dans la CSP.",
+           "Ne jamais réintroduire d'attribut style=\"…\" ni de"
+           " gestionnaire inline dans les vues : le navigateur les"
+           " bloquerait (style-src-attr/script-src-attr 'none').")
 
     # -- Politique de mots de passe (sondes réelles, sans hachage)
     policy = password_policy()
@@ -764,6 +993,9 @@ def run_security_audit(db, bind_host: str | None = None,
            "Lire les alertes ci-dessous ; en cas de doute, révoquer"
            " les sessions (OVERDRIVE) et changer le mot de passe.")
 
+    # -- Contrôles V7.5 (nouveautés V7, état réel scoré)
+    _v75_checks(db, checks, now)
+
     penalty = sum(SEVERITY_PENALTY.get(c["gravite"], 0) for c in checks)
     score = max(0, min(100, 100 - penalty))
     if any(c["gravite"] == "critique" for c in checks):
@@ -794,9 +1026,9 @@ def run_security_audit(db, bind_host: str | None = None,
         "at_rest": at_rest_evaluation(db),
         "recent_events": recent_security_events(db, 20),
         "limites": [
-            "CSP : scripts et <style> à nonce par réponse ; reste"
-            " style-src-attr 'unsafe-inline' (attributs style=\"…\""
-            " des vues, refonte en classes CSS nécessaire).",
+            "CSP : scripts et <style> à nonce par réponse,"
+            " style-src-attr 'none' depuis la V7.5 (aucun attribut"
+            " style=\"…\" émis par les vues, plus d'unsafe-inline).",
             "Liste de mots de passe triviaux locale, sans corpus de"
             " fuites externe (aucun appel réseau).",
             "Notes/inbox/documents/chat et fichiers gérés en clair"
@@ -809,6 +1041,8 @@ def run_security_audit(db, bind_host: str | None = None,
             " établit une habitude (≥10 actions sensibles, aucune de"
             " nuit) ; sinon aucun signal, pas de faux positif.",
             "Audit de posture, pas un test d'intrusion externe : les"
-            " tests automatisés vivent dans tests/test_pentest_v65.py.",
+            " tests automatisés vivent dans tests/test_pentest_v65.py "
+            "et tests/test_pentest_v75.py (V7 : règles, rapports, "
+            "archivage froid, quotas, recherche fédérée).",
         ],
     }

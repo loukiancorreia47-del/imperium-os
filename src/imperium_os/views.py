@@ -750,6 +750,71 @@ CONFIRM_HTML = """
 def esc(value) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
+# -- V7.5 CSP : plus aucun attribut style dans les vues ---------------------
+# Les anciennes déclarations inline sont des classes utilitaires u-*
+# définies en fin de CSS60 (spécificité doublée .u-x.u-x pour approcher
+# la priorité de l'ancien style inline, sans !important : l'impression
+# et les couleurs forcées gardent la main). Les valeurs dynamiques
+# bornées sont quantifiées en classes (pourcentages entiers 0-100,
+# indentation par pas), jamais interpolées dans un attribut style.
+
+def _pct_borne(value) -> int:
+    try:
+        return max(0, min(100, round(float(value))))
+    except (TypeError, ValueError):
+        return 0
+
+
+def pct_class(value) -> str:
+    """Classe de largeur quantifiée : u-w-<0..100> (width en %)."""
+    return f"u-w-{_pct_borne(value)}"
+
+
+def h_pct_class(value) -> str:
+    """Classe de hauteur quantifiée : u-h-<0..100> (height en %)."""
+    return f"u-h-{_pct_borne(value)}"
+
+
+def indent_class(rem) -> str:
+    """Indentation quantifiée par pas de 1,5 rem, plafonnée à 15 rem."""
+    try:
+        pas = round(float(rem) / 1.5)
+    except (TypeError, ValueError):
+        pas = 0
+    return f"u-indent-{max(0, min(10, pas))}"
+
+
+_THEME_DECL = re.compile(
+    r"^(--[a-z0-9-]+):(#[0-9a-fA-F]{6}"
+    r"|rgba\(\d{1,3},\d{1,3},\d{1,3},(?:0?\.\d+|1(?:\.0)?)\)"
+    r"|var\(--[a-z0-9-]+\))$")
+_THEME_SELECTOR = re.compile(r"^[a-z0-9 .#:_-]+$")
+
+
+def theme_style_element(theme_css: str, selector: str = ":root body") -> str:
+    """Variables d'un thème personnalisé dans un élément <style>.
+
+    Remplace l'ancien attribut style du <body> (V7.5, CSP
+    style-src-attr sans 'unsafe-inline') : web.py injecte le nonce CSP
+    dans chaque <style> servi (security.apply_csp_nonce). Seules les
+    déclarations de variables CSS aux valeurs strictement validées
+    (#rrggbb, rgba() numérique, var(--…)) sont conservées ; toute
+    déclaration suspecte est abandonnée, jamais échappée puis servie.
+    Sélecteur par défaut « :root body » : même spécificité que
+    body.theme-* mais servi après la feuille principale, donc prioritaire.
+    """
+    if not theme_css or not _THEME_SELECTOR.match(selector or ""):
+        return ""
+    decls = []
+    for part in str(theme_css).split(";"):
+        part = part.strip()
+        if part and _THEME_DECL.match(part):
+            decls.append(part)
+    if not decls:
+        return ""
+    return f"<style>{selector}{{{';'.join(decls)}}}</style>"
+
+
 # -- V5.5 « Sans relâche » : qualité, accessibilité, composants --------------
 
 CSS55 = """
@@ -1383,6 +1448,179 @@ main p{max-width:78ch}
  .muted,.sub,.field-hint{color:#333}
  main p{max-width:none}
 }
+
+/* ================================================================
+   V7.5 CSP SANS style-src-attr 'unsafe-inline'
+   Classes utilitaires u-* remplaçant les anciens attributs style
+   des vues (spécificité doublée, pas de !important). Les valeurs
+   dynamiques bornées sont quantifiées : u-w-N/u-h-N (N entier
+   0-100, %), u-indent-N (pas de 1,5 rem, plafond 15 rem),
+   u-ad-* (délais d'animation de l'intro, valeurs fixes).
+   Le thème personnalisé passe par un élément <style> à nonce
+   (views.theme_style_element), plus par un attribut style. */
+.u-ai-center.u-ai-center{align-items:center}
+.u-b-1px-solid-var-line.u-b-1px-solid-var-line{border:1px solid var(--line)}
+.u-bg-0a0c15.u-bg-0a0c15{background:#0a0c15}
+.u-bg-linear-gradient-90deg-var-gold3-var-gold-var-gold2.u-bg-linear-gradient-90deg-var-gold3-var-gold-var-gold2{background:linear-gradient(90deg, var(--gold3),var(--gold),var(--gold2))}
+.u-bg-rgba-255-255-255-0-06.u-bg-rgba-255-255-255-0-06{background:rgba(255,255,255,.06)}
+.u-bg-var-v55-surface.u-bg-var-v55-surface{background:var(--v55-surface)}
+.u-br-12px.u-br-12px{border-radius:12px}
+.u-br-99px.u-br-99px{border-radius:99px}
+.u-c-var-danger.u-c-var-danger{color:var(--danger)}
+.u-c-var-v55-accent.u-c-var-v55-accent{color:var(--v55-accent)}
+.u-d-block.u-d-block{display:block}
+.u-d-contents.u-d-contents{display:contents}
+.u-d-flex.u-d-flex{display:flex}
+.u-d-inline.u-d-inline{display:inline}
+.u-flex-0-0-110px.u-flex-0-0-110px{flex:0 0 110px}
+.u-flex-0-0-150px.u-flex-0-0-150px{flex:0 0 150px}
+.u-flex-1.u-flex-1{flex:1}
+.u-fs-0-88rem.u-fs-0-88rem{font-size:.88rem}
+.u-fs-0-9rem.u-fs-0-9rem{font-size:.9rem}
+.u-fs-1-05rem.u-fs-1-05rem{font-size:1.05rem}
+.u-fs-1-7rem.u-fs-1-7rem{font-size:1.7rem}
+.u-fs-1-9rem.u-fs-1-9rem{font-size:1.9rem}
+.u-fw-wrap.u-fw-wrap{flex-wrap:wrap}
+.u-gap-0-9rem.u-gap-0-9rem{gap:.9rem}
+.u-gap-1-4rem.u-gap-1-4rem{gap:1.4rem}
+.u-gap-1rem.u-gap-1rem{gap:1rem}
+.u-h-100pct.u-h-100pct{height:100%}
+.u-h-16px.u-h-16px{height:16px}
+.u-h-52px.u-h-52px{height:52px}
+.u-h-92px.u-h-92px{height:92px}
+.u-h-96px.u-h-96px{height:96px}
+.u-jc-space-between.u-jc-space-between{justify-content:space-between}
+.u-lh-1-8.u-lh-1-8{line-height:1.8}
+.u-lh-1-9.u-lh-1-9{line-height:1.9}
+.u-lh-2.u-lh-2{line-height:2}
+.u-ls-0-14em.u-ls-0-14em{letter-spacing:.14em}
+.u-m-0.u-m-0{margin:0}
+.u-m-0-3rem-0-0.u-m-0-3rem-0-0{margin:.3rem 0 0}
+.u-m-0-45rem-0.u-m-0-45rem-0{margin:.45rem 0}
+.u-m-0-4rem-0-0.u-m-0-4rem-0-0{margin:.4rem 0 0}
+.u-m-0-4rem-0-0-9rem.u-m-0-4rem-0-0-9rem{margin:.4rem 0 .9rem}
+.u-m-0-5rem-0.u-m-0-5rem-0{margin:.5rem 0}
+.u-m-0-5rem-0-0.u-m-0-5rem-0-0{margin:.5rem 0 0}
+.u-m-0-6rem-0.u-m-0-6rem-0{margin:.6rem 0}
+.u-m-0-6rem-0-0.u-m-0-6rem-0-0{margin:.6rem 0 0}
+.u-m-0-6rem-0-0-1-3rem.u-m-0-6rem-0-0-1-3rem{margin:.6rem 0 0 1.3rem}
+.u-m-0-7rem-0.u-m-0-7rem-0{margin:.7rem 0}
+.u-m-0-8rem-0.u-m-0-8rem-0{margin:.8rem 0}
+.u-m-1rem-auto.u-m-1rem-auto{margin:1rem auto}
+.u-maxw-240px.u-maxw-240px{max-width:240px}
+.u-maxw-62ch.u-maxw-62ch{max-width:62ch}
+.u-maxw-none.u-maxw-none{max-width:none}
+.u-mb-0-8rem.u-mb-0-8rem{margin-bottom:.8rem}
+.u-mb-0-9rem.u-mb-0-9rem{margin-bottom:.9rem}
+.u-mb-1-1rem.u-mb-1-1rem{margin-bottom:1.1rem}
+.u-mb-1-2rem.u-mb-1-2rem{margin-bottom:1.2rem}
+.u-mb-1-4rem.u-mb-1-4rem{margin-bottom:1.4rem}
+.u-mb-1-6rem.u-mb-1-6rem{margin-bottom:1.6rem}
+.u-mb-1rem.u-mb-1rem{margin-bottom:1rem}
+.u-minw-240px.u-minw-240px{min-width:240px}
+.u-ml-1-3rem.u-ml-1-3rem{margin-left:1.3rem}
+.u-ml-1-4rem.u-ml-1-4rem{margin-left:1.4rem}
+.u-ml-auto.u-ml-auto{margin-left:auto}
+.u-mr-auto.u-mr-auto{margin-right:auto}
+.u-mt-0-4rem.u-mt-0-4rem{margin-top:.4rem}
+.u-mt-0-5rem.u-mt-0-5rem{margin-top:.5rem}
+.u-mt-0-6rem.u-mt-0-6rem{margin-top:.6rem}
+.u-mt-0-7rem.u-mt-0-7rem{margin-top:.7rem}
+.u-mt-0-8rem.u-mt-0-8rem{margin-top:.8rem}
+.u-mt-0-9rem.u-mt-0-9rem{margin-top:.9rem}
+.u-mt-1-1rem.u-mt-1-1rem{margin-top:1.1rem}
+.u-mt-1-2rem.u-mt-1-2rem{margin-top:1.2rem}
+.u-mt-1-3rem.u-mt-1-3rem{margin-top:1.3rem}
+.u-mt-1-4rem.u-mt-1-4rem{margin-top:1.4rem}
+.u-mt-1-6rem.u-mt-1-6rem{margin-top:1.6rem}
+.u-mt-1rem.u-mt-1rem{margin-top:1rem}
+.u-mt-3rem.u-mt-3rem{margin-top:3rem}
+.u-ov-hidden.u-ov-hidden{overflow:hidden}
+.u-p-0.u-p-0{padding:0}
+.u-p-0-3rem.u-p-0-3rem{padding:.3rem}
+.u-p-0-6rem.u-p-0-6rem{padding:.6rem}
+.u-ta-center.u-ta-center{text-align:center}
+.u-ta-right.u-ta-right{text-align:right}
+.u-touch-none.u-touch-none{touch-action:none}
+.u-w-100pct.u-w-100pct{width:100%}
+.u-w-210px.u-w-210px{width:210px}
+.u-w-5em.u-w-5em{width:5em}
+.u-w-6em.u-w-6em{width:6em}
+.u-w-92px.u-w-92px{width:92px}
+.u-w-96px.u-w-96px{width:96px}
+.u-wb-break-all.u-wb-break-all{word-break:break-all}
+.u-w-0.u-w-0{width:0%}.u-w-1.u-w-1{width:1%}.u-w-2.u-w-2{width:2%}.u-w-3.u-w-3{width:3%}.u-w-4.u-w-4{width:4%}.u-w-5.u-w-5{width:5%}
+.u-w-6.u-w-6{width:6%}.u-w-7.u-w-7{width:7%}.u-w-8.u-w-8{width:8%}.u-w-9.u-w-9{width:9%}.u-w-10.u-w-10{width:10%}.u-w-11.u-w-11{width:11%}
+.u-w-12.u-w-12{width:12%}.u-w-13.u-w-13{width:13%}.u-w-14.u-w-14{width:14%}.u-w-15.u-w-15{width:15%}.u-w-16.u-w-16{width:16%}.u-w-17.u-w-17{width:17%}
+.u-w-18.u-w-18{width:18%}.u-w-19.u-w-19{width:19%}.u-w-20.u-w-20{width:20%}.u-w-21.u-w-21{width:21%}.u-w-22.u-w-22{width:22%}.u-w-23.u-w-23{width:23%}
+.u-w-24.u-w-24{width:24%}.u-w-25.u-w-25{width:25%}.u-w-26.u-w-26{width:26%}.u-w-27.u-w-27{width:27%}.u-w-28.u-w-28{width:28%}.u-w-29.u-w-29{width:29%}
+.u-w-30.u-w-30{width:30%}.u-w-31.u-w-31{width:31%}.u-w-32.u-w-32{width:32%}.u-w-33.u-w-33{width:33%}.u-w-34.u-w-34{width:34%}.u-w-35.u-w-35{width:35%}
+.u-w-36.u-w-36{width:36%}.u-w-37.u-w-37{width:37%}.u-w-38.u-w-38{width:38%}.u-w-39.u-w-39{width:39%}.u-w-40.u-w-40{width:40%}.u-w-41.u-w-41{width:41%}
+.u-w-42.u-w-42{width:42%}.u-w-43.u-w-43{width:43%}.u-w-44.u-w-44{width:44%}.u-w-45.u-w-45{width:45%}.u-w-46.u-w-46{width:46%}.u-w-47.u-w-47{width:47%}
+.u-w-48.u-w-48{width:48%}.u-w-49.u-w-49{width:49%}.u-w-50.u-w-50{width:50%}.u-w-51.u-w-51{width:51%}.u-w-52.u-w-52{width:52%}.u-w-53.u-w-53{width:53%}
+.u-w-54.u-w-54{width:54%}.u-w-55.u-w-55{width:55%}.u-w-56.u-w-56{width:56%}.u-w-57.u-w-57{width:57%}.u-w-58.u-w-58{width:58%}.u-w-59.u-w-59{width:59%}
+.u-w-60.u-w-60{width:60%}.u-w-61.u-w-61{width:61%}.u-w-62.u-w-62{width:62%}.u-w-63.u-w-63{width:63%}.u-w-64.u-w-64{width:64%}.u-w-65.u-w-65{width:65%}
+.u-w-66.u-w-66{width:66%}.u-w-67.u-w-67{width:67%}.u-w-68.u-w-68{width:68%}.u-w-69.u-w-69{width:69%}.u-w-70.u-w-70{width:70%}.u-w-71.u-w-71{width:71%}
+.u-w-72.u-w-72{width:72%}.u-w-73.u-w-73{width:73%}.u-w-74.u-w-74{width:74%}.u-w-75.u-w-75{width:75%}.u-w-76.u-w-76{width:76%}.u-w-77.u-w-77{width:77%}
+.u-w-78.u-w-78{width:78%}.u-w-79.u-w-79{width:79%}.u-w-80.u-w-80{width:80%}.u-w-81.u-w-81{width:81%}.u-w-82.u-w-82{width:82%}.u-w-83.u-w-83{width:83%}
+.u-w-84.u-w-84{width:84%}.u-w-85.u-w-85{width:85%}.u-w-86.u-w-86{width:86%}.u-w-87.u-w-87{width:87%}.u-w-88.u-w-88{width:88%}.u-w-89.u-w-89{width:89%}
+.u-w-90.u-w-90{width:90%}.u-w-91.u-w-91{width:91%}.u-w-92.u-w-92{width:92%}.u-w-93.u-w-93{width:93%}.u-w-94.u-w-94{width:94%}.u-w-95.u-w-95{width:95%}
+.u-w-96.u-w-96{width:96%}.u-w-97.u-w-97{width:97%}.u-w-98.u-w-98{width:98%}.u-w-99.u-w-99{width:99%}.u-w-100.u-w-100{width:100%}
+.u-h-0.u-h-0{height:0%}.u-h-1.u-h-1{height:1%}.u-h-2.u-h-2{height:2%}.u-h-3.u-h-3{height:3%}.u-h-4.u-h-4{height:4%}.u-h-5.u-h-5{height:5%}
+.u-h-6.u-h-6{height:6%}.u-h-7.u-h-7{height:7%}.u-h-8.u-h-8{height:8%}.u-h-9.u-h-9{height:9%}.u-h-10.u-h-10{height:10%}.u-h-11.u-h-11{height:11%}
+.u-h-12.u-h-12{height:12%}.u-h-13.u-h-13{height:13%}.u-h-14.u-h-14{height:14%}.u-h-15.u-h-15{height:15%}.u-h-16.u-h-16{height:16%}.u-h-17.u-h-17{height:17%}
+.u-h-18.u-h-18{height:18%}.u-h-19.u-h-19{height:19%}.u-h-20.u-h-20{height:20%}.u-h-21.u-h-21{height:21%}.u-h-22.u-h-22{height:22%}.u-h-23.u-h-23{height:23%}
+.u-h-24.u-h-24{height:24%}.u-h-25.u-h-25{height:25%}.u-h-26.u-h-26{height:26%}.u-h-27.u-h-27{height:27%}.u-h-28.u-h-28{height:28%}.u-h-29.u-h-29{height:29%}
+.u-h-30.u-h-30{height:30%}.u-h-31.u-h-31{height:31%}.u-h-32.u-h-32{height:32%}.u-h-33.u-h-33{height:33%}.u-h-34.u-h-34{height:34%}.u-h-35.u-h-35{height:35%}
+.u-h-36.u-h-36{height:36%}.u-h-37.u-h-37{height:37%}.u-h-38.u-h-38{height:38%}.u-h-39.u-h-39{height:39%}.u-h-40.u-h-40{height:40%}.u-h-41.u-h-41{height:41%}
+.u-h-42.u-h-42{height:42%}.u-h-43.u-h-43{height:43%}.u-h-44.u-h-44{height:44%}.u-h-45.u-h-45{height:45%}.u-h-46.u-h-46{height:46%}.u-h-47.u-h-47{height:47%}
+.u-h-48.u-h-48{height:48%}.u-h-49.u-h-49{height:49%}.u-h-50.u-h-50{height:50%}.u-h-51.u-h-51{height:51%}.u-h-52.u-h-52{height:52%}.u-h-53.u-h-53{height:53%}
+.u-h-54.u-h-54{height:54%}.u-h-55.u-h-55{height:55%}.u-h-56.u-h-56{height:56%}.u-h-57.u-h-57{height:57%}.u-h-58.u-h-58{height:58%}.u-h-59.u-h-59{height:59%}
+.u-h-60.u-h-60{height:60%}.u-h-61.u-h-61{height:61%}.u-h-62.u-h-62{height:62%}.u-h-63.u-h-63{height:63%}.u-h-64.u-h-64{height:64%}.u-h-65.u-h-65{height:65%}
+.u-h-66.u-h-66{height:66%}.u-h-67.u-h-67{height:67%}.u-h-68.u-h-68{height:68%}.u-h-69.u-h-69{height:69%}.u-h-70.u-h-70{height:70%}.u-h-71.u-h-71{height:71%}
+.u-h-72.u-h-72{height:72%}.u-h-73.u-h-73{height:73%}.u-h-74.u-h-74{height:74%}.u-h-75.u-h-75{height:75%}.u-h-76.u-h-76{height:76%}.u-h-77.u-h-77{height:77%}
+.u-h-78.u-h-78{height:78%}.u-h-79.u-h-79{height:79%}.u-h-80.u-h-80{height:80%}.u-h-81.u-h-81{height:81%}.u-h-82.u-h-82{height:82%}.u-h-83.u-h-83{height:83%}
+.u-h-84.u-h-84{height:84%}.u-h-85.u-h-85{height:85%}.u-h-86.u-h-86{height:86%}.u-h-87.u-h-87{height:87%}.u-h-88.u-h-88{height:88%}.u-h-89.u-h-89{height:89%}
+.u-h-90.u-h-90{height:90%}.u-h-91.u-h-91{height:91%}.u-h-92.u-h-92{height:92%}.u-h-93.u-h-93{height:93%}.u-h-94.u-h-94{height:94%}.u-h-95.u-h-95{height:95%}
+.u-h-96.u-h-96{height:96%}.u-h-97.u-h-97{height:97%}.u-h-98.u-h-98{height:98%}.u-h-99.u-h-99{height:99%}.u-h-100.u-h-100{height:100%}
+.u-indent-0.u-indent-0{margin-left:0rem}.u-indent-1.u-indent-1{margin-left:1.5rem}.u-indent-2.u-indent-2{margin-left:3rem}.u-indent-3.u-indent-3{margin-left:4.5rem}.u-indent-4.u-indent-4{margin-left:6rem}.u-indent-5.u-indent-5{margin-left:7.5rem}.u-indent-6.u-indent-6{margin-left:9rem}.u-indent-7.u-indent-7{margin-left:10.5rem}.u-indent-8.u-indent-8{margin-left:12rem}.u-indent-9.u-indent-9{margin-left:13.5rem}.u-indent-10.u-indent-10{margin-left:15rem}
+.u-maxw-100pct.u-maxw-100pct{max-width:100%}
+.u-h-auto.u-h-auto{height:auto}
+.u-ad-055.u-ad-055{animation-delay:.55s}
+.u-ad-115.u-ad-115{animation-delay:1.15s}
+.u-ad-170.u-ad-170{animation-delay:1.7s}
+.u-ad-225.u-ad-225{animation-delay:2.25s}
+.u-ad-280.u-ad-280{animation-delay:2.8s}
+/* -- aperçu du thème personnalisé V5.5 (variables posées par
+   theme_style_element sur .v55-theme-preview / .v55-theme-hub) -- */
+.v55-theme-preview{background:var(--v55-background,var(--panel));
+ color:var(--v55-text,var(--text));
+ border:1px solid var(--v55-accent,var(--gold))}
+.v55-theme-hub{background:var(--v55-surface,var(--panel));
+ color:var(--v55-text,var(--text));
+ border:1px solid var(--v55-accent,var(--gold))}
+/* -- écran mural V7.5 : panneaux en rotation, contrôles, alertes
+   optionnelles (désactivées par défaut côté vues50). La rotation
+   JS respecte prefers-reduced-motion ; l'alerte visuelle ne
+   clignote jamais en mouvement réduit. -- */
+.wall-panel[hidden]{display:none}
+.wall-controls{display:flex;gap:.6rem;justify-content:center;
+ flex-wrap:wrap;margin-top:1.2rem}
+.wall-config{margin-top:1.6rem;text-align:left}
+.wall-config .wall-config-grid{display:flex;gap:1rem;flex-wrap:wrap;
+ align-items:end}
+.wall-alert{border:2px solid var(--danger);border-radius:var(--radius);
+ padding:1rem 1.2rem;margin:1.2rem auto;max-width:62ch;
+ color:var(--danger);font-weight:700;
+ animation:wall-alert-pulse 1.6s ease-in-out infinite}
+@keyframes wall-alert-pulse{0%,100%{box-shadow:0 0 0 0 transparent}
+ 50%{box-shadow:0 0 0 4px var(--danger)}}
+@media(prefers-reduced-motion:reduce){
+ .wall-alert{animation:none!important}
+}
+@media(forced-colors:active){
+ .wall-alert{border-color:Highlight;color:CanvasText;animation:none}
+}
 """
 
 EMPTY_SVG = (
@@ -1417,7 +1655,7 @@ def squelette_html(lignes: int = 3,
     return (f'<div class="skeleton-card" role="status" '
             f'aria-label="{esc(message)}">'
             f'<span class="sr-only">{esc(message)}</span>'
-            f'<div aria-hidden="true" style="display:contents">'
+            f'<div aria-hidden="true" class="u-d-contents">'
             + "".join(corps) + "</div></div>")
 
 
@@ -1766,6 +2004,15 @@ def layout(title: str, body: str, user=None, csrf: str = "",
           {link('/v70/historique', 'audit', 'Mon historique', 'history.view')}
           {link('/v70/quotas', 'control', 'Quotas et disque', 'quotas.view')}
           {link('/v70/recherche', 'search', 'Recherche fédérée', 'search.faceted.view')}
+          <div class="nav-section">V7.5 Profondeur produit</div>
+          {link('/v75', 'control', 'Centre V7.5', 'v75.view')}
+          {link('/v75/notifications', 'control', 'Notifications unifiées', 'notifications.center.use')}
+          {link('/v75/versions', 'archives', 'Versions de documents', 'docversions.view')}
+          {link('/v75/modeles', 'archives', 'Modèles', 'templates.use')}
+          {link('/v75/signatures', 'audit', 'Signatures', 'signatures.view')}
+          {link('/v75/delegations', 'users', 'Délégations', 'delegations.view')}
+          {link('/v75/journal', 'audit', 'Journal des changements', 'changelog.view')}
+          {link('/v75/statistiques', 'control', "Statistiques d'usage", 'usage.view')}
           {link('/securite', 'vault', 'Audit de sécurité', 'vault.manage')}
           {link('/aide', 'search', 'Guide impérial', 'help.view')}
           <div class="nav-section">Système</div>
@@ -1797,7 +2044,7 @@ def layout(title: str, body: str, user=None, csrf: str = "",
     palette = ((PALETTE_HTML + SHORTCUTS_HTML + CONFIRM_HTML)
                if user is not None else "")
     return associer_labels(f"""{_head(title)}
-<body{body_class}{f' style="{esc(theme_css)}"' if theme_css else ""}><a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu" tabindex="-1">{body}</main>
+<body{body_class}>{theme_style_element(theme_css)}<a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu" tabindex="-1">{body}</main>
 <footer>IMPERIUM OS v{esc(__version__)} · <span class="gold">« Vie, peuple ensemble »</span> ·
 Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver.</footer>
 </div><script>{PALETTE_JS}</script><script>{SHORTCUTS_JS}</script><script>{A11Y_JS}</script><script>{SW_JS}</script></body></html>""")
@@ -1805,15 +2052,15 @@ Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver.</footer>
 
 def intro_overlay(setup: bool = False) -> str:
     lines = [
-        ("Ordinateur Impérial 7874 — démarrage des systèmes…", "", "0.55s"),
-        ("IMPERIAL IDENTITY ............ <span class='ok'>EN LIGNE</span>", "", "1.15s"),
-        ("NOVA CORE .................... <span class='ok'>EN LIGNE</span>", "", "1.7s"),
-        ("Archives impériales .......... <span class='ok'>VÉRIFIÉES</span>", "", "2.25s"),
+        ("Ordinateur Impérial 7874 — démarrage des systèmes…", "", "055"),
+        ("IMPERIAL IDENTITY ............ <span class='ok'>EN LIGNE</span>", "", "115"),
+        ("NOVA CORE .................... <span class='ok'>EN LIGNE</span>", "", "170"),
+        ("Archives impériales .......... <span class='ok'>VÉRIFIÉES</span>", "", "225"),
         ("Autorité impériale reconnue." if not setup
-         else "En attente de fondation de l'Empire.", "ok", "2.8s"),
+         else "En attente de fondation de l'Empire.", "ok", "280"),
     ]
     lines_html = "".join(
-        f'<div style="animation-delay:{delay}">{text}</div>'
+        f'<div class="u-ad-{delay}">{text}</div>'
         for text, _cls, delay in lines)
     return f"""
     <div id="intro" role="presentation">
@@ -1875,9 +2122,9 @@ def auth_page(title: str, heading: str, intro: str, action: str,
           <button class="btn" type="submit">{'Fonder l’Empire' if setup else 'Entrer dans l’Empire'}</button>
         </form>
         {'' if setup else '''
-        <button class="btn ghost" type="button" id="webauthn-login-btn"
-          style="margin-top:.8rem;width:100%">Connexion biométrique (WebAuthn)</button>
-        <p class="sub" id="webauthn-login-status" style="margin-top:.5rem"></p>
+        <button class="btn ghost u-mt-0-8rem u-w-100pct" type="button" id="webauthn-login-btn"
+         >Connexion biométrique (WebAuthn)</button>
+        <p class="sub u-mt-0-5rem" id="webauthn-login-status"></p>
         <script>(function(){
           var btn=document.getElementById('webauthn-login-btn');
           var status=document.getElementById('webauthn-login-status');
@@ -1922,14 +2169,14 @@ def auth_page(title: str, heading: str, intro: str, action: str,
       </div></div>
     </section>"""
     return associer_labels(f"""{_head(title)}
-<body><main style="max-width:none;padding:0">{body}</main></body></html>""")
+<body><main class="u-maxw-none u-p-0">{body}</main></body></html>""")
 
 
 def error_page(heading: str, message: str) -> str:
     return f"""
-    <div class="empty" style="margin-top:3rem">{CREST_SVG}
+    <div class="empty u-mt-3rem">{CREST_SVG}
       <h1>{heading}</h1>
-      <p class="sub" style="margin:1rem auto">{esc(message)}</p>
+      <p class="sub u-m-1rem-auto">{esc(message)}</p>
       <p><a class="btn" href="/dashboard">Retour au tableau de bord</a></p>
     </div>"""
 
@@ -1961,7 +2208,7 @@ def _events_table(events, with_ip: bool = False) -> str:
 
 def _gauge(part: int, total: int) -> str:
     pct = round(100 * part / total) if total else 0
-    return f'<div class="gauge"><i style="width:{pct}%"></i></div>'
+    return f'<div class="gauge"><i class="{pct_class(pct)}"></i></div>'
 
 
 def dashboard(user, stats: dict, module_stats: dict, departments, events,
@@ -1988,13 +2235,13 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events,
     <section class="briefing" id="briefing">
       <div class="kicker">Briefing de 7874 · depuis votre dernière connexion</div>
       <h2>Ordinateur Impérial 7874 en ligne. À votre service, {address}.</h2>
-      <p class="sub" style="margin:.6rem 0">Depuis le {esc(briefing['depuis'])} :
+      <p class="sub u-m-0-6rem-0">Depuis le {esc(briefing['depuis'])} :
       {len(briefing['evenements'])} événement(s) au journal,
       {len(briefing['decisions_en_attente'])} décision(s) en attente,
       {len(briefing['alertes'])} alerte(s).</p>
-      {'<ul style="margin-left:1.3rem;line-height:1.8">' + b_events + '</ul>' if b_events else '<p class="sub">Aucun événement depuis votre dernière connexion. Le silence des archives.</p>'}
-      {'<p style="margin-top:.8rem"><b>Décisions en attente :</b></p><ul style="margin-left:1.3rem;line-height:1.9">' + b_pending + '</ul>' if b_pending else ''}
-      <p class="actions" style="margin-top:1rem">
+      {'<ul class="u-ml-1-3rem u-lh-1-8">' + b_events + '</ul>' if b_events else '<p class="sub">Aucun événement depuis votre dernière connexion. Le silence des archives.</p>'}
+      {'<p class="u-mt-0-8rem"><b>Décisions en attente :</b></p><ul class="u-ml-1-3rem u-lh-1-9">' + b_pending + '</ul>' if b_pending else ''}
+      <p class="actions u-mt-1rem">
         <button class="btn ghost small" type="button" id="briefing-speak">🔊 Écouter le briefing</button>
         <a class="btn ghost small" href="/account">Désactiver le briefing</a>
       </p>
@@ -2015,7 +2262,7 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events,
             f'{"warn" if a["niveau"] == "warn" else "info"}">'
             f'{"ALERTE" if a["niveau"] == "warn" else "INFO"}</span>'
             f'<span>{esc(a["texte"])}</span>'
-            f'<a href="{esc(a["lien"])}" style="margin-left:auto">Ouvrir</a></div>'
+            f'<a href="{esc(a["lien"])}" class="u-ml-auto">Ouvrir</a></div>'
             for a in alerts)
         alerts_html = f'<div class="alert-list" id="control-alerts">{rows}</div>'
     return f"""
@@ -2051,7 +2298,7 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events,
         <p class="sub">{stats['utilisateurs_actifs']} actif(s) ·
         {stats['sessions_actives']} session(s) ouverte(s)</p></div>
       <div class="card hoverable"><h3>Parler à 7874</h3>
-        <p class="sub" style="margin-top:.6rem">L'Ordinateur Impérial vous
+        <p class="sub u-mt-0-6rem">L'Ordinateur Impérial vous
         répond depuis IMPERIUM OS, via le modèle local de NOVA OS quand la
         liaison est établie.</p>
         <p><a class="btn" href="/chat">{_icon('chat')}Ouvrir la conversation</a></p></div>
@@ -2062,7 +2309,7 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events,
     <tbody>{dept_rows}</tbody></table></div>
     <h2 class="section">Flux d'événements <span class="live-dot"></span></h2>
     <div id="control-events">{_events_table(events)}</div>
-    <p class="sub" style="margin-top:.8rem">Rafraîchissement automatique toutes
+    <p class="sub u-mt-0-8rem">Rafraîchissement automatique toutes
     les 15 secondes. <a href="/globe">Ouvrir le globe impérial</a> ·
     <a href="/chronology">Chronologie des 150 règnes</a></p>
     <script>{CONTROL_JS}</script>
@@ -2093,7 +2340,7 @@ def users_page(user, users, csrf: str, error: str = "", notice: str = "") -> str
                 f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
                 f'<input name="temporary_password" type="password" required '
                 f'placeholder="Mot de passe temporaire (10+)" '
-                f'autocomplete="new-password" style="width:210px">'
+                f'autocomplete="new-password" class="u-w-210px">'
                 f'<button class="btn ghost small" type="submit">Réinitialiser</button></form>')
             if u.totp_enabled:
                 actions.append(
@@ -2108,7 +2355,7 @@ def users_page(user, users, csrf: str, error: str = "", notice: str = "") -> str
     create_form = ""
     if user.can("users.create"):
         create_form = f"""
-        <div class="card" style="margin-top:1.6rem">
+        <div class="card u-mt-1-6rem">
           <h2>Créer un compte</h2>
           <form method="post" action="/users">
             <input type="hidden" name="csrf" value="{esc(csrf)}">
@@ -2118,7 +2365,7 @@ def users_page(user, users, csrf: str, error: str = "", notice: str = "") -> str
             <select name="role"><option>AGENT</option><option>ADMINISTRATEUR</option></select>
             <label>Mot de passe initial (10 caractères minimum)</label>
             <input name="password" type="password" autocomplete="new-password" required>
-            <p style="margin-top:1.2rem"><button class="btn" type="submit">Créer le compte</button></p>
+            <p class="u-mt-1-2rem"><button class="btn" type="submit">Créer le compte</button></p>
           </form>
         </div>"""
     return f"""
@@ -2188,7 +2435,7 @@ def system_page(stats: dict, module_stats: dict, events, version: str,
     ]
     module_cards = "".join(
         f'<div class="card module hoverable"><div><b>{esc(name)}</b>'
-        f'<p class="sub" style="margin:.3rem 0 0">{desc if name.startswith("NOVA OS") else esc(desc)}</p></div>'
+        f'<p class="sub u-m-0-3rem-0-0">{desc if name.startswith("NOVA OS") else esc(desc)}</p></div>'
         + (f'<span class="badge {cls}">{esc(state)}</span>' if state else "")
         + '</div>'
         for name, desc, state, cls in modules)
@@ -2203,7 +2450,7 @@ def system_page(stats: dict, module_stats: dict, events, version: str,
       <div class="card"><h3>Sessions actives</h3><div class="big">{stats['sessions_actives']}</div>
         <p class="sub">{stats['utilisateurs_actifs']} compte(s) actif(s)</p></div>
       <div class="card"><h3>Base locale</h3>
-        <p style="margin-top:.7rem;word-break:break-all">{esc(db_path)}</p>
+        <p class="u-mt-0-7rem u-wb-break-all">{esc(db_path)}</p>
         <p class="sub">SQLite — {esc(size_kb)} · stockage local prioritaire</p></div>
       <div class="card"><h3>Événements d'audit</h3><div class="big">{stats['evenements_audit']}</div>
         <p class="sub">Traces conservées</p></div>
@@ -2228,16 +2475,16 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
         items = "".join(f"<li><code class='secret'>{esc(c)}</code></li>"
                         for c in recovery_codes)
         codes_html = f"""
-        <div class="card" style="margin-top:1.6rem">
+        <div class="card u-mt-1-6rem">
           <h2>Vos codes de secours</h2>
           <p class="sub">Conservez-les en lieu sûr : ils ne seront plus jamais
           affichés. Chacun ne sert qu'une fois, si vous perdez votre
           application d'authentification.</p>
-          <ul style="margin-left:1.4rem;line-height:2">{items}</ul>
+          <ul class="u-ml-1-4rem u-lh-2">{items}</ul>
         </div>"""
     if user.totp_enabled:
         totp_html = f"""
-        <div class="card" style="margin-top:1.6rem">
+        <div class="card u-mt-1-6rem">
           <h2>Double authentification</h2>
           <p class="sub"><span class="badge on">Active</span>
           {recovery_remaining} code(s) de secours restant(s).</p>
@@ -2245,19 +2492,19 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
             <input type="hidden" name="csrf" value="{esc(csrf)}">
             <label>Mot de passe actuel pour désactiver</label>
             <input name="password" type="password" autocomplete="current-password" required>
-            <p style="margin-top:1.2rem"><button class="btn danger" type="submit">
+            <p class="u-mt-1-2rem"><button class="btn danger" type="submit">
             Désactiver la double authentification</button></p>
           </form>
         </div>"""
     elif totp_setup:
         totp_html = f"""
-        <div class="card" style="margin-top:1.6rem">
+        <div class="card u-mt-1-6rem">
           <h2>Activer la double authentification</h2>
           <p class="sub">Ajoutez ce secret à votre application
           d'authentification (ou l'URI complète), puis saisissez le code à
           6 chiffres qu'elle affiche pour confirmer.</p>
           <p>Secret : <code class="secret">{esc(totp_setup['secret'])}</code></p>
-          <p style="margin-top:.6rem;word-break:break-all" class="sub">{esc(totp_setup['uri'])}</p>
+          <p  class="sub u-mt-0-6rem u-wb-break-all">{esc(totp_setup['uri'])}</p>
           <form method="post" action="/account/totp/confirm">
             <input type="hidden" name="csrf" value="{esc(csrf)}">
             <label>Mot de passe actuel (re-saisie exigée)</label>
@@ -2267,13 +2514,13 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
             <p class="sub">Ce code d'activation sera consommé : il ne pourra
             pas être rejoué à la connexion, attendez le code suivant pour
             vous connecter avec la double authentification.</p>
-            <p style="margin-top:1.2rem"><button class="btn" type="submit">
+            <p class="u-mt-1-2rem"><button class="btn" type="submit">
             Confirmer et activer</button></p>
           </form>
         </div>"""
     else:
         totp_html = f"""
-        <div class="card" style="margin-top:1.6rem">
+        <div class="card u-mt-1-6rem">
           <h2>Double authentification</h2>
           <p class="sub"><span class="badge off">Inactive</span>
           Protégez votre compte avec un code temporaire (TOTP) en plus du
@@ -2282,12 +2529,12 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
             <input type="hidden" name="csrf" value="{esc(csrf)}">
             <label>Mot de passe actuel (re-saisie exigée)</label>
             <input name="password" type="password" autocomplete="current-password" required>
-            <p style="margin-top:1.2rem"><button class="btn" type="submit">Activer la double authentification</button></p>
+            <p class="u-mt-1-2rem"><button class="btn" type="submit">Activer la double authentification</button></p>
           </form>
         </div>"""
     intro_checked = " checked" if user.intro_enabled else ""
     intro_html = f"""
-    <div class="card" style="margin-top:1.6rem">
+    <div class="card u-mt-1-6rem">
       <h2>Intro cinématique</h2>
       <p class="sub">La séquence d'ouverture impériale à l'écran de connexion
       (blason, systèmes, autorité reconnue). Désactivable ici ; le bouton
@@ -2299,7 +2546,7 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
           <input type="checkbox" name="intro_enabled" value="1"{intro_checked}>
           Afficher l'intro à la connexion
         </label>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Enregistrer la préférence</button></p>
       </form>
     </div>"""
@@ -2319,7 +2566,7 @@ def account_page(user, csrf: str, error: str = "", notice: str = "",
         <input name="new_password" type="password" autocomplete="new-password" required>
         <label>Confirmez le nouveau mot de passe</label>
         <input name="new_password2" type="password" autocomplete="new-password" required>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Changer le mot de passe</button></p>
       </form>
     </div>
@@ -2352,7 +2599,7 @@ def totp_login_page(csrf: str, error: str = "") -> str:
       </div></div>
     </section>"""
     return associer_labels(f"""{_head('Vérification')}
-<body><main style="max-width:none;padding:0">{body}</main></body></html>""")
+<body><main class="u-maxw-none u-p-0">{body}</main></body></html>""")
 
 
 def _options(values, current: str) -> str:
@@ -2379,7 +2626,7 @@ def departments_page(user, departments, csrf: str, error: str = "",
             <textarea name="description" rows="3">{esc(d['description'])}</textarea>
             <label>Statut</label>
             <select name="status">{_options(statuses, d['status'])}</select>
-            <p style="margin-top:1rem"><button class="btn small" type="submit">
+            <p class="u-mt-1rem"><button class="btn small" type="submit">
             Mettre à jour</button></p>
           </form>"""
         pos = d['position']
@@ -2387,7 +2634,7 @@ def departments_page(user, departments, csrf: str, error: str = "",
         cards.append(f"""
         <div class="card hoverable">
           <h3>Département {esc(label)} / VI</h3>
-          <h2 style="margin:.45rem 0">{esc(d['name'])}</h2>
+          <h2 class="u-m-0-45rem-0">{esc(d['name'])}</h2>
           <p class="sub">{_status_badge(d['status'])} · Directeur :
           {esc(d['director'] or 'non nommé')} · Effectif actif : {esc(d['effectif'])}</p>
           <p>{esc(d['description'])}</p>
@@ -2423,7 +2670,7 @@ def decisions_page(user, decisions, csrf: str, status_filter: str = "",
             "Les archives attendent la première.",
             '<a class="btn" href="/decisions/new">Nouvelle décision</a>'
             if user.can("decisions.manage") else "")
-    new_link = ('<p style="margin-bottom:1.2rem"><a class="btn" href="/decisions/new">'
+    new_link = ('<p class="u-mb-1-2rem"><a class="btn" href="/decisions/new">'
                 'Nouvelle décision</a></p>') if user.can("decisions.manage") else ""
     filters = " · ".join(
         [f'<a href="/decisions">Toutes</a>'] +
@@ -2452,7 +2699,7 @@ def decision_form(user, csrf: str, decision=None, error: str = "", statuses=()) 
     delete = ""
     if d and user.can("decisions.manage"):
         delete = f"""
-    <form method="post" action="/decisions/{d['id']}/delete" style="margin-top:1.6rem">
+    <form method="post" action="/decisions/{d['id']}/delete" class="u-mt-1-6rem">
       <input type="hidden" name="csrf" value="{esc(csrf)}">
       <button class="btn danger" type="submit">Supprimer cette décision</button>
     </form>"""
@@ -2470,7 +2717,7 @@ def decision_form(user, csrf: str, decision=None, error: str = "", statuses=()) 
         <label>Auteur</label><input name="author" value="{esc(author)}">
         <label>Texte de la décision</label>
         <textarea name="body" rows="10">{esc(body)}</textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">Enregistrer</button></p>
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">Enregistrer</button></p>
       </form>
     </div>{delete}"""
 
@@ -2478,7 +2725,7 @@ def decision_form(user, csrf: str, decision=None, error: str = "", statuses=()) 
 def decision_detail(user, decision, csrf: str,
                     actions_html: str = "") -> str:
     d = decision
-    edit = (f'<p style="margin-bottom:1.2rem"><a class="btn" '
+    edit = (f'<p class="u-mb-1-2rem"><a class="btn" '
             f'href="/decisions/{d["id"]}/edit">Modifier</a></p>'
             ) if user.can("decisions.manage") else ""
     return f"""
@@ -2510,7 +2757,7 @@ def archives_page(user, documents, csrf: str, category: str = "", query: str = "
             "Aucun document ne correspond à cette recherche. "
             "Essayez d'autres mots, ou videz le filtre de catégorie.",
             '<a class="btn ghost" href="/archives">Tout afficher</a>')
-    new_link = ('<p style="margin-bottom:1.2rem"><a class="btn" href="/archives/new">'
+    new_link = ('<p class="u-mb-1-2rem"><a class="btn" href="/archives/new">'
                 'Nouveau document</a></p>') if user.can("archives.manage") else ""
     cat_options = '<option value="">Toutes les catégories</option>' + "".join(
         f'<option value="{esc(c)}"{" selected" if c == category else ""}>{esc(c)}</option>'
@@ -2521,7 +2768,7 @@ def archives_page(user, documents, csrf: str, category: str = "", query: str = "
     <p class="sub">Les 12 catégories des archives impériales. Les documents
     confidentiels (catégorie 11) sont réservés à l'EMPEREUR et aux administrateurs.</p>
     {_alert(error)}{_alert(notice, 'ok')}{new_link}
-    <form method="get" action="/archives" class="searchbar" style="margin-bottom:1.2rem">
+    <form method="get" action="/archives" class="searchbar u-mb-1-2rem">
       <input name="q" value="{esc(query)}" placeholder="Recherche plein texte…">
       <select name="category">{cat_options}</select>
       <button class="btn" type="submit">Rechercher</button>
@@ -2539,7 +2786,7 @@ def document_form(user, csrf: str, document=None, error: str = "",
     delete = ""
     if d and user.can("archives.manage"):
         delete = f"""
-    <form method="post" action="/archives/{d['id']}/delete" style="margin-top:1.6rem">
+    <form method="post" action="/archives/{d['id']}/delete" class="u-mt-1-6rem">
       <input type="hidden" name="csrf" value="{esc(csrf)}">
       <button class="btn danger" type="submit">Supprimer ce document</button>
     </form>"""
@@ -2558,7 +2805,7 @@ def document_form(user, csrf: str, document=None, error: str = "",
         <select name="status">{_options(statuses, d['status'] if d else 'PROPOSÉ')}</select>
         <label>Contenu</label>
         <textarea name="content" rows="16">{esc(d['content'] if d else '')}</textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">Enregistrer</button></p>
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">Enregistrer</button></p>
       </form>
     </div>{delete}"""
 
@@ -2566,7 +2813,7 @@ def document_form(user, csrf: str, document=None, error: str = "",
 def document_detail(user, document, csrf: str,
                     actions_html: str = "") -> str:
     d = document
-    edit = (f'<p style="margin-bottom:1.2rem"><a class="btn" '
+    edit = (f'<p class="u-mb-1-2rem"><a class="btn" '
             f'href="/archives/{d["id"]}/edit">Modifier</a></p>'
             ) if user.can("archives.manage") else ""
     return f"""
@@ -2610,7 +2857,7 @@ def personnel_page(user, people, chancellor, csrf: str, error: str = "",
                            'nomination à ce jour. Le contrat préparé attend '
                            'la décision de Sa Majesté : '
                            '<a href="/nominations">ouvrir les nominations</a>.</div>')
-    new_link = ('<p style="margin-bottom:1.2rem"><a class="btn" href="/personnel/new">'
+    new_link = ('<p class="u-mb-1-2rem"><a class="btn" href="/personnel/new">'
                 'Nouvelle fiche</a></p>') if user.can("personnel.manage") else ""
     return f"""
     <div class="kicker">Hiérarchie impériale</div>
@@ -2634,7 +2881,7 @@ def person_form(user, csrf: str, departments, person=None, error: str = "",
     delete = ""
     if p and user.can("personnel.manage"):
         delete = f"""
-    <form method="post" action="/personnel/{p['id']}/delete" style="margin-top:1.6rem">
+    <form method="post" action="/personnel/{p['id']}/delete" class="u-mt-1-6rem">
       <input type="hidden" name="csrf" value="{esc(csrf)}">
       <button class="btn danger" type="submit">Supprimer cette fiche</button>
     </form>"""
@@ -2656,7 +2903,7 @@ def person_form(user, csrf: str, departments, person=None, error: str = "",
         <select name="status">{_options(statuses, p['status'] if p else 'Actif')}</select>
         <label>Notes</label>
         <textarea name="notes" rows="5">{esc(p['notes'] if p else '')}</textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">Enregistrer</button></p>
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">Enregistrer</button></p>
       </form>
     </div>{delete}"""
 
@@ -2695,7 +2942,7 @@ def search_page(query: str, results: dict) -> str:
       <input name="q" value="{esc(query)}" placeholder="Rechercher dans l'Empire…" autofocus>
       <button class="btn" type="submit">Rechercher</button>
     </form>
-    {f'<p class="sub" style="margin-top:1rem">{total} résultat(s) pour « {esc(query)} ».</p>' if query else ''}
+    {f'<p class="sub u-mt-1rem">{total} résultat(s) pour « {esc(query)} ».</p>' if query else ''}
     {section('Décisions', decisions, 'Aucune décision trouvée.') if query else ''}
     {section('Archives', documents, 'Aucun document trouvé.') if query else ''}
     {section('Personnel', personnel, 'Aucune fiche trouvée.') if query else ''}
@@ -2755,7 +3002,7 @@ def chat_page(user, csrf: str, history, liaison: dict,
         log_html = f"""
         <div class="chat-empty">{CREST_SVG}
           <h2>Ordinateur Impérial 7874 en ligne.</h2>
-          <p style="margin-top:.6rem">À votre service, {address}. Posez votre
+          <p class="u-mt-0-6rem">À votre service, {address}. Posez votre
           question : état de l'Empire, départements, décisions, archives,
           personnel… Quand Ollama tourne sur cette machine, je vous réponds
           avec le modèle local de NOVA OS ; sinon, mes réponses système
@@ -2821,7 +3068,7 @@ def settings_page(user, csrf: str, settings: dict, liaison: dict,
                     'choisissez un modèle installé ci-dessous.'))
         liaison_html = f"""
         <p>{state}</p>
-        <p class="sub" style="margin-top:.6rem">Modèles présents dans Ollama :
+        <p class="sub u-mt-0-6rem">Modèles présents dans Ollama :
         {models_html}</p>"""
     else:
         liaison_html = ('<p><span class="badge off">Liaison indisponible</span> '
@@ -2834,9 +3081,9 @@ def settings_page(user, csrf: str, settings: dict, liaison: dict,
     <p class="sub">Liaison entre IMPERIUM OS et NOVA OS : le modèle local
     servi par Ollama sur cette machine. Aucune donnée ne part dans le cloud.</p>
     {_alert(error)}{_alert(notice, 'ok')}
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       <h2>État de la liaison</h2>
-      <div style="margin-top:.8rem">{liaison_html}</div>
+      <div class="u-mt-0-8rem">{liaison_html}</div>
     </div>
     <div class="card">
       <h2>Configuration Ollama</h2>
@@ -2844,17 +3091,17 @@ def settings_page(user, csrf: str, settings: dict, liaison: dict,
         <input type="hidden" name="csrf" value="{esc(csrf)}">
         <label>URL d'Ollama</label>
         <input name="ollama_url" value="{esc(settings['ollama_url'])}" required>
-        <p class="sub" style="margin:.4rem 0 0">Par défaut
+        <p class="sub u-m-0-4rem-0-0">Par défaut
         http://127.0.0.1:11434 (cette machine uniquement).</p>
         <label>Modèle</label>
         <input name="ollama_model" value="{esc(settings['ollama_model'])}" required>
-        <p class="sub" style="margin:.4rem 0 0">Le nom exact du modèle
+        <p class="sub u-m-0-4rem-0-0">Le nom exact du modèle
         installé, tel qu'affiché par <code>ollama list</code>
         (par exemple qwen2.5 ou qwen2.5:7b).</p>
-        <p style="margin-top:1.3rem"><button class="btn" type="submit">
+        <p class="u-mt-1-3rem"><button class="btn" type="submit">
         Enregistrer et tester la liaison</button></p>
       </form>
-      <form method="post" action="/settings/models" style="margin-top:1.6rem">
+      <form method="post" action="/settings/models" class="u-mt-1-6rem">
         <input type="hidden" name="csrf" value="{esc(csrf)}">
         <h2>Modèle selon la tâche</h2>
         <label>Modèle rapide (chat, résumés)</label>
@@ -2865,10 +3112,10 @@ def settings_page(user, csrf: str, settings: dict, liaison: dict,
         <input name="ollama_model_vision" value="{esc(settings.get('ollama_model_vision',''))}" placeholder="ex. llava:7b">
         <label>Délai de génération maximal (secondes)</label>
         <input name="ollama_timeout" type="number" min="30" max="1800" value="{esc(settings.get('ollama_timeout','300'))}">
-        <p class="sub" style="margin:.4rem 0 0">Le premier chargement du modèle
+        <p class="sub u-m-0-4rem-0-0">Le premier chargement du modèle
         en mémoire vidéo peut être très lent : 300 s par défaut, pré-chauffage
         automatique à l'ouverture du chat.</p>
-        <p style="margin-top:1rem"><button class="btn ghost" type="submit">
+        <p class="u-mt-1rem"><button class="btn ghost" type="submit">
         Enregistrer les modèles par tâche</button></p>
       </form>
     </div>"""
@@ -3109,7 +3356,7 @@ SHORTCUTS_HTML = """
      aria-labelledby="shortcuts-title" hidden>
   <div class="shortcuts-box">
     <div class="palette-head">
-      <h2 id="shortcuts-title" style="flex:1">Raccourcis clavier</h2>
+      <h2 id="shortcuts-title" class="u-flex-1">Raccourcis clavier</h2>
       <button type="button" class="palette-close" id="shortcuts-close"
         aria-label="Fermer l'aide des raccourcis clavier">✕</button>
     </div>
@@ -3335,13 +3582,13 @@ def preferences_html(user, csrf: str) -> str:
         for v, label in emblems)
     briefing_checked = " checked" if user.briefing_enabled else ""
     return f"""
-    <div class="card" style="margin-top:1.6rem">
+    <div class="card u-mt-1-6rem">
       <h2>Thème, briefing et blason</h2>
-      <div style="display:flex;gap:1.4rem;align-items:center;flex-wrap:wrap">
-        <div style="width:96px;height:96px">
+      <div class="u-d-flex u-gap-1-4rem u-ai-center u-fw-wrap">
+        <div class="u-w-96px u-h-96px">
           {crest_custom(user.crest_initials, user.crest_emblem, user.crest_color)}
         </div>
-        <p class="sub" style="flex:1;min-width:240px">Votre blason personnalisé
+        <p class="sub u-flex-1 u-minw-240px">Votre blason personnalisé
         et le thème de votre salle de contrôle. Le briefing de 7874 vous
         accueille à la connexion avec les événements depuis votre dernière
         visite.</p>
@@ -3356,12 +3603,12 @@ def preferences_html(user, csrf: str) -> str:
                value="{esc(user.crest_initials)}" placeholder="LC">
         <label>Couleur du blason</label>
         <input name="crest_color" type="color" value="{esc(user.crest_color)}"
-               style="height:52px;padding:.3rem">
-        <label class="switch" style="margin-top:1.1rem">
+               class="u-h-52px u-p-0-3rem">
+        <label class="switch u-mt-1-1rem">
           <input type="checkbox" name="briefing_enabled" value="1"{briefing_checked}>
           Briefing de 7874 à la connexion
         </label>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Enregistrer mes préférences</button></p>
       </form>
     </div>"""

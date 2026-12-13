@@ -36,6 +36,8 @@ def register(app):
 
 
 def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
+    if not isinstance(path, str):
+        return False
     route = _ROUTES.get(path)
     if route is None:
         return False
@@ -44,16 +46,24 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
         handler.forbidden(user)
         return True
     service = register(app)
-    notice = str((query or {}).get("notice", ""))[:300]
-    error = str((query or {}).get("erreur", ""))[:300]
+    query = query if isinstance(query, dict) else {}
+    notice = query.get("notice", "")
+    error = query.get("erreur", "")
+    notice = notice[:300] if isinstance(notice, str) else ""
+    error = error[:300] if isinstance(error, str) else ""
     try:
         data = getattr(service, service_method)(user)
     except Empire3DError as exc:
-        handler.forbidden(user) if "permission" in str(exc).lower() \
-            else handler.page(user, csrf, title,
-                              views3d.hub_page(user, csrf,
-                                               service.hub_summary(user),
-                                               "", str(exc)))
+        if "permission" in str(exc).lower():
+            handler.forbidden(user)
+            return True
+        try:
+            summary = service.hub_summary(user)
+        except Empire3DError:
+            handler.forbidden(user)
+            return True
+        handler.page(user, csrf, title,
+                     views3d.hub_page(user, csrf, summary, "", str(exc)))
         return True
     handler.page(user, csrf, title,
                  getattr(views3d, view_name)(user, csrf, data,

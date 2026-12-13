@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .db import iso, utcnow
+from .hardening75 import scheduler_status_public
 
 MAX_JOBS = 64
 DEFAULT_STALE_SECONDS = 900
@@ -205,18 +206,19 @@ class Scheduler:
         return dict(row) if row else {}
 
     def status(self) -> dict:
+        """État public (V7.5) : ni owner_token ni état persisté brut
+        — le jeton propriétaire réclame/finalise les créneaux, il ne
+        doit apparaître dans aucune page ni réponse."""
         state = self.persisted_state()
-        return {
+        return scheduler_status_public({
             "running": bool(self._thread and self._thread.is_alive()),
-            "owner_token": self.owner_token,
             "started_at": self.started_at or state.get("started_at", ""),
             "last_tick_at": self.last_tick_at
             or state.get("last_tick_at", ""),
             "tick_count": self.tick_count or state.get("tick_count", 0),
             "last_error": self.last_error or state.get("last_error", ""),
-            "persisted": state,
             "jobs": self.jobs(),
-        }
+        })
 
     # -------------------------------------------------------- exécution
     def run_once(self, now: datetime | None = None,

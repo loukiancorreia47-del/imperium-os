@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 from .empire60 import (COMMENT_KINDS, FAVORITE_KINDS, KIND_LABELS,
                        LIST_MODULES)
-from .views import esc
+from .views import esc, indent_class
 
 
 def _alerts(notice="", error=""):
@@ -267,7 +267,7 @@ def _comment_html(user, csrf, comment, kind, ref_id):
             f'value="{comment["id"]}">'
             f'<button class="btn ghost small" type="submit">'
             f'Supprimer</button></form>')
-    html = (f'<article class="card" style="margin-left:{indent}rem">'
+    html = (f'<article class="card {indent_class(indent)}">'
             f'<p class="muted"><strong>{esc(comment["author_name"])}'
             f'</strong> · {esc(comment["created_at"])}</p>'
             f'{content}{actions}</article>')

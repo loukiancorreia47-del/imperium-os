@@ -248,27 +248,29 @@ class TestRules(V7Base):
 
     def test_declenchement_actions_journal_anti_doublon(self):
         self.task("En retard", "2020-01-01")
+        # Action « tache » : permission tasks.manage requise (V7.5),
+        # donc règle de l'EMPEREUR ici ; l'AGENT est refusé (pentest).
         self.v70.create_rule(
-            self.agent, "Alerte retards",
+            self.empereur, "Alerte retards",
             {"logic": "all", "conditions": [
                 {"field": "taches_echues", "op": ">=", "value": 1}]},
             [{"kind": "notification", "text": "Tâches échues !"},
              {"kind": "tache", "text": "Traiter les retards"}],
             cooldown_minutes=0)
-        produced = self.v70.run_rules(self.agent)
+        produced = self.v70.run_rules(self.empereur)
         self.assertEqual(len(produced), 1)
         notifs = self.db.query(
             "SELECT * FROM notifications WHERE user_id = ?"
-            " AND kind = 'regle-v70'", (self.agent.id,))
+            " AND kind = 'regle-v70'", (self.empereur.id,))
         self.assertEqual(len(notifs), 1)
         self.assertEqual(len(self.db.query(
             "SELECT id FROM tasks WHERE title = 'Traiter les retards'")),
             1)
         # Même jour, mêmes métriques : anti-doublon, rien de nouveau.
-        self.assertEqual(self.v70.run_rules(self.agent), [])
+        self.assertEqual(self.v70.run_rules(self.empereur), [])
         self.assertEqual(len(self.db.query(
             "SELECT id FROM notifications WHERE kind = 'regle-v70'")), 1)
-        runs = self.v70.rule_runs(self.agent)
+        runs = self.v70.rule_runs(self.empereur)
         self.assertTrue(any(r["matched"] for r in runs))
 
     def test_anti_boucle_profondeur_refroidissement_plafond(self):
@@ -391,10 +393,19 @@ class TestCenterHistory(V7Base):
 
 class TestQuotasCold(V7Base):
     def test_mesures_reelles_seuils_alertes_anti_doublon(self):
-        usage = self.v70.disk_usage(self.agent)
+        # Mesures globales réservées aux administrateurs (V7.5).
+        usage = self.v70.disk_usage(self.empereur)
         base = next(e for e in usage["entries"] if e["key"] == "base")
         self.assertGreater(base["bytes"], 0)
         self.assertGreater(usage["host_total"], 0)
+        agent_usage = self.v70.disk_usage(self.agent)
+        self.assertIsNone(agent_usage["host_total"])
+        self.assertEqual(
+            {e["key"] for e in agent_usage["entries"]},
+            {"fichiers", "rapports"})
+        self.assertEqual(
+            [q["scope"] for q in agent_usage["quotas"]],
+            [f"user:{self.agent.id}"])
         # Quota global minuscule : niveau critique garanti.
         self.v70.set_quota(self.empereur, "global", 1024, 50)
         with self.assertRaises(V70Error):

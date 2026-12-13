@@ -135,7 +135,10 @@ class WebV7Test(unittest.TestCase):
         self.assertIn("attachment", disposition)
 
     def test_historique_export_csv_et_filtre(self):
-        self.assertTrue(self.get(self.agent, "/v70/historique.csv"))
+        # Export en POST uniquement (V7.5) : le GET ne sert plus rien.
+        self.assertFalse(self.get(self.agent, "/v70/historique.csv"))
+        self.assertTrue(self.post(
+            self.agent, "/v70/historique/export", {"format": "csv"}))
         data, content_type, _disp = self.handler.downloads[-1]
         self.assertIn(b"event", data)
         self.assertIn("text/csv", content_type)

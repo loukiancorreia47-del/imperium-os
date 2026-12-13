@@ -9,7 +9,7 @@ from __future__ import annotations
 from .empire50 import (ACTIONS, CRITICALITIES, EQUIPMENT_STATUSES,
                        EVENT_KINDS, GOAL_STATUSES, INTERVENTION_KINDS,
                        PROJECTS, TRIGGERS)
-from .views import _alert, esc, etat_vide
+from .views import _alert, esc, etat_vide, h_pct_class, pct_class
 
 
 def _alerts(notice="", error=""):
@@ -44,7 +44,7 @@ def _bar(percent):
     percent = max(0, min(100, int(percent or 0)))
     return (f'<div class="progress" role="progressbar" aria-valuenow="{percent}"'
             f' aria-valuemin="0" aria-valuemax="100" aria-label="Progression {percent} %">'
-            f'<span style="width:{percent}%"></span></div>')
+            f'<span class="{pct_class(percent)}"></span></div>')
 
 
 # ------------------------------------------------------------------- hub V5
@@ -184,7 +184,7 @@ def maintenance_page(user, csrf, equipment, interventions, kpis, can_manage,
             if can_manage and iv["status"] in ("Planifiée", "En cours"):
                 action = (f'<form method="post" action="/maintenance/complete" class="inline">'
                           f'{_csrf(csrf)}<input type="hidden" name="intervention_id" value="{iv["id"]}">'
-                          f'<input type="number" name="duration_min" min="0" placeholder="min" aria-label="Durée en minutes" style="width:5em">'
+                          f'<input type="number" name="duration_min" min="0" placeholder="min" aria-label="Durée en minutes" class="u-w-5em">'
                           f'<button class="btn ghost small" type="submit">Terminer</button></form>')
             body += (f"<tr><td>{esc(iv['equipment_name'])}</td><td>{esc(iv['title'])}</td>"
                      f"<td>{esc(iv['kind'])}</td><td>{_badge(iv['status'])}</td>"
@@ -277,7 +277,7 @@ def stats_page(user, csrf, stats, can_export, notice="", error=""):
         body += '<section class="card"><h2>Activité — 30 derniers jours</h2><div class="spark" role="img" aria-label="Activité quotidienne">'
         for d in stats["audit_30d"]:
             height = max(4, round(100 * d["n"] / peak))
-            body += (f'<span class="spark-bar" style="height:{height}%"'
+            body += (f'<span class="spark-bar {h_pct_class(height)}"'
                      f' title="{esc(d["day"])} : {d["n"]} événement(s)"></span>')
         body += "</div></section>"
     if can_export:
@@ -420,43 +420,293 @@ def focus_page(user, csrf, stats, notice="", error=""):
 
 
 # ----------------------------------------------------------------- écran mural
-def wall_page(user, csrf, stats, kpis, goals, notice="", error=""):
+# V7.5 : rotation automatique des panneaux, pause au survol/clavier,
+# prefers-reduced-motion respecté, alertes visuelles/sonores
+# optionnelles désactivées par défaut. Aucun mécanisme de persistance
+# n'existe pour l'écran mural : la configuration vit dans les
+# paramètres d'URL validés ci-dessous (formulaire GET de la page,
+# lien partageable/mémorisable par le navigateur kiosque).
+# Branchement coordinateur (web50.py) :
+#   views50.wall_page(user, csrf, ..., notice, error,
+#                     config=views50.parse_wall_params(query))
+
+WALL_PANELS = ("horloge", "indicateurs", "objectifs")
+_WALL_TRUE = {"1", "true", "oui", "on", "yes"}
+_WALL_FALSE = {"0", "false", "non", "off", "no", ""}
+
+
+def _wall_first(value):
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else ""
+    return value
+
+
+def _wall_bool(query, name, default, configured):
+    if name not in query:
+        return False if configured else default
+    raw = str(_wall_first(query.get(name)) or "").strip().lower()
+    if raw in _WALL_TRUE:
+        return True
+    if raw in _WALL_FALSE:
+        return False
+    return default
+
+
+def _wall_int(query, name, default, minimum, maximum):
+    try:
+        value = int(str(_wall_first(query.get(name))).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, value))
+
+
+def parse_wall_params(query=None):
+    """Valide les paramètres d'URL de l'écran mural ; jamais d'exception.
+
+    rotation (défaut oui), intervalle en secondes (5-120, défaut 15),
+    panels (sous-ensemble de WALL_PANELS, défaut tous),
+    alerte_visuelle / alerte_sonore (défaut non), refresh en secondes
+    (0 = jamais, sinon 60-3600, défaut 300). Le marqueur
+    ``configured=1`` du formulaire distingue « case décochée » de
+    « paramètre absent ». Toute valeur invalide retombe sur le défaut.
+    """
+    query = query if isinstance(query, dict) else {}
+    configured = str(_wall_first(query.get("configured")) or "") == "1"
+    raw_panels = query.get("panels")
+    if isinstance(raw_panels, (list, tuple)):
+        wanted = [str(p).strip().lower() for p in raw_panels]
+    elif raw_panels:
+        wanted = [p.strip().lower() for p in str(raw_panels).split(",")]
+    else:
+        wanted = []
+    panels = [p for p in WALL_PANELS if p in wanted] or list(WALL_PANELS)
+    refresh = _wall_int(query, "refresh", 300, 0, 3600)
+    if 0 < refresh < 60:
+        refresh = 60
+    return {
+        "rotation": _wall_bool(query, "rotation", True, configured),
+        "interval": _wall_int(query, "interval", 15, 5, 120),
+        "panels": panels,
+        "alerte_visuelle": _wall_bool(query, "alerte_visuelle", False,
+                                      configured),
+        "alerte_sonore": _wall_bool(query, "alerte_sonore", False,
+                                    configured),
+        "refresh": refresh,
+    }
+
+
+_WALL_SOUND_JS = """
+      // Alerte sonore opt-in : les navigateurs interdisent le son sans
+      // geste de l'utilisateur, le bip part donc au premier geste
+      // (clic ou touche) si une alerte est présente. Aucun fichier.
+      var soundArmed = true;
+      function beep() {
+        if (!soundArmed) { return; }
+        soundArmed = false;
+        try {
+          var ctx = new (window.AudioContext ||
+                         window.webkitAudioContext)();
+          var osc = ctx.createOscillator(), gain = ctx.createGain();
+          osc.frequency.value = 880; gain.gain.value = 0.08;
+          osc.connect(gain); gain.connect(ctx.destination);
+          osc.start(); osc.stop(ctx.currentTime + 0.35);
+        } catch (e) { /* son indisponible : l'alerte visuelle reste */ }
+      }
+      if (wall.getAttribute('data-alerte') === '1') {
+        document.addEventListener('pointerdown', beep, {once: true});
+        document.addEventListener('keydown', beep, {once: true});
+      }
+"""
+
+
+def wall_page(user, csrf, stats, kpis, goals, notice="", error="",
+              config=None):
+    cfg = parse_wall_params(config)
     active_goals = [g for g in goals if g["status"] == "EN COURS"][:5]
-    body = f'''<section class="wall">
-    <div class="wall-clock" id="wall-clock" aria-label="Heure">--:--:--</div>
-    <div class="wall-date" id="wall-date"></div>
+    try:
+        retard = int(kpis.get("en_retard") or 0)
+    except (TypeError, ValueError, AttributeError):
+        retard = 0
+    panels_html = {}
+    panels_html["horloge"] = (
+        '<section class="wall-panel" data-wall-panel="horloge" '
+        'aria-label="Horloge">'
+        '<div class="wall-clock" id="wall-clock" aria-label="Heure">'
+        '--:--:--</div><div class="wall-date" id="wall-date"></div>'
+        '</section>')
+    panels_html["indicateurs"] = f'''<section class="wall-panel"
+    data-wall-panel="indicateurs" aria-label="Indicateurs">
     <div class="grid stats-grid">
-      <div class="card"><div class="big">{stats['tasks_open']}</div><p class="muted">Tâches ouvertes</p></div>
-      <div class="card"><div class="big">{kpis['en_retard']}</div><p class="muted">Maintenances en retard</p></div>
-      <div class="card"><div class="big">{stats['decisions']}</div><p class="muted">Décisions au registre</p></div>
-      <div class="card"><div class="big">{stats['goals']}</div><p class="muted">Objectifs</p></div>
-    </div>'''
+      <div class="card"><div class="big">{esc(stats['tasks_open'])}</div><p class="muted">Tâches ouvertes</p></div>
+      <div class="card"><div class="big">{esc(kpis['en_retard'])}</div><p class="muted">Maintenances en retard</p></div>
+      <div class="card"><div class="big">{esc(stats['decisions'])}</div><p class="muted">Décisions au registre</p></div>
+      <div class="card"><div class="big">{esc(stats['goals'])}</div><p class="muted">Objectifs</p></div>
+    </div></section>'''
     if active_goals:
-        body += '<section class="card"><h2>Objectifs en cours</h2>'
+        objectifs = ('<section class="wall-panel card" '
+                     'data-wall-panel="objectifs" '
+                     'aria-label="Objectifs en cours">'
+                     '<h2>Objectifs en cours</h2>')
         for goal in active_goals:
-            body += f"<p>{esc(goal['title'])} — {goal['progress']} %</p>" + _bar(goal["progress"])
-        body += "</section>"
-    body += '''<p class="actions"><button class="btn ghost" type="button"
-    id="wall-fullscreen">
-    Plein écran</button></p>
+            objectifs += (f"<p>{esc(goal['title'])} — "
+                          f"{esc(goal['progress'])} %</p>"
+                          + _bar(goal["progress"]))
+        objectifs += "</section>"
+    else:
+        objectifs = ('<section class="wall-panel card" '
+                     'data-wall-panel="objectifs" '
+                     'aria-label="Objectifs en cours">'
+                     '<h2>Objectifs en cours</h2>'
+                     '<p class="muted">Aucun objectif en cours.</p>'
+                     '</section>')
+    panels_html["objectifs"] = objectifs
+
+    alert_html = ""
+    if cfg["alerte_visuelle"] and retard > 0:
+        alert_html = (f'<div class="wall-alert" role="alert">'
+                      f'{retard} maintenance(s) en retard — '
+                      f'attention requise, Votre Majesté.</div>')
+    sound_js = _WALL_SOUND_JS if cfg["alerte_sonore"] else ""
+
+    def coche(name):
+        return " checked" if cfg[name] else ""
+
+    panel_boxes = "".join(
+        f'<label><input type="checkbox" name="panels" value="{p}"'
+        f'{" checked" if p in cfg["panels"] else ""}> {p}</label>'
+        for p in WALL_PANELS)
+    body = f'''<section class="wall" id="wall"
+    data-rotation="{1 if cfg['rotation'] else 0}"
+    data-interval="{cfg['interval']}" data-refresh="{cfg['refresh']}"
+    data-alerte="{1 if retard > 0 else 0}">
+    {alert_html}
+    {''.join(panels_html[p] for p in cfg['panels'])}
+    <p class="muted" id="wall-status" aria-live="polite"></p>
+    <p class="wall-controls">
+      <button class="btn ghost" type="button" id="wall-prev">
+      ← Panneau précédent</button>
+      <button class="btn ghost" type="button" id="wall-pause"
+      aria-pressed="false">Pause</button>
+      <button class="btn ghost" type="button" id="wall-next">
+      Panneau suivant →</button>
+      <button class="btn ghost" type="button" id="wall-fullscreen">
+      Plein écran</button>
+    </p>
+    <details class="wall-config card">
+      <summary>Configuration de l'écran mural</summary>
+      <p class="muted">Réglages portés par l'adresse (paramètres
+      d'URL validés) : mémorisez le lien sur l'écran kiosque.
+      Alertes désactivées par défaut ; le son exige un premier geste
+      (règle des navigateurs).</p>
+      <form method="get" action="/wall">
+        <input type="hidden" name="configured" value="1">
+        <div class="wall-config-grid">
+          <label><input type="checkbox" name="rotation" value="1"
+            {coche('rotation')}> Rotation automatique</label>
+          <label>Intervalle (s)
+            <input type="number" name="interval" min="5" max="120"
+              value="{cfg['interval']}" class="u-w-5em"></label>
+          <label>Rafraîchissement (s, 0 = jamais)
+            <input type="number" name="refresh" min="0" max="3600"
+              value="{cfg['refresh']}" class="u-w-6em"></label>
+          <label><input type="checkbox" name="alerte_visuelle"
+            value="1"{coche('alerte_visuelle')}> Alerte visuelle</label>
+          <label><input type="checkbox" name="alerte_sonore"
+            value="1"{coche('alerte_sonore')}> Alerte sonore</label>
+          <fieldset><legend>Panneaux</legend>{panel_boxes}</fieldset>
+          <button class="btn" type="submit">Appliquer</button>
+        </div>
+      </form>
+    </details>
     <script>
-    document.getElementById('wall-fullscreen')
-      .addEventListener('click', function () {
-        if (document.documentElement.requestFullscreen) {
-          document.documentElement.requestFullscreen();
-        }
-      });
-    (function() {
-      function pad(n) { return (n < 10 ? '0' : '') + n; }
-      function tick() { var d = new Date();
-        document.getElementById('wall-clock').textContent =
-          pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
-        document.getElementById('wall-date').textContent =
-          d.toLocaleDateString('fr-FR', {weekday:'long', day:'numeric',
-            month:'long', year:'numeric'}); }
+    (function() {{
+      var wall = document.getElementById('wall');
+      var panels = Array.prototype.slice.call(
+        wall.querySelectorAll('[data-wall-panel]'));
+      var status = document.getElementById('wall-status');
+      var pauseBtn = document.getElementById('wall-pause');
+      var reduced = window.matchMedia(
+        '(prefers-reduced-motion: reduce)').matches;
+      var rotation = wall.getAttribute('data-rotation') === '1'
+        && !reduced && panels.length > 1;
+      var interval = parseInt(wall.getAttribute('data-interval'), 10)
+        || 15;
+      var index = 0, timer = null, manualPause = false, hoverPause = false;
+      function label(panel) {{
+        return panel.getAttribute('aria-label') || 'Panneau'; }}
+      function show(i) {{
+        index = ((i % panels.length) + panels.length) % panels.length;
+        panels.forEach(function(panel, j) {{
+          panel.hidden = rotation && j !== index; }});
+        status.textContent = rotation
+          ? 'Panneau ' + (index + 1) + ' sur ' + panels.length
+            + ' : ' + label(panels[index])
+            + ((manualPause || hoverPause) ? ' (en pause)' : '')
+          : (reduced
+             ? 'Rotation désactivée (mouvement réduit demandé).'
+             : 'Rotation désactivée : tous les panneaux sont affichés.');
+      }}
+      function schedule() {{
+        if (timer) {{ clearInterval(timer); timer = null; }}
+        if (rotation && !manualPause && !hoverPause
+            && !document.hidden) {{
+          timer = setInterval(function() {{ show(index + 1); }},
+                              interval * 1000);
+        }}
+        pauseBtn.setAttribute('aria-pressed',
+                              manualPause ? 'true' : 'false');
+        pauseBtn.textContent = manualPause ? 'Reprendre' : 'Pause';
+      }}
+      function step(delta) {{ manualPause = true; show(index + delta);
+        schedule(); }}
+      document.getElementById('wall-prev')
+        .addEventListener('click', function() {{ step(-1); }});
+      document.getElementById('wall-next')
+        .addEventListener('click', function() {{ step(1); }});
+      pauseBtn.addEventListener('click', function() {{
+        manualPause = !manualPause; show(index); schedule(); }});
+      // Pause au survol et au focus clavier dans l'écran mural.
+      wall.addEventListener('mouseenter', function() {{
+        hoverPause = true; show(index); schedule(); }});
+      wall.addEventListener('mouseleave', function() {{
+        hoverPause = false; show(index); schedule(); }});
+      wall.addEventListener('focusin', function() {{
+        hoverPause = true; schedule(); }});
+      wall.addEventListener('focusout', function() {{
+        hoverPause = false; schedule(); }});
+      wall.addEventListener('keydown', function(e) {{
+        if (e.target.closest('input, select, textarea')) {{ return; }}
+        if (e.key === 'ArrowRight') {{ step(1); }}
+        else if (e.key === 'ArrowLeft') {{ step(-1); }}
+        else if (e.key === 'Escape' || e.key === 'p') {{
+          manualPause = !manualPause; show(index); schedule(); }}
+      }});
+      document.addEventListener('visibilitychange', schedule);
+      document.getElementById('wall-fullscreen')
+        .addEventListener('click', function() {{
+          if (document.documentElement.requestFullscreen) {{
+            document.documentElement.requestFullscreen(); }}
+        }});
+      function pad(n) {{ return (n < 10 ? '0' : '') + n; }}
+      function tick() {{
+        var clock = document.getElementById('wall-clock');
+        var date = document.getElementById('wall-date');
+        if (!clock) {{ return; }}
+        var d = new Date();
+        clock.textContent = pad(d.getHours()) + ':'
+          + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+        if (date) {{ date.textContent = d.toLocaleDateString('fr-FR',
+          {{weekday: 'long', day: 'numeric', month: 'long',
+            year: 'numeric'}}); }}
+      }}
       tick(); setInterval(tick, 1000);
-      setTimeout(function() { location.reload(); }, 300000);
-    })();
+      var refresh = parseInt(wall.getAttribute('data-refresh'), 10);
+      if (refresh > 0) {{
+        setTimeout(function() {{ location.reload(); }}, refresh * 1000);
+      }}
+      show(0); schedule();
+      {sound_js}
+    }})();
     </script></section>'''
     return body
 
@@ -494,14 +744,14 @@ def webhooks_page(user, csrf, hooks, notice="", error="", new_secret=""):
         body += ('<div class="card"><h2>Secret du nouveau webhook</h2>'
                  '<p class="muted">Copiez-le maintenant : il ne sera plus '
                  'affiché. Le destinataire vérifie la signature avec ce '
-                 'secret.</p><p style="word-break:break-all"><code>'
+                 'secret.</p><p class="u-wb-break-all"><code>'
                  + esc(new_secret) + "</code></p></div>")
     rows = ""
     for h in hooks:
         state = "Actif" if h["enabled"] else "Désactivé"
         rows += (
             "<tr><td><strong>" + esc(h["name"]) + "</strong></td>"
-            "<td style='word-break:break-all'>" + esc(h["url"]) + "</td>"
+            "<td class='u-wb-break-all'>" + esc(h["url"]) + "</td>"
             "<td>" + esc(h["event"]) + "</td><td>" + _badge(state) + "</td>"
             "<td>" + esc(h["last_status"] or "—") + "</td>"
             "<td><form method='post' action='/webhooks/test' class='inline'>"

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 
 from .views import (CREST_SVG, _alert, _events_table, _options,
-                    _status_badge, esc, paginer, pagination_html)
+                    _status_badge, esc, paginer, pagination_html, pct_class)
 
 GLOBE_JS = """
 (function(){
@@ -129,9 +129,9 @@ def globe_page(user, departments, chancellor_name) -> str:
         les départements sont listés ci-contre.</p></noscript>
       </div>
       <div>
-        <div class="card" style="margin-bottom:1.1rem">
+        <div class="card u-mb-1-1rem">
           <h3>Grand Chancelier</h3>
-          <p style="margin-top:.5rem"><b>{chancellor}</b></p>
+          <p class="u-mt-0-5rem"><b>{chancellor}</b></p>
           <p class="sub">Coordination du gouvernement et des six départements,
           sous l'autorité suprême de Sa Majesté.</p>
         </div>
@@ -182,7 +182,7 @@ def chronology_page(user, reigns, csrf: str) -> str:
             f'data-status="{esc(r["status"])}" data-facts="{esc(r["facts"])}">'
             f'<span class="dot2"></span><b>{r["number"]}</b>'
             f'<span>{esc(short[:26])}</span></button>')
-    edit = ('<p style="margin-top:1rem"><a class="btn ghost small" '
+    edit = ('<p class="u-mt-1rem"><a class="btn ghost small" '
             'id="reign-edit-link" href="/chronology/150/edit">'
             'Corriger / valider ce règne</a></p>'
             ) if user.can("chronology.manage") else ""
@@ -195,7 +195,7 @@ def chronology_page(user, reigns, csrf: str) -> str:
     portent un nom transmis mais <b>non validé</b>, donc non inscrit. Cliquez
     un règne pour le consulter ; le 150e, en or, est le vôtre.</p>
     <div class="card"><div class="timeline">{items}</div></div>
-    <div class="card" style="margin-top:1.4rem" id="reign-detail"></div>
+    <div class="card u-mt-1-4rem" id="reign-detail"></div>
     {edit}
     <script>{CHRONOLOGY_JS}</script>"""
 
@@ -216,7 +216,7 @@ def reign_form(user, csrf: str, reign, error: str = "", statuses=()) -> str:
         <select name="status">{_options(statuses, reign['status'])}</select>
         <label>Faits établis</label>
         <textarea name="facts" rows="9">{esc(reign['facts'])}</textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Enregistrer le règne</button></p>
       </form>
     </div>"""
@@ -244,9 +244,9 @@ def nominations_page(user, csrf: str, departments, chancellor,
     décisions et aux archives. Tout est audité.</p>
     {_alert(error)}{_alert(notice, 'ok')}{state}
     <div class="card">
-      <div style="display:flex;gap:1.4rem;align-items:center;flex-wrap:wrap">
-        <div style="width:92px;height:92px">{CREST_SVG}</div>
-        <p class="sub" style="flex:1;min-width:240px">« Nul ne peut prétendre à
+      <div class="u-d-flex u-gap-1-4rem u-ai-center u-fw-wrap">
+        <div class="u-w-92px u-h-92px">{CREST_SVG}</div>
+        <p class="sub u-flex-1 u-minw-240px">« Nul ne peut prétendre à
         la fonction sans acte de nomination impérial. » La nomination relève de
         la seule décision de Sa Majesté.</p>
       </div>
@@ -260,11 +260,11 @@ def nominations_page(user, csrf: str, departments, chancellor,
         <select name="department_id">{dept_options}</select>
         <label>Rémunération (Grand Chancelier, optionnel)</label>
         <input name="remuneration" placeholder="À fixer par Sa Majesté">
-        <label class="switch" style="margin-top:1.1rem">
+        <label class="switch u-mt-1-1rem">
           <input type="checkbox" name="confirm" value="1" required>
           Je nomme solennellement ce titulaire, en pleine autorité impériale.
         </label>
-        <p style="margin-top:1.3rem"><button class="btn" type="submit">
+        <p class="u-mt-1-3rem"><button class="btn" type="submit">
         Prononcer la nomination</button></p>
       </form>
     </div>"""
@@ -293,7 +293,7 @@ def official_page(user, csrf: str, documents, error: str = "",
     form = ""
     if user.can("official.manage"):
         form = f"""
-    <div class="card" style="margin-top:1.6rem">
+    <div class="card u-mt-1-6rem">
       <h2>Générer un document officiel</h2>
       <p class="sub">Numérotation séquentielle par type et par année, sceau
       impérial, archivage automatique.</p>
@@ -308,7 +308,7 @@ def official_page(user, csrf: str, documents, error: str = "",
         <label>Destinataire / portée</label><input name="recipient">
         <label>Texte officiel</label>
         <textarea name="body" rows="9" required></textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Signer et archiver</button></p>
       </form>
     </div>"""
@@ -328,7 +328,7 @@ def official_detail(user, doc, csrf: str) -> str:
     <p class="sub"><a href="/official">← Documents officiels</a> ·
     Destinataire : {esc(doc['recipient'] or '—')} · {esc(doc['created_at'])} ·
     par {esc(doc['created_by'])}</p>
-    <p class="actions no-print" style="margin-bottom:1.2rem">
+    <p class="actions no-print u-mb-1-2rem">
       <a class="btn" href="/official/{doc['id']}/print">Version imprimable scellée</a>
       <a class="btn ghost" href="/official/{doc['id']}/download">Télécharger (.txt)</a>
     </p>
@@ -357,6 +357,7 @@ h1{{font-size:1.9rem;margin:.6rem 0 .3rem}}
 .sign{{margin-top:3rem;display:flex;justify-content:space-between;
 align-items:flex-end;gap:2rem}}
 .seal{{width:128px;height:128px;opacity:.92;transform:rotate(-6deg)}}
+.doc-title{{text-align:center;margin-top:1.8rem}}
 .devise{{text-align:center;font-style:italic;color:#8a6d1f;margin-top:2.6rem;
 border-top:1px solid #cbbd8f;padding-top:1.1rem}}
 @media print{{body{{background:#fff;padding:0}}.sheet{{box-shadow:none}}}}
@@ -367,7 +368,7 @@ border-top:1px solid #cbbd8f;padding-top:1.1rem}}
     <h1>{esc(_KIND_LABELS.get(doc['kind'], doc['kind']))}</h1>
     <div class="meta">{esc(doc['number'])} · {esc(doc['created_at'][:10])}</div>
   </div>
-  <h2 style="text-align:center;margin-top:1.8rem">{esc(doc['title'])}</h2>
+  <h2 class="doc-title">{esc(doc['title'])}</h2>
   <div class="body">{body_html}</div>
   <div class="sign">
     <div>Sa Majesté Impériale,<br>le 150e Empereur<br><br>
@@ -395,7 +396,7 @@ def polls_page(user, csrf: str, polls, error: str = "",
     form = ""
     if user.can("polls.manage"):
         form = f"""
-    <div class="card" style="margin-top:1.6rem">
+    <div class="card u-mt-1-6rem">
       <h2>Ouvrir un vote mondial</h2>
       <form method="post" action="/polls">
         <input type="hidden" name="csrf" value="{esc(csrf)}">
@@ -406,11 +407,11 @@ def polls_page(user, csrf: str, polls, error: str = "",
           placeholder="Oui&#10;Non"></textarea>
         <label>Date de clôture (optionnel, format AAAA-MM-JJTHH:MM)</label>
         <input name="closes_at" placeholder="2026-12-31T23:59">
-        <label class="switch" style="margin-top:1rem">
+        <label class="switch u-mt-1rem">
           <input type="checkbox" name="allow_change" value="1">
           Autoriser le changement de vote avant clôture
         </label>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Ouvrir le scrutin</button></p>
       </form>
     </div>"""
@@ -434,30 +435,29 @@ def poll_detail(user, csrf: str, data: dict, error: str = "",
         if poll["status"] == "ouvert" and user.can("polls.vote") and (
                 data["my_option_id"] is None or poll["allow_change"]):
             vote_btn = (f'<form method="post" action="/polls/{poll["id"]}/vote" '
-                        f'style="display:inline">'
+                        f'class="u-d-inline">'
                         f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
                         f'<input type="hidden" name="option_id" value="{o["id"]}">'
                         f'<button class="btn ghost small" type="submit">'
                         f'Voter</button></form>')
         bars += f"""
-        <div class="card" style="margin-bottom:.9rem">
-          <div style="display:flex;justify-content:space-between;gap:1rem;
-               align-items:center;flex-wrap:wrap">
+        <div class="card u-mb-0-9rem">
+          <div class="u-d-flex u-jc-space-between u-gap-1rem u-ai-center u-fw-wrap">
             <b>{esc(o['label'])}</b>{mine}
             <span class="muted">{o['votes']} voix · {pct} %</span>{vote_btn}
           </div>
-          <div class="poll-bar"><i style="width:{pct}%"></i></div>
+          <div class="poll-bar"><i class="{pct_class(pct)}"></i></div>
         </div>"""
     close_form = ""
     if poll["status"] == "ouvert" and user.can("polls.manage"):
         close_form = f"""
-    <form method="post" action="/polls/{poll['id']}/close" style="margin-top:1.4rem">
+    <form method="post" action="/polls/{poll['id']}/close" class="u-mt-1-4rem">
       <input type="hidden" name="csrf" value="{esc(csrf)}">
       <label class="switch">
         <input type="checkbox" name="confirm" value="1" required>
         Clore définitivement et archiver le résultat au registre
       </label>
-      <p style="margin-top:1rem"><button class="btn danger" type="submit">
+      <p class="u-mt-1rem"><button class="btn danger" type="submit">
       Clore le scrutin</button></p>
     </form>"""
     state = ('<span class="badge on">Ouvert</span>'
@@ -471,7 +471,7 @@ def poll_detail(user, csrf: str, data: dict, error: str = "",
     {('· clôture prévue le ' + esc(poll['closes_at'])) if poll['closes_at'] else ''}
     {('· changement de vote autorisé' if poll['allow_change'] else '· vote définitif')}</p>
     {_alert(error)}{_alert(notice, 'ok')}
-    {f'<pre class="doc" style="margin-bottom:1.4rem">{esc(poll["description"])}</pre>' if poll['description'] else ''}
+    {f'<pre class="doc u-mb-1-4rem">{esc(poll["description"])}</pre>' if poll['description'] else ''}
     {bars}{close_form}"""
 
 
@@ -495,7 +495,7 @@ def vault_page(user, csrf: str, is_setup: bool, unlocked: bool,
         <label>Confirmez</label>
         <input name="vault_password2" type="password"
                autocomplete="new-password" required>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Sceller le coffre</button></p>
       </form>
     </div>"""
@@ -510,7 +510,7 @@ def vault_page(user, csrf: str, is_setup: bool, unlocked: bool,
         <label>Mot de passe du coffre</label>
         <input name="vault_password" type="password"
                autocomplete="current-password" required autofocus>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Déverrouiller</button></p>
       </form>
     </div>"""
@@ -530,22 +530,22 @@ def vault_page(user, csrf: str, is_setup: bool, unlocked: bool,
             table = (f'<div class="empty" role="status">{CREST_SVG}<p>Coffre vide. '
                      f'Les secrets de l\'Empire attendent.</p></div>')
         content = f"""
-    <p class="actions" style="margin-bottom:1.2rem">
+    <p class="actions u-mb-1-2rem">
       <span class="badge on">Coffre déverrouillé</span>
-      <form method="post" action="/vault/lock" style="display:inline">
+      <form method="post" action="/vault/lock" class="u-d-inline">
         <input type="hidden" name="csrf" value="{esc(csrf)}">
         <button class="btn ghost small" type="submit">Verrouiller maintenant</button>
       </form>
     </p>
     {table}
-    <div class="card" style="margin-top:1.6rem">
+    <div class="card u-mt-1-6rem">
       <h2>Déposer un document chiffré</h2>
       <form method="post" action="/vault/add">
         <input type="hidden" name="csrf" value="{esc(csrf)}">
         <label>Titre</label><input name="title" required>
         <label>Contenu secret</label>
         <textarea name="content" rows="9" required></textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Chiffrer et déposer</button></p>
       </form>
     </div>"""
@@ -581,7 +581,7 @@ def notifications_page(user, csrf: str, notifications,
             if unread:
                 mark = (f'<form method="post" '
                         f'action="/notifications/{n["id"]}/read" '
-                        f'style="display:inline">'
+                        f'class="u-d-inline">'
                         f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
                         f'<button class="btn ghost small" type="submit">'
                         f'Marquer lu</button></form>')
@@ -601,8 +601,8 @@ def notifications_page(user, csrf: str, notifications,
     <div class="kicker">Alertes et événements</div>
     <h1>Notifications <span class="gold">impériales</span></h1>
     <p class="sub">Sécurité, décisions en attente, votes, nominations.</p>
-    <p class="actions" style="margin-bottom:1.2rem">
-      <form method="post" action="/notifications/read-all" style="display:inline">
+    <p class="actions u-mb-1-2rem">
+      <form method="post" action="/notifications/read-all" class="u-d-inline">
         <input type="hidden" name="csrf" value="{esc(csrf)}">
         <button class="btn ghost small" type="submit">Tout marquer lu</button>
       </form>
@@ -626,7 +626,7 @@ def api_keys_page(user, csrf: str, keys, error: str = "", notice: str = "",
     created = ""
     if new_key:
         created = f"""
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       <h2>Votre clé « {esc(new_key['name'])} »</h2>
       <p class="sub">Copiez-la maintenant : elle ne sera plus jamais affichée.
       Seule son empreinte est conservée.</p>
@@ -662,28 +662,28 @@ def api_keys_page(user, csrf: str, keys, error: str = "", notice: str = "",
     affichées une seule fois, périmètres (scopes) stricts, 60 requêtes/minute.
     Documentation complète : <code>docs/API.md</code> et ci-dessous.</p>
     {_alert(error)}{_alert(notice, 'ok')}{created}{table}
-    <div class="card" style="margin-top:1.6rem">
+    <div class="card u-mt-1-6rem">
       <h2>Créer une clé</h2>
       <form method="post" action="/api-keys">
         <input type="hidden" name="csrf" value="{esc(csrf)}">
         <label>Nom (ex. NOVA OS)</label><input name="name" required>
-        <label class="switch" style="margin-top:.8rem">
+        <label class="switch u-mt-0-8rem">
           <input type="checkbox" name="scope_read" value="1" checked>
           read — lecture (état, départements, décisions, personnel)
         </label>
-        <label class="switch" style="margin-top:.8rem">
+        <label class="switch u-mt-0-8rem">
           <input type="checkbox" name="scope_write_decisions" value="1">
           write:decisions — créer des décisions
         </label>
-        <label class="switch" style="margin-top:.8rem">
+        <label class="switch u-mt-0-8rem">
           <input type="checkbox" name="scope_write_personnel" value="1">
           write:personnel — créer des fiches personnel
         </label>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
         Émettre la clé</button></p>
       </form>
     </div>
-    <div class="card" style="margin-top:1.6rem">
+    <div class="card u-mt-1-6rem">
       <h2>Endpoints</h2>
       <pre class="doc">GET  /api/v1/etat           (scope read)
 GET  /api/v1/departements   (scope read)
@@ -718,7 +718,7 @@ def overdrive_page(user, csrf: str, sessions, events, stats: dict,
         '<p class="sub">Aucune session active.</p>')
     size_kb = f"{db_size / 1024:.1f} Ko" if db_size else "—"
     return f"""
-    <div class="kicker" style="color:var(--danger)">Protocole d'administration informatique</div>
+    <div class="kicker u-c-var-danger">Protocole d'administration informatique</div>
     <h1>Mode <span class="gold">OVERDRIVE</span></h1>
     <div class="overdrive-zone">
       <p><b>Rappel constitutionnel :</b> OVERDRIVE est un code d'administration
@@ -735,7 +735,7 @@ def overdrive_page(user, csrf: str, sessions, events, stats: dict,
         <div class="big">{stats['utilisateurs']}</div>
         <p class="sub">{stats['utilisateurs_actifs']} actif(s)</p></div>
       <div class="card"><h3>Base locale</h3>
-        <div class="big" style="font-size:1.7rem">{esc(size_kb)}</div>
+        <div class="big u-fs-1-7rem">{esc(size_kb)}</div>
         <p class="sub">Schéma v{esc(schema_version)} · SQLite local</p></div>
       <div class="card"><h3>Événements d'audit</h3>
         <div class="big">{stats['evenements_audit']}</div></div>
@@ -750,10 +750,10 @@ def overdrive_page(user, csrf: str, sessions, events, stats: dict,
           <input type="checkbox" name="confirm" value="1" required>
           Révoquer toutes les sessions sauf la mienne, immédiatement
         </label>
-        <p style="margin-top:1rem"><button class="btn danger" type="submit">
+        <p class="u-mt-1rem"><button class="btn danger" type="submit">
         Révocation générale</button></p>
       </form>
-      <p class="sub" style="margin-top:1.2rem">Sauvegarde, paramètres Ollama et
+      <p class="sub u-mt-1-2rem">Sauvegarde, paramètres Ollama et
       clés API restent dans <a href="/system">NOVA CORE</a>,
       <a href="/settings">Paramètres</a> et <a href="/api-keys">Clés API</a>.</p>
     </div>
@@ -768,9 +768,9 @@ def overdrive_page(user, csrf: str, sessions, events, stats: dict,
 
 def offline_page() -> str:
     return f"""
-    <div class="empty" style="margin-top:3rem">{CREST_SVG}
+    <div class="empty u-mt-3rem">{CREST_SVG}
       <h1>Hors <span class="gold">ligne</span></h1>
-      <p class="sub" style="margin:1rem auto">IMPERIUM OS est injoignable pour
+      <p class="sub u-m-1rem-auto">IMPERIUM OS est injoignable pour
       le moment. 7874 conserve les archives ; reconnectez-vous à votre machine
       pour reprendre la salle de contrôle.</p>
       <p><button class="btn" type="button" id="offline-retry">Réessayer la connexion</button></p>

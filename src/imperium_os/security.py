@@ -471,13 +471,15 @@ def vault_decrypt(keys: tuple[bytes, bytes], nonce_b64: str,
 # les données. Si une vue future insérait du HTML utilisateur brut,
 # elle créerait un XSS que le nonce autoriserait : ne jamais le faire.
 #
-# Reste assumé : style-src-attr 'unsafe-inline'. Les attributs
-# style="…" sont émis par ~300 endroits des vues (largeurs de barres,
-# thèmes, positions) ; ni nonce ni hash CSP ne s'appliquent aux
-# attributs de style, seule une refonte en classes CSS les retirerait.
-# Le risque résiduel est limité (injection de style, pas de script :
-# script-src-attr est à 'none'). Les mutations CSSOM par le JS de la
-# page (el.style.width = …) ne sont pas concernées par CSP.
+# V7.5 : style-src-attr 'none'. Les vues n'émettent plus aucun
+# attribut style="…" (refonte en classes CSS utilitaires quantifiées,
+# garde-fou tests/test_v75_csp_mural.py : scan des sources des vues
+# et rendu des pages principales analysé en HTML réel) ; le dernier
+# 'unsafe-inline' disparaît donc aussi pour les attributs de style.
+# Toute réintroduction d'un style= dans une vue serait bloquée par
+# le navigateur, en silence côté fonctionnalité : ne pas en remettre,
+# utiliser les classes utilitaires. Les mutations CSSOM par le JS de
+# la page (el.style.width = …) ne sont pas concernées par CSP.
 #
 # Réponses non-HTML (JSON, flux, téléchargements, redirections,
 # erreurs sans script) : aucun nonce, script/style à 'none'.
@@ -515,9 +517,10 @@ def content_security_policy(is_tls: bool = False,
     if nonce:
         script = f"'nonce-{nonce}' 'strict-dynamic'"
         style_elem = f"'nonce-{nonce}'"
-        style_attr = "'unsafe-inline'"  # reste documenté ci-dessus
     else:
-        script = style_elem = style_attr = "'none'"
+        script = style_elem = "'none'"
+    # V7.5 : aucun attribut style= émis par les vues (voir ci-dessus).
+    style_attr = "'none'"
     directives = [
         "default-src 'none'",
         f"script-src {script}",

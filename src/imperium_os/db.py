@@ -25,6 +25,13 @@ bornée validée, index de performance supplémentaires idempotents, index
 de mémoire unifiée (table memory_index pré-normalisée + FTS5 externe
 memory_fts, repli LIKE borné), vérification d'intégrité structurée avec
 réparations sûres guidées. Aucune table ni colonne existante modifiée.
+
+Schéma v11 (IMPERIUM OS V7.5) : tables ``v75_*`` additives
+(notifications unifiées et préférences, modèles, circuits de
+signature, délégations temporaires, journal des changements),
+créées par ``empire75.ensure_schema`` dans ``initialize`` quand
+``user_version < 11``, sans perte ni modification des tables
+existantes. Les schémas v7..v10 restent additifs (empire55/60/65/70).
 """
 from __future__ import annotations
 
@@ -40,7 +47,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 10  # v7..v10 additifs, voir empire55/60/65/70
+SCHEMA_VERSION = 11  # v7..v11 additifs, voir empire55/60/65/70/75
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS users (
@@ -893,6 +900,9 @@ class Database:
                 if version < 10:
                     from .empire70 import migrate_v10 as _migrate_v10
                     _migrate_v10(conn)  # schéma v10 (tables v70_*), sans perte
+                if version < 11:
+                    from .empire75 import ensure_schema as _ensure_v75
+                    _ensure_v75(conn)  # schéma v11 (tables v75_*), sans perte
                 if version < SCHEMA_VERSION:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 # Hygiène V5 : purges bornées, jamais de données métier.

@@ -12,13 +12,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import (__version__, guide, views, views25, views_security, web3d,
-               web30, web50, web55, web60, web65, web70)
+               web30, web50, web55, web60, web65, web70, web75)
 from .security_audit import run_security_audit
 from .empire30 import V3Service
 from .empire50 import V5Service
 from .assistant import AssistantError, AssistantService
 from .control import ControlError, ControlService
-from .db import Database
+from .db import SCHEMA_VERSION, Database
 from .identity import IdentityError, IdentityService
 from .modules import (ARCHIVE_CATEGORIES, DEPARTMENT_STATUSES,
                       PERSONNEL_STATUSES, RANKS, STATUSES, EmpireService)
@@ -121,8 +121,10 @@ class Application:
                             "SELECT COUNT(*) FROM sqlite_master"
                             " WHERE type='table' AND name='users'"
                         ).fetchone()[0]
+                        # Schéma courant accepté (v11 en V7.5) ; une
+                        # base d'un schéma futur reste refusée.
                         valid = (integrity == "ok" and tables == 1
-                                 and version <= 9)
+                                 and version <= SCHEMA_VERSION)
                     finally:
                         probe.close()
                 except Exception:
@@ -161,8 +163,24 @@ class Application:
         web65.register(self)  # schéma v9 additif (tables v65_*), sans perte
         web3d.register(self)
         web70.register(self)  # schéma v10 additif (tables v70_*)
+        web75.register(self)  # schéma v11 additif (tables v75_*)
         from .empire70 import build_scheduler as _build_scheduler
         self.scheduler = _build_scheduler(self.db)
+        # V7.5 : maintenance notifications horaire sur l'ordonnanceur
+        # V7 (mécanisme register_job existant, idempotence par
+        # créneau horaire en base) : libère les notifications
+        # différées échues et génère les résumés quotidiens dus.
+        # Enregistré ici plutôt que dans empire70.build_scheduler
+        # pour ne pas coupler le domaine V7 au domaine V7.5 ; le
+        # démarrage/arrêt reste celui du serveur (__main__).
+        def _notifications_v75_job():
+            result = self.v75.notification_maintenance()
+            return (f"{result['released']} notification(s) différée(s) "
+                    f"libérée(s), {result['digests']} résumé(s) "
+                    "quotidien(s) généré(s).")
+        self.scheduler.register_job(
+            "notifications-v75", 3600, _notifications_v75_job,
+            lambda now: now.strftime("%Y-%m-%dT%H"))
         self.db_path = db_path
 
 
@@ -1189,6 +1207,8 @@ def make_handler(app: Application):
                 return
             if web70.handle_get(app, self, user, csrf, path, query, cookies):
                 return
+            if web75.handle_get(app, self, user, csrf, path, query, cookies):
+                return
             if web3d.handle_get(app, self, user, csrf, path, query, cookies):
                 return
             if web30.handle_get(app, self, user, csrf, path, query, cookies):
@@ -1279,6 +1299,8 @@ def make_handler(app: Application):
                 if web65.handle_post(app, self, user, csrf, path, form, files):
                     return
                 if web70.handle_post(app, self, user, csrf, path, form, files):
+                    return
+                if web75.handle_post(app, self, user, csrf, path, form, files):
                     return
                 return self.not_found(user, csrf)
             form = self.form()
@@ -1924,6 +1946,8 @@ def make_handler(app: Application):
             if web65.handle_post(app, self, user, csrf, path, form):
                 return
             if web70.handle_post(app, self, user, csrf, path, form):
+                return
+            if web75.handle_post(app, self, user, csrf, path, form):
                 return
             return self.not_found(user, csrf)
 

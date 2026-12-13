@@ -85,6 +85,60 @@ def _clean(value, limit=MAX_LABEL_CHARS):
     return str(value or "").strip()[:limit]
 
 
+def _safe_int(value, default=0, low=None, high=None):
+    """Entier borné sans lever : texte/None/booléen/NaN -> défaut.
+
+    Les tables peuvent contenir du texte dans une colonne INTEGER
+    (affinité SQLite, import) : la génération 3D ne doit jamais
+    planter (500) sur une donnée sale, elle retombe sur un défaut
+    honnête et borné.
+    """
+    if isinstance(value, bool):
+        return default
+    try:
+        number = int(float(value)) if isinstance(value, str) \
+            and value.strip() else int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if low is not None:
+        number = max(low, number)
+    if high is not None:
+        number = min(high, number)
+    return number
+
+
+def _finite_float(value, default=0.0, low=-1e15, high=1e15):
+    """Flottant fini borné : inf/NaN/texte -> défaut (JSON sûr)."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(number):
+        return default
+    return max(low, min(high, number))
+
+
+def _position_key(row):
+    """Clé de tri tolérante aux positions texte/NULL (pas de TypeError)."""
+    return (_safe_int(_row_get(row, "position", 99), 99),
+            _clean(_row_get(row, "name")))
+
+
+def _unique_ids(items):
+    """Suffixe les id dupliqués (positions/id répétés en base) pour
+    que sélection clavier/clic et liste texte restent sans ambiguïté.
+    Les id déjà uniques sont inchangés."""
+    seen = {}
+    for item in items:
+        base = str(item.get("id", "element"))[:120] or "element"
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        item["id"] = base if count == 0 else f"{base}-{count + 1}"
+    return items
+
+
 def _row_get(row, key, default=""):
     """Lit une clé d'un dict ou d'une sqlite3.Row, sans lever."""
     if row is None:
@@ -104,7 +158,8 @@ def symbolic_sphere_positions(count, radius=1.0):
     Retourne une liste de dicts {x, y, z, lat, lon} bornée à
     ``MAX_MARKERS`` entrées ; ``count`` <= 0 donne une liste vide.
     """
-    count = max(0, min(int(count or 0), MAX_MARKERS))
+    count = _safe_int(count, 0, 0, MAX_MARKERS)
+    radius = _finite_float(radius, 1.0, 0.0, 10.0)
     positions = []
     golden = math.pi * (3.0 - math.sqrt(5.0))
     for index in range(count):
@@ -129,8 +184,8 @@ def helix_position(number, total=MAX_REIGNS):
     Trois tours complets, montée régulière : le 1er règne est en bas,
     le 150e (actuel) au sommet. Déterministe et borné.
     """
-    total = max(1, min(int(total or MAX_REIGNS), MAX_REIGNS))
-    number = max(1, min(int(number or 1), total))
+    total = _safe_int(total, MAX_REIGNS, 1, MAX_REIGNS)
+    number = _safe_int(number, 1, 1, total)
     fraction = (number - 1) / max(1, total - 1)
     angle = fraction * math.pi * 6.0  # trois tours
     radius = 1.35
@@ -143,8 +198,8 @@ def helix_position(number, total=MAX_REIGNS):
 
 def grid_position(index, count):
     """Position (x, z) d'un prisme territorial sur une grille symbolique."""
-    count = max(1, min(int(count or 1), MAX_TERRITORIES))
-    index = max(0, min(int(index or 0), count - 1))
+    count = _safe_int(count, 1, 1, MAX_TERRITORIES)
+    index = _safe_int(index, 0, 0, count - 1)
     columns = max(1, math.ceil(math.sqrt(count)))
     rows = max(1, math.ceil(count / columns))
     column, row = index % columns, index // columns
@@ -178,6 +233,7 @@ def globe_markers(departments, territories):
                          "rien n'est inventé.",
             "status": _clean(_row_get(capital, "status"), 60) or "À définir",
             "defined": not name.lower().startswith("capitale — à définir"),
+            "href": "/territories",
         })
     else:
         markers.append({
@@ -186,9 +242,9 @@ def globe_markers(departments, territories):
             "detail": "Aucune capitale enregistrée dans les territoires : "
                       "nom et emplacement à décider par Sa Majesté.",
             "status": "À définir", "defined": False,
+            "href": "/territories",
         })
-    for dept in sorted(departments,
-                       key=lambda d: (_row_get(d, "position", 99) or 99)):
+    for dept in sorted(departments, key=_position_key):
         director = _clean(_row_get(dept, "director"))
         markers.append({
             "id": f"departement-{_row_get(dept, 'position', len(markers))}",
@@ -200,6 +256,7 @@ def globe_markers(departments, territories):
                       or "Attributions à retrouver dans les archives.",
             "status": _clean(_row_get(dept, "status"), 60) or "À retrouver",
             "director": director or "Directeur à nommer / à retrouver",
+            "href": "/departments",
         })
     for territory in territories:
         if territory is capital:
@@ -215,9 +272,10 @@ def globe_markers(departments, territories):
             "status": _clean(_row_get(territory, "status"), 60) or "À définir",
             "governor": governor or "Gouverneur non enregistré",
             "alert": _clean(_row_get(territory, "alert"), MAX_DETAIL_CHARS),
+            "href": "/territories",
         })
     truncated = max(0, len(markers) - MAX_MARKERS)
-    markers = markers[:MAX_MARKERS]
+    markers = _unique_ids(markers[:MAX_MARKERS])
     for marker, position in zip(markers,
                                 symbolic_sphere_positions(len(markers),
                                                           radius=1.04)):
@@ -237,15 +295,14 @@ def hierarchy_graph(departments, chancellor=None, emperor_label=""):
     ``chancellor`` : ligne personnel du titulaire actif, ou None si le
     poste est vacant (état honnête, jamais un nom inventé).
     """
-    departments = sorted(list(departments or []),
-                         key=lambda d: (_row_get(d, "position", 99) or 99))
+    departments = sorted(list(departments or []), key=_position_key)
     nodes = [{
         "id": "empereur", "kind": "empereur",
         "label": _clean(emperor_label)
                  or "Sa Majesté Impériale, le 150e Empereur",
         "detail": "Autorité suprême : trois pouvoirs réunis, "
                   "soumis à rien ni personne (arbitrage du 2026-12-12).",
-        "x": 0.0, "y": 2.6, "z": 0.0, "size": 3.2,
+        "x": 0.0, "y": 2.6, "z": 0.0, "size": 3.2, "href": "/throne",
     }]
     if chancellor is not None and _clean(_row_get(chancellor, "name")):
         chancellor_label = "Grand Chancelier — " + _clean(
@@ -266,7 +323,7 @@ def hierarchy_graph(departments, chancellor=None, emperor_label=""):
     nodes.append({
         "id": "chancelier", "kind": "chancelier", "label": chancellor_label,
         "detail": chancellor_detail, "vacant": vacant,
-        "x": -1.9, "y": 1.35, "z": 0.0, "size": 2.4,
+        "x": -1.9, "y": 1.35, "z": 0.0, "size": 2.4, "href": "/personnel",
     })
     nodes.append({
         "id": "7874", "kind": "ordinateur",
@@ -275,7 +332,7 @@ def hierarchy_graph(departments, chancellor=None, emperor_label=""):
                   "Unités et les six Gardiens, tient les archives et "
                   "rend compte à Sa Majesté. Peut refuser un ordre du "
                   "Chancelier contraire aux décisions impériales.",
-        "x": 1.9, "y": 1.35, "z": 0.0, "size": 2.4,
+        "x": 1.9, "y": 1.35, "z": 0.0, "size": 2.4, "href": "/guardians",
     })
     edges = [
         {"from": "empereur", "to": "chancelier", "kind": "autorite"},
@@ -285,10 +342,9 @@ def hierarchy_graph(departments, chancellor=None, emperor_label=""):
     # Six départements sous le Chancelier (arc avant, z positif).
     by_position = {}
     for dept in departments:
-        try:
-            by_position[int(_row_get(dept, "position", 0))] = dept
-        except (TypeError, ValueError):
-            continue
+        position = _safe_int(_row_get(dept, "position", 0), 0)
+        if position:
+            by_position[position] = dept
     for position in range(1, 7):
         dept = by_position.get(position)
         angle = math.radians(-62.5 + (position - 1) * 25.0)
@@ -313,6 +369,7 @@ def hierarchy_graph(departments, chancellor=None, emperor_label=""):
             "detail": detail, "status": status,
             "x": round(-1.9 + math.sin(angle) * 1.9, 4), "y": -0.15,
             "z": round(math.cos(angle) * 1.15, 4), "size": 1.7,
+            "href": "/departments",
         })
         edges.append({"from": "chancelier", "to": node_id,
                       "kind": "coordination"})
@@ -326,6 +383,7 @@ def hierarchy_graph(departments, chancellor=None, emperor_label=""):
             "detail": f"{service}. {domain}",
             "x": round(1.9 + math.sin(angle) * 1.9, 4), "y": -0.15,
             "z": round(-math.cos(angle) * 1.15, 4), "size": 1.7,
+            "href": "/guardians",
         })
         edges.append({"from": "7874", "to": node_id,
                       "kind": "coordination"})
@@ -343,10 +401,7 @@ def reign_helix(reigns):
     """
     by_number = {}
     for row in reigns or []:
-        try:
-            number = int(_row_get(row, "number", 0))
-        except (TypeError, ValueError):
-            continue
+        number = _safe_int(_row_get(row, "number", 0), 0)
         if 1 <= number <= MAX_REIGNS:
             by_number[number] = row
     points = []
@@ -374,6 +429,7 @@ def reign_helix(reigns):
             "validated": status == "VALIDÉ",
             "current": number == MAX_REIGNS,
             "size": 2.6 if status == "VALIDÉ" else 1.4,
+            "href": "/chronology",
         }
         point.update(helix_position(number))
         points.append(point)
@@ -409,7 +465,7 @@ def relief_bars(territories):
             "alert": alert,
             "detail": _clean(_row_get(row, "notes"), MAX_DETAIL_CHARS),
             "height": 1.0,  # neutre, étiquetée — voir "height_note"
-            "alerting": bool(alert),
+            "alerting": bool(alert), "href": "/territories",
         }
         bar.update(grid_position(index, len(rows)))
         bars.append(bar)
@@ -444,7 +500,8 @@ ACTIVITY_FORMULA = ("Hauteur d'activité ∝ log(1 + valeur), normalisée "
 
 def _activity_height(value, maximum):
     """Hauteur log-normalisée bornée [0.3, 3.2] ; 0 reste visible."""
-    value = max(0.0, float(value or 0))
+    value = max(0.0, _finite_float(value, 0.0, 0.0, 1e12))
+    maximum = _finite_float(maximum, 0.0, 0.0, 1e12)
     if maximum <= 0:
         return 0.3
     return round(0.3 + 2.9 * math.log1p(value) / math.log1p(maximum), 4)
@@ -471,10 +528,10 @@ def relief_with_activity(territories, departments, personnel_by_department,
                                 "capitale") else "territory")
     personnel_by_department = personnel_by_department or {}
     activity = []
-    for dept in sorted(list(departments or []),
-                       key=lambda d: (_row_get(d, "position", 99) or 99)):
+    for dept in sorted(list(departments or []), key=_position_key):
         dept_id = _row_get(dept, "id", None)
-        staff = int(personnel_by_department.get(dept_id, 0) or 0)
+        staff = _safe_int(personnel_by_department.get(dept_id, 0), 0,
+                          0, 10 ** 9)
         director = _clean(_row_get(dept, "director"))
         value = staff + (1 if director else 0)
         name = _clean(_row_get(dept, "name")) \
@@ -495,50 +552,51 @@ def relief_with_activity(territories, departments, personnel_by_department,
                           else "active" if staff else "idle"),
             "alert": "", "alerting": False,
             "governor": director or "Directeur à nommer / à retrouver",
+            "href": "/departments",
         })
     if decisions is not None:
         activity.append({
             "id": "activite-decisions-validees",
             "label": "Décisions VALIDÉES (site entier)",
             "kind": "Compteur global", "group": "global",
-            "status": "VALIDÉ", "value": int(decisions.get("validees", 0)),
-            "detail": (f"{int(decisions.get('validees', 0))} décision(s) "
-                       f"VALIDÉE(s) sur {int(decisions.get('total', 0))} "
+            "status": "VALIDÉ", "value": _safe_int(decisions.get("validees", 0), 0, 0, 10 ** 9),
+            "detail": (f"{_safe_int(decisions.get('validees', 0), 0, 0, 10 ** 9)} décision(s) "
+                       f"VALIDÉE(s) sur {_safe_int(decisions.get('total', 0), 0, 0, 10 ** 9)} "
                        "au registre (table decisions, hors corbeille). "
                        "Compteur global, non ventilé par territoire."),
             "color_key": "active", "alert": "", "alerting": False,
-            "governor": "",
+            "governor": "", "href": "/decisions",
         })
         activity.append({
             "id": "activite-decisions-a-verifier",
             "label": "Décisions À VÉRIFIER (site entier)",
             "kind": "Compteur global", "group": "global",
             "status": "À VÉRIFIER",
-            "value": int(decisions.get("a_verifier", 0)),
-            "detail": (f"{int(decisions.get('a_verifier', 0))} décision(s) "
+            "value": _safe_int(decisions.get("a_verifier", 0), 0, 0, 10 ** 9),
+            "detail": (f"{_safe_int(decisions.get('a_verifier', 0), 0, 0, 10 ** 9)} décision(s) "
                        "en attente de vérification au registre. "
                        "Compteur global, non ventilé par territoire."),
             "color_key": "unknown", "alert": "", "alerting": False,
-            "governor": "",
+            "governor": "", "href": "/decisions",
         })
     if audit_recent is not None:
         activity.append({
             "id": "activite-audit-30j",
             "label": f"Activité d'audit ({ACTIVITY_DAYS} jours)",
             "kind": "Compteur global", "group": "global",
-            "status": "Audit", "value": int(audit_recent),
-            "detail": (f"{int(audit_recent)} événement(s) au journal "
+            "status": "Audit", "value": _safe_int(audit_recent, 0, 0, 10 ** 9),
+            "detail": (f"{_safe_int(audit_recent, 0, 0, 10 ** 9)} événement(s) au journal "
                        f"d'audit sur les {ACTIVITY_DAYS} derniers jours "
                        "(table audit_log). Compteur global du site."),
             "color_key": "territory", "alert": "", "alerting": False,
-            "governor": "",
+            "governor": "", "href": "/audit",
         })
     maximum = max((bar["value"] for bar in activity), default=0)
     for bar in activity:
         bar["height"] = _activity_height(bar["value"], maximum)
     bars.extend(activity)
     truncated = base["truncated"] + max(0, len(bars) - MAX_BARS)
-    bars = bars[:MAX_BARS]
+    bars = _unique_ids(bars[:MAX_BARS])
     for index, bar in enumerate(bars):
         bar.update(grid_position(index, len(bars)))
         bar.setdefault("y", 0.0)
@@ -553,17 +611,22 @@ def relief_with_activity(territories, departments, personnel_by_department,
         "activity_label": ACTIVITY_LABEL,
         "activity": {
             "departments": len(departments or []),
-            "personnel_actif": personnel_total,
-            "decisions": decisions,
-            "audit_30j": audit_recent,
-            "maximum": maximum,
+            "personnel_actif": (None if personnel_total is None else
+                                _safe_int(personnel_total, 0, 0)),
+            "decisions": (None if decisions is None else {
+                key: _safe_int(decisions.get(key, 0), 0, 0, 10 ** 9)
+                for key in ("total", "validees", "a_verifier")}),
+            "audit_30j": (None if audit_recent is None else
+                          _safe_int(audit_recent, 0, 0, 10 ** 9)),
+            "maximum": _safe_int(maximum, 0, 0, 10 ** 9),
         },
     }
 
 
 # --------------------------------------------------- visualisation données
 def _bar_height(value, maximum, floor=0.18, ceiling=3.2):
-    value = abs(float(value or 0))
+    value = abs(_finite_float(value, 0.0))
+    maximum = _finite_float(maximum, 0.0, 0.0)
     if maximum <= 0:
         return floor
     return round(floor + (ceiling - floor) * value / maximum, 4)
@@ -579,12 +642,15 @@ def economy_bars(accounts):
     rows = list(accounts or [])
     truncated = max(0, len(rows) - MAX_ECONOMY_BARS)
     rows = rows[:MAX_ECONOMY_BARS]
-    maximum = max((abs(float(_row_get(r, "balance", 0) or 0))
+    maximum = max((abs(_finite_float(_row_get(r, "balance", 0), 0.0))
                    for r in rows), default=0.0)
     bars = []
     for row in rows:
-        balance = round(float(_row_get(row, "balance", 0) or 0), 2)
-        entries = int(_row_get(row, "entries", 0) or 0)
+        raw_balance = _row_get(row, "balance", 0)
+        balance = round(_finite_float(raw_balance, 0.0), 2)
+        non_finite = isinstance(raw_balance, float) \
+            and not math.isfinite(raw_balance)
+        entries = _safe_int(_row_get(row, "entries", 0), 0, 0, 10 ** 9)
         height = _bar_height(balance, maximum)
         bars.append({
             "id": f"economie-{_row_get(row, 'id', len(bars) + 1)}",
@@ -592,8 +658,11 @@ def economy_bars(accounts):
             "kind": _clean(_row_get(row, "kind"), 60) or "Budget",
             "group": "economie", "value": balance,
             "status": _clean(_row_get(row, "kind"), 60) or "Budget",
-            "detail": (f"Solde réel : {balance:+.2f} "
-                       f"({entries} écriture(s) en base, table "
+            "detail": (("Solde non fini en base (inf/NaN) : affiché à "
+                        "zéro, à corriger dans l'économie. "
+                        if non_finite else
+                        f"Solde réel : {balance:+.2f} ")
+                       + f"({entries} écriture(s) en base, table "
                        "economy_entries)."),
             "height": height,
             "y": round(-height, 4) if balance < 0 else 0.0,
@@ -601,9 +670,10 @@ def economy_bars(accounts):
                           "capital" if _clean(_row_get(row, "kind"), 60)
                           == "Trésor" else "active" if balance else "idle"),
             "alert": "", "alerting": balance < 0, "governor": "",
+            "href": "/economy",
         })
-    total = round(sum(bar["value"] for bar in bars), 2)
-    return {"bars": bars, "truncated": truncated, "total": total,
+    total = round(_finite_float(sum(bar["value"] for bar in bars), 0.0), 2)
+    return {"bars": _unique_ids(bars), "truncated": truncated, "total": total,
             "empty": not bars}
 
 
@@ -624,7 +694,8 @@ def maintenance_bars(equipment, open_interventions=None):
         criticality = _clean(_row_get(row, "criticality"), 60) or "Normale"
         level = CRITICALITY_LEVELS.get(criticality, 2)
         status = _clean(_row_get(row, "status"), 60) or "À vérifier"
-        opened = int(open_interventions.get(_row_get(row, "id"), 0) or 0)
+        opened = _safe_int(
+            open_interventions.get(_row_get(row, "id"), 0), 0, 0, 10 ** 9)
         code = _clean(_row_get(row, "code"), 80)
         location = _clean(_row_get(row, "location"))
         next_service = _clean(_row_get(row, "next_service"), 20)
@@ -645,8 +716,10 @@ def maintenance_bars(equipment, open_interventions=None):
             "color_key": colors.get(status, "idle"),
             "alert": "En panne" if status == "En panne" else "",
             "alerting": status == "En panne", "governor": "",
+            "href": "/maintenance",
         })
-    return {"bars": bars, "truncated": truncated, "empty": not bars,
+    return {"bars": _unique_ids(bars), "truncated": truncated,
+            "empty": not bars,
             "en_panne": sum(1 for b in bars if b["alerting"])}
 
 
@@ -657,10 +730,11 @@ def audit_day_bars(days):
     d'événement, affichées en prismes minimaux étiquetés.
     """
     rows = list(days or [])[-ACTIVITY_DAYS:]
-    maximum = max((int(count or 0) for _, count in rows), default=0)
+    maximum = max((_safe_int(count, 0, 0, 10 ** 9)
+                   for _, count in rows), default=0)
     bars = []
     for day, count in rows:
-        count = int(count or 0)
+        count = _safe_int(count, 0, 0, 10 ** 9)
         bars.append({
             "id": f"audit-{_clean(day, 20)}",
             "label": f"Audit du {_clean(day, 20)}",
@@ -671,8 +745,9 @@ def audit_day_bars(days):
             "height": _bar_height(count, maximum), "y": 0.0,
             "color_key": "territory" if count else "idle",
             "alert": "", "alerting": False, "governor": "",
+            "href": "/audit",
         })
-    return {"bars": bars, "truncated": 0, "empty": not bars,
+    return {"bars": _unique_ids(bars), "truncated": 0, "empty": not bars,
             "total": sum(bar["value"] for bar in bars),
             "maximum": maximum}
 
@@ -702,11 +777,11 @@ def data_visualization(economy, maintenance, activity):
         sections[name] = {
             "available": True, "empty": bool(group.get("empty")),
             "count": len(group_bars),
-            "truncated": int(group.get("truncated", 0)),
+            "truncated": _safe_int(group.get("truncated", 0), 0, 0),
             "total": group.get("total"), "en_panne": group.get("en_panne"),
         }
     truncated = max(0, len(bars) - MAX_BARS)
-    bars = bars[:MAX_BARS]
+    bars = _unique_ids(bars[:MAX_BARS])
     return {"bars": bars, "sections": sections, "truncated": truncated,
             "note": ("Barres WebGL maison depuis les tables réelles : "
                      "soldes économie, criticité des équipements, "
@@ -808,15 +883,18 @@ def estimate_vertices(data):
     """Estimation bornée des sommets d'une scène (documentée, pas un
     compteur GPU) : prisme 46, point/marqueur 1, arête 2, écrans du
     trône assimilés à des prismes, décor fixe plafonné à 2048."""
-    data = data or {}
+    data = data if isinstance(data, dict) else {}
+    def _len(key):
+        value = data.get(key, [])
+        return len(value) if isinstance(value, (list, tuple)) else 0
     vertices = 0
-    vertices += len(data.get("bars", [])) * VERTICES_PER_BAR
-    vertices += len(data.get("markers", []))
-    vertices += len(data.get("points", []))
-    vertices += len(data.get("nodes", []))
-    vertices += len(data.get("edges", [])) * 2
-    vertices += len(data.get("steps", []))
-    vertices += len(data.get("screens", [])) * VERTICES_PER_BAR
+    vertices += _len("bars") * VERTICES_PER_BAR
+    vertices += _len("markers")
+    vertices += _len("points")
+    vertices += _len("nodes")
+    vertices += _len("edges") * 2
+    vertices += _len("steps")
+    vertices += _len("screens") * VERTICES_PER_BAR
     if data.get("markers"):
         vertices += 36 * 11 * 2 + 18 * 24 * 2  # grille du globe
     if data.get("screens"):
@@ -891,15 +969,19 @@ class Empire3DService:
             "SELECT * FROM territories ORDER BY kind, name LIMIT ?",
             (MAX_TERRITORIES + MAX_MARKERS,))
 
+    def _count_rows(self, table, where="", params=()):
+        rows = self._rows(
+            table, f"SELECT COUNT(*) AS n FROM {table}{where}", params)
+        return _safe_int(_row_get(rows[0], "n", 0), 0, 0) if rows else 0
+
     def hub_summary(self, user):
         self._require(user, "territories.view")
-        reigns = self._rows("reigns", "SELECT status FROM reigns")
         return {
-            "departments": len(self._departments()),
-            "territories": len(self._territories()),
-            "reigns_documented": len(reigns),
-            "reigns_validated": sum(
-                1 for r in reigns if _row_get(r, "status") == "VALIDÉ"),
+            "departments": self._count_rows("departments"),
+            "territories": self._count_rows("territories"),
+            "reigns_documented": self._count_rows("reigns"),
+            "reigns_validated": self._count_rows(
+                "reigns", " WHERE status = ?", ("VALIDÉ",)),
             "chancellor_vacant": self._chancellor() is None,
         }
 
@@ -945,8 +1027,8 @@ class Empire3DService:
             "SELECT department_id, COUNT(*) AS n FROM personnel "
             "WHERE status = 'Actif' AND department_id IS NOT NULL "
             "GROUP BY department_id")
-        return {_row_get(r, "department_id"): int(_row_get(r, "n", 0))
-                for r in rows}
+        return {_row_get(r, "department_id"):
+                _safe_int(_row_get(r, "n", 0), 0, 0) for r in rows}
 
     def _decision_counts(self):
         where = (" WHERE deleted_at IS NULL"
@@ -955,8 +1037,8 @@ class Empire3DService:
             "decisions",
             f"SELECT status, COUNT(*) AS n FROM decisions{where} "
             "GROUP BY status")
-        counts = {_row_get(r, "status"): int(_row_get(r, "n", 0))
-                  for r in rows}
+        counts = {_row_get(r, "status"):
+                  _safe_int(_row_get(r, "n", 0), 0, 0) for r in rows}
         return {"total": sum(counts.values()),
                 "validees": counts.get("VALIDÉ", 0),
                 "a_verifier": counts.get("À VÉRIFIER", 0)}
@@ -968,7 +1050,7 @@ class Empire3DService:
             "audit_log",
             "SELECT COUNT(*) AS n FROM audit_log WHERE created_at >= ?",
             (cutoff,))
-        return int(_row_get(rows[0], "n", 0)) if rows else 0
+        return _safe_int(_row_get(rows[0], "n", 0), 0, 0) if rows else 0
 
     def relief_data(self, user):
         """Territoires neutres + indicateur d'activité réel étiqueté.
@@ -986,7 +1068,8 @@ class Empire3DService:
                 "personnel",
                 "SELECT COUNT(*) AS n FROM personnel "
                 "WHERE status = 'Actif'")
-            personnel_total = int(_row_get(rows[0], "n", 0)) if rows else 0
+            personnel_total = (_safe_int(_row_get(rows[0], "n", 0), 0, 0)
+                               if rows else 0)
         decisions = (self._decision_counts()
                      if user.can("decisions.view") else None)
         audit_recent = (self._audit_recent_count()
@@ -1033,7 +1116,8 @@ class Empire3DService:
             "economy_accounts", "SELECT COUNT(*) AS n FROM economy_accounts")
         if total_rows:
             economy["truncated"] = max(
-                0, int(_row_get(total_rows[0], "n", 0)) - MAX_ECONOMY_BARS)
+                0, _safe_int(_row_get(total_rows[0], "n", 0), 0, 0)
+                - MAX_ECONOMY_BARS)
         maintenance = None
         if user.can("maintenance.view"):
             equipment = self._rows(
@@ -1049,13 +1133,14 @@ class Empire3DService:
                 "GROUP BY equipment_id")
             maintenance = maintenance_bars(
                 equipment,
-                {_row_get(r, "equipment_id"): int(_row_get(r, "n", 0))
+                {_row_get(r, "equipment_id"):
+                 _safe_int(_row_get(r, "n", 0), 0, 0)
                  for r in open_rows})
             total_rows = self._rows(
                 "equipment", "SELECT COUNT(*) AS n FROM equipment")
             if total_rows:
                 maintenance["truncated"] = max(
-                    0, int(_row_get(total_rows[0], "n", 0))
+                    0, _safe_int(_row_get(total_rows[0], "n", 0), 0, 0)
                     - MAX_EQUIPMENT_BARS)
         activity = None
         if user.can("audit.view"):
@@ -1067,8 +1152,8 @@ class Empire3DService:
                 "FROM audit_log WHERE substr(created_at, 1, 10) >= ? "
                 "GROUP BY day ORDER BY day",
                 (first.isoformat(),))
-            by_day = {_row_get(r, "day"): int(_row_get(r, "n", 0))
-                      for r in rows}
+            by_day = {_row_get(r, "day"):
+                      _safe_int(_row_get(r, "n", 0), 0, 0) for r in rows}
             activity = audit_day_bars([
                 ((first + timedelta(days=offset)).isoformat(),
                  by_day.get((first + timedelta(days=offset)).isoformat(), 0))
@@ -1080,32 +1165,40 @@ class Empire3DService:
         """Compteurs réels pour les écrans symboliques de la salle."""
         self._require(user, "throne.view")
         started = time.perf_counter()
-        reigns = self._rows("reigns", "SELECT status FROM reigns")
+        reigns_total = self._count_rows("reigns")
+        reigns_validated = self._count_rows(
+            "reigns", " WHERE status = ?", ("VALIDÉ",))
         territories = self._territories()
+        territories_total = self._count_rows("territories")
         capital = next((t for t in territories
                         if _clean(_row_get(t, "kind"), 60) == "Capitale"),
                        None)
         screens = [
             {"id": "ecran-regnes", "label": "Chronologie des règnes",
-             "detail": (f"{len(reigns)} fiche(s) de règne sur 150, dont "
-                        f"{sum(1 for r in reigns if _row_get(r, 'status') == 'VALIDÉ')} "
+             "href": "/chronology",
+             "detail": (f"{reigns_total} fiche(s) de règne sur 150, dont "
+                        f"{reigns_validated} "
                         "au statut VALIDÉ (table reigns).")},
             {"id": "ecran-departements", "label": "Départements impériaux",
-             "detail": (f"{len(self._departments())} département(s) "
+             "href": "/departments",
+             "detail": (f"{self._count_rows('departments')} département(s) "
                         "enregistré(s) (table departments).")},
             {"id": "ecran-territoires", "label": "Territoires",
-             "detail": (f"{len(territories)} territoire(s) enregistré(s) ; "
+             "href": "/territories",
+             "detail": (f"{territories_total} territoire(s) enregistré(s) ; "
                         "capitale : "
                         + (_clean(_row_get(capital, 'name'))
                            if capital else "à définir")
                         + " (table territories).")},
             {"id": "ecran-chancelier", "label": "Grand Chancelier",
+             "href": "/personnel",
              "detail": ("Poste vacant : aucun titulaire actif au "
                         "personnel." if self._chancellor() is None else
                         "Poste occupé par "
                         + _clean(_row_get(self._chancellor(), "name"))
                         + " (table personnel).")},
             {"id": "ecran-7874", "label": "Ordinateur Impérial 7874",
+             "href": "/guardians",
              "detail": ("En ligne. Six Gardiens coordonnés : "
                         + ", ".join(name for _, name, _, _ in GUARDIANS)
                         + ".")},

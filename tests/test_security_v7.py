@@ -53,11 +53,14 @@ class TestCspNonceUnit(unittest.TestCase):
         directives = {p.strip().split(" ", 1)[0]: p.strip()
                       for p in csp.split(";") if p.strip()}
         for name in ("script-src", "script-src-elem", "script-src-attr",
-                     "style-src", "style-src-elem"):
+                     "style-src", "style-src-elem", "style-src-attr"):
             self.assertNotIn("unsafe-inline", directives[name], name)
-        # Reste documenté : attributs style="…" des vues.
+        # V7.5 : les vues n'émettent plus d'attribut style="…"
+        # (classes CSS utilitaires, test_v75_csp_mural) : le dernier
+        # 'unsafe-inline' a disparu de toute la CSP.
         self.assertEqual(directives["style-src-attr"],
-                         "style-src-attr 'unsafe-inline'")
+                         "style-src-attr 'none'")
+        self.assertNotIn("unsafe-inline", csp)
 
     def test_politique_sans_nonce_reponses_non_html(self):
         csp = content_security_policy(False)
@@ -337,7 +340,10 @@ class TestAuditV7(TotpBase):
         self.assertIn("scellés", at_rest["Secrets TOTP"]["etat"])
         self.assertIn("Fichiers gérés (dépôts v55_files)", at_rest)
         limites = " ".join(report["limites"])
-        self.assertIn("style-src-attr", limites)
+        # V7.5 : style-src-attr 'none', plus d'unsafe-inline assumé.
+        self.assertIn("style-src-attr 'none'", limites)
+        self.assertIn("style-src-attr 'none'",
+                      by_id["en_tetes"]["detail"])
         self.assertNotIn("secrets TOTP en clair", limites)
 
 

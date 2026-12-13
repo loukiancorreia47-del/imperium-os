@@ -34,7 +34,7 @@ class BackupRestoreTests(unittest.TestCase):
             restored_path = os.path.join(tmp, "restauree.db")
             Path(restored_path).write_bytes(data)
             restored = Database(restored_path)
-            self.assertEqual(restored.schema_version(), 10)
+            self.assertEqual(restored.schema_version(), 11)
             goals = V5Service(restored).list_goals()
             self.assertEqual([g["title"] for g in goals],
                              ["Objectif sauvegarde"])

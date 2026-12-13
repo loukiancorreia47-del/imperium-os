@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
-from .views import _alert, esc, etat_vide
+from .views import _alert, esc, etat_vide, pct_class
 from .views_security import encrypted_backup_card
 
 
@@ -132,11 +132,12 @@ def _amount(value) -> str:
 
 
 def _post_form(action: str, csrf: str, inner: str,
-               multipart: bool = False, style: str = "") -> str:
+               multipart: bool = False, cls: str = "") -> str:
+    """cls : classes CSS utilitaires (V7.5, plus d'attribut style)."""
     enctype = ' enctype="multipart/form-data"' if multipart else ""
-    style_attr = f' style="{esc(style)}"' if style else ""
+    cls_attr = f' class="{esc(cls)}"' if cls else ""
     return (f'<form method="post" action="{esc(action)}"{enctype}'
-            f'{style_attr}>{_csrf(csrf)}{inner}</form>')
+            f'{cls_attr}>{_csrf(csrf)}{inner}</form>')
 
 
 def _small_post(action: str, csrf: str, label: str,
@@ -144,7 +145,7 @@ def _small_post(action: str, csrf: str, label: str,
     return _post_form(action, csrf,
                       f'<button class="{cls}" type="submit">'
                       f'{esc(label)}</button>',
-                      style="display:inline")
+                      cls="u-d-inline")
 
 
 # ------------------------------------------------------- 1. Mémoire unifiée
@@ -162,7 +163,7 @@ def knowledge_page(user, csrf, data, notice="", error="") -> str:
             f'<div class="card"><h3>{esc(label)}</h3>'
             f'<div class="big">{esc(value)}</div></div>'
             for label, value in counts.items())
-        counts_html = f'<div class="grid" style="margin-bottom:1.4rem">{cards}</div>'
+        counts_html = f'<div class="grid u-mb-1-4rem">{cards}</div>'
 
     contra_html = ""
     if contradictions:
@@ -170,10 +171,10 @@ def knowledge_page(user, csrf, data, notice="", error="") -> str:
             f'<li><b>{esc(_g(c, "subject", "Sujet non précisé"))}</b> — '
             f'{esc(_g(c, "detail"))}</li>' for c in contradictions)
         contra_html = f"""
-    <div class="alert err" role="alert" style="margin-top:1.4rem">
+    <div class="alert err u-mt-1-4rem" role="alert">
       <b>Contradictions signalées par 7874</b> — à trancher par Votre Majesté,
       aucune n'est résolue d'office :
-      <ul style="margin:.6rem 0 0 1.3rem;line-height:1.8">{items}</ul>
+      <ul class="u-m-0-6rem-0-0-1-3rem u-lh-1-8">{items}</ul>
     </div>"""
 
     if results:
@@ -184,11 +185,11 @@ def knowledge_page(user, csrf, data, notice="", error="") -> str:
             title_html = (f'<a href="{esc(link)}"><b>{title}</b></a>'
                           if link else f"<b>{title}</b>")
             cards += f"""
-        <div class="card" style="margin-bottom:1rem">
+        <div class="card u-mb-1rem">
           <p class="actions">{_badge(_g(r, "kind", "document"))}
             {_badge(_g(r, "status"))} {title_html}</p>
-          <p style="margin:.7rem 0">{esc(_g(r, "excerpt"))}</p>
-          <p class="muted" style="font-size:.88rem">Source :
+          <p class="u-m-0-7rem-0">{esc(_g(r, "excerpt"))}</p>
+          <p class="muted u-fs-0-88rem">Source :
             {esc(_g(r, "source", "non précisée"))} ·
             {esc(_g(r, "date", "date non précisée"))} ·
             statut : {esc(_g(r, "status", "non précisé"))}</p>
@@ -253,23 +254,23 @@ def bridge_page(user, csrf, data, notice="", error="") -> str:
                 "résolu", "resolu", "tranché", "tranche")
             form = "" if resolved else _post_form(
                 f"/bridge/conflict/{cid}/resolve", csrf, f"""
-              <label class="switch" style="margin-top:.8rem">
+              <label class="switch u-mt-0-8rem">
                 <input type="radio" name="choice" value="local" required>
                 Garder la version locale (IMPERIUM OS)</label>
-              <label class="switch" style="margin-top:.5rem">
+              <label class="switch u-mt-0-5rem">
                 <input type="radio" name="choice" value="remote" required>
                 Adopter la version distante (reçue)</label>
-              <p style="margin-top:1rem"><button class="btn small"
+              <p class="u-mt-1rem"><button class="btn small"
                 type="submit">Trancher ce conflit</button></p>""")
             cards += f"""
-        <div class="card" style="margin-bottom:1rem">
+        <div class="card u-mb-1rem">
           <p class="actions">{_badge(_g(c, "status", "conflit"))}
             <b>{esc(_g(c, "subject", "Sujet non précisé"))}</b></p>
-          <div class="grid" style="margin-top:.9rem">
+          <div class="grid u-mt-0-9rem">
             <div><h3>Version locale</h3>
-              <pre class="doc" style="margin-top:.5rem">{esc(_g(c, "local"))}</pre></div>
+              <pre class="doc u-mt-0-5rem">{esc(_g(c, "local"))}</pre></div>
             <div><h3>Version distante</h3>
-              <pre class="doc" style="margin-top:.5rem">{esc(_g(c, "remote"))}</pre></div>
+              <pre class="doc u-mt-0-5rem">{esc(_g(c, "remote"))}</pre></div>
           </div>{form}
         </div>"""
         conflicts_html = cards
@@ -296,12 +297,12 @@ def bridge_page(user, csrf, data, notice="", error="") -> str:
            notice, error)}
     <div class="grid">
       <div class="card"><h3>Dossier du pont</h3>
-        <p style="margin-top:.6rem;word-break:break-all">
+        <p class="u-mt-0-6rem u-wb-break-all">
           {esc(folder) if folder else '<span class="muted">Non réglé</span>'}</p></div>
       <div class="card"><h3>Dernier export</h3>
-        <p style="margin-top:.6rem">{esc(data.get("last_export") or "—")}</p></div>
+        <p class="u-mt-0-6rem">{esc(data.get("last_export") or "—")}</p></div>
       <div class="card"><h3>Dernier import</h3>
-        <p style="margin-top:.6rem">{esc(data.get("last_import") or "—")}</p></div>
+        <p class="u-mt-0-6rem">{esc(data.get("last_import") or "—")}</p></div>
     </div>
     <h2 class="section">Exporter</h2>
     <div class="card">
@@ -317,7 +318,7 @@ def bridge_page(user, csrf, data, notice="", error="") -> str:
         <label>Texte reçu de l'autre rive</label>
         <textarea name="payload" rows="9"
           placeholder="Collez ici l'export à importer…"></textarea>
-        <p class="actions" style="margin-top:1.1rem">
+        <p class="actions u-mt-1-1rem">
           <button class="btn" type="submit">Importer ce texte</button>
           <button class="btn ghost" type="submit" name="from_folder" value="1"
             formnovalidate>Importer depuis le dossier du pont</button>
@@ -331,7 +332,7 @@ def bridge_page(user, csrf, data, notice="", error="") -> str:
         <label>Chemin du dossier du pont (sur cette machine)</label>
         <input name="folder" value="{esc(folder)}"
                placeholder="C:\\Imperium\\pont">
-        <p style="margin-top:1.1rem"><button class="btn ghost" type="submit">
+        <p class="u-mt-1-1rem"><button class="btn ghost" type="submit">
           Enregistrer le dossier</button></p>''')}
     </div>
     <h2 class="section">Clé partagée du Pont (signature V5)</h2>
@@ -339,7 +340,7 @@ def bridge_page(user, csrf, data, notice="", error="") -> str:
       <p class="sub">Transmettez cette clé <b>une seule fois</b> à
       l'Ordinateur Impérial externe : sans elle, aucun import n'est accepté.
       Ne la partagez avec personne d'autre.</p>
-      <p style="word-break:break-all"><code>{esc(data.get("bridge_key") or "—")}</code></p>
+      <p class="u-wb-break-all"><code>{esc(data.get("bridge_key") or "—")}</code></p>
     </div>
     <h2 class="section">Journal des échanges</h2>
     {exchanges_html}"""
@@ -352,11 +353,11 @@ def journal_page(user, csrf, data, notice="", error="") -> str:
     entries = _list(data, "entries")
     if entries:
         cards = "".join(f"""
-        <div class="card" style="margin-bottom:1.1rem">
+        <div class="card u-mb-1-1rem">
           <div class="kicker">{esc(_g(e, "day"))}</div>
           <h2>{esc(_g(e, "title", "Journée du règne"))}</h2>
-          <pre class="doc" style="margin-top:.9rem">{esc(_g(e, "body"))}</pre>
-          <p class="muted" style="margin-top:.7rem;font-size:.88rem">
+          <pre class="doc u-mt-0-9rem">{esc(_g(e, "body"))}</pre>
+          <p class="muted u-mt-0-7rem u-fs-0-88rem">
             Consigné le {esc(_g(e, "created_at"))} (UTC) par 7874,
             à partir du journal d'audit — faits établis uniquement.</p>
         </div>""" for e in entries)
@@ -371,7 +372,7 @@ def journal_page(user, csrf, data, notice="", error="") -> str:
            "Le récit jour par jour de votre règne, rédigé par 7874 depuis "
            "les événements réellement journalisés.",
            notice, error)}
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       <p class="sub">Rédiger la chronique du jour à partir du journal
       d'audit (décisions, nominations, échanges, alertes).</p>
       {_post_form("/journal/generate", csrf,
@@ -392,10 +393,10 @@ def guardians_page(user, csrf, data, notice="", error="") -> str:
         cards = "".join(f"""
         <div class="card hoverable">
           <h3>{esc(_g(g, "code"))} · Gardien</h3>
-          <p style="margin:.5rem 0"><b>{esc(_g(g, "name", "Sans nom"))}</b></p>
-          <p class="sub" style="margin:0">Service :
+          <p class="u-m-0-5rem-0"><b>{esc(_g(g, "name", "Sans nom"))}</b></p>
+          <p class="sub u-m-0">Service :
             {esc(_g(g, "service", "—"))}</p>
-          <p style="margin-top:.7rem">{_badge(str(_g(g, "missions_open", 0))
+          <p class="u-mt-0-7rem">{_badge(str(_g(g, "missions_open", 0))
                                             + " mission(s) ouverte(s)")}</p>
         </div>""" for g in guardians)
         guardians_html = f'<div class="grid">{cards}</div>'
@@ -446,7 +447,7 @@ def guardians_page(user, csrf, data, notice="", error="") -> str:
         <input name="title" required>
         <label>Détail / consignes</label>
         <textarea name="detail" rows="4"></textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
           Confier la mission</button></p>''')}
     </div>
     <h2 class="section">Missions</h2>
@@ -463,31 +464,31 @@ def council_page(user, csrf, data, notice="", error="") -> str:
         for s in sessions:
             opinions = _list(s, "opinions") if isinstance(s, dict) else []
             opinions_html = "".join(
-                f'<div class="card" style="margin-bottom:.8rem">'
+                f'<div class="card u-mb-0-8rem">'
                 f'<h3>{esc(_g(o, "guardian", "Gardien"))}</h3>'
-                f'<p style="margin-top:.5rem">{esc(_g(o, "opinion"))}</p>'
+                f'<p class="u-mt-0-5rem">{esc(_g(o, "opinion"))}</p>'
                 f'</div>' for o in opinions)
             synthesis = _g(s, "synthesis")
             decision = _g(s, "decision")
             if decision:
                 decision_html = f"""
-          <div class="alert ok" style="margin-top:1rem">
+          <div class="alert ok u-mt-1rem">
             <b>Décision impériale :</b> {esc(decision)}</div>"""
             else:
                 decision_html = _post_form(
                     f"/council/{_url_id(s)}/decide", csrf, """
               <label>Votre décision, Votre Majesté</label>
               <textarea name="decision" rows="3" required></textarea>
-              <p style="margin-top:1rem"><button class="btn" type="submit">
+              <p class="u-mt-1rem"><button class="btn" type="submit">
                 Prononcer la décision</button></p>""")
             cards += f"""
-        <div class="card" style="margin-bottom:1.4rem">
-          <p class="muted" style="font-size:.88rem">Séance du
+        <div class="card u-mb-1-4rem">
+          <p class="muted u-fs-0-88rem">Séance du
             {esc(_g(s, "created_at"))} (UTC)</p>
-          <h2 style="margin:.4rem 0 .9rem">{esc(_g(s, "question"))}</h2>
+          <h2 class="u-m-0-4rem-0-0-9rem">{esc(_g(s, "question"))}</h2>
           {opinions_html}
-          {f'<h3 style="margin-top:1rem">Synthèse de 7874</h3>'
-           f'<pre class="doc" style="margin-top:.6rem">{esc(synthesis)}</pre>'
+          {f'<h3 class="u-mt-1rem">Synthèse de 7874</h3>'
+           f'<pre class="doc u-mt-0-6rem">{esc(synthesis)}</pre>'
            if synthesis else ""}
           {decision_html}
         </div>"""
@@ -503,12 +504,12 @@ def council_page(user, csrf, data, notice="", error="") -> str:
            "Six avis, une synthèse, votre décision. Le Conseil conseille ; "
            "seul l'Empereur tranche.",
            notice, error)}
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       {_post_form("/council", csrf, '''
         <label>Question soumise au Conseil</label>
         <textarea name="question" rows="3" required
           placeholder="Votre Majesté, quelle question soumettez-vous ?"></textarea>
-        <p style="margin-top:1.1rem"><button class="btn" type="submit">
+        <p class="u-mt-1-1rem"><button class="btn" type="submit">
           Convoquer le Conseil</button></p>''')}
     </div>
     {sessions_html}"""
@@ -529,7 +530,7 @@ def actions_page(user, csrf, data, notice="", error="") -> str:
             buttons = ""
             if pending:
                 buttons = f"""
-          <p class="actions" style="margin-top:1rem">
+          <p class="actions u-mt-1rem">
             {_small_post(f"/actions/{_url_id(a)}/approve", csrf,
                          "Approuver et exécuter", "btn small")}
             {_small_post(f"/actions/{_url_id(a)}/reject", csrf,
@@ -537,11 +538,11 @@ def actions_page(user, csrf, data, notice="", error="") -> str:
           </p>"""
             payload = _g(a, "payload_text")
             cards += f"""
-        <div class="card" style="margin-bottom:1.1rem">
+        <div class="card u-mb-1-1rem">
           <p class="actions">{_badge(_g(a, "kind", "action"))}
             {_badge(status or "en attente")}
             <span class="muted">{esc(_g(a, "created_at"))} (UTC)</span></p>
-          <h2 style="margin:.6rem 0">{esc(_g(a, "title", "Sans titre"))}</h2>
+          <h2 class="u-m-0-6rem-0">{esc(_g(a, "title", "Sans titre"))}</h2>
           {f'<pre class="doc">{esc(payload)}</pre>' if payload else ""}
           {buttons}
         </div>"""
@@ -612,7 +613,7 @@ def tasks_page(user, csrf, data, notice="", error="") -> str:
            "sur les retards et vous les signale dans les rapports.",
            notice, error)}
     {overdue_html}
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       <h2>Nouvelle tâche</h2>
       {_post_form("/tasks", csrf, f'''
         <label>Titre</label><input name="title" required>
@@ -625,7 +626,7 @@ def tasks_page(user, csrf, data, notice="", error="") -> str:
         <select name="priority">{_options(
             ["basse", "normale", "haute", "critique"], "normale")}</select>
         <label>Notes</label><textarea name="notes" rows="3"></textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
           Ajouter au bureau</button></p>''')}
     </div>
     {tasks_html}"""
@@ -671,10 +672,10 @@ def notes_page(user, csrf, data, notice="", error="") -> str:
     notes = _list(data, "notes")
     if notes:
         cards = "".join(f"""
-        <div class="card" style="margin-bottom:1rem">
+        <div class="card u-mb-1rem">
           <p class="actions">{_badge(_g(n, "category") or "note")}
             <span class="muted">{esc(_g(n, "created_at"))} (UTC)</span></p>
-          <h2 style="margin:.5rem 0">{esc(_g(n, "title", "Sans titre"))}</h2>
+          <h2 class="u-m-0-5rem-0">{esc(_g(n, "title", "Sans titre"))}</h2>
           <pre class="doc">{esc(_g(n, "body"))}</pre>
         </div>""" for n in notes)
     else:
@@ -687,14 +688,14 @@ def notes_page(user, csrf, data, notice="", error="") -> str:
            "Déposez une note en quelques secondes ; elle rejoint la "
            "mémoire unifiée de l'Empire.",
            notice, error)}
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       {_post_form("/notes", csrf, '''
         <label>Titre</label><input name="title">
         <label>Catégorie</label><input name="category"
           placeholder="Ex. idée, rappel, projet…">
         <label>Note</label>
         <textarea id="note-body" name="body" rows="6" required></textarea>
-        <p class="actions" style="margin-top:1.1rem">
+        <p class="actions u-mt-1-1rem">
           <button class="btn" type="submit">Consigner la note</button>
           <button class="btn ghost" type="button" id="note-dictate">
             Dicter la note</button>
@@ -739,13 +740,13 @@ def inbox_page(user, csrf, data, notice="", error="") -> str:
            "Déposez un fichier, un texte ou un lien : 7874 extrait, "
            "résume, détecte les échéances et propose le classement.",
            notice, error)}
-    <div class="grid" style="margin-bottom:1.6rem">
+    <div class="grid u-mb-1-6rem">
       <div class="card">
         <h2>Déposer un fichier</h2>
         {_post_form("/inbox", csrf, '''
           <label>Fichier (document, image, texte…)</label>
           <input name="file" type="file" required>
-          <p style="margin-top:1.1rem"><button class="btn" type="submit">
+          <p class="u-mt-1-1rem"><button class="btn" type="submit">
             Déposer et analyser</button></p>''', multipart=True)}
       </div>
       <div class="card">
@@ -756,7 +757,7 @@ def inbox_page(user, csrf, data, notice="", error="") -> str:
           <textarea name="content" rows="5"></textarea>
           <label>Ou lien</label>
           <input name="link" type="url" placeholder="https://…">
-          <p style="margin-top:1.1rem"><button class="btn" type="submit">
+          <p class="u-mt-1-1rem"><button class="btn" type="submit">
             Déposer et analyser</button></p>''')}
       </div>
     </div>
@@ -781,17 +782,15 @@ def import_page(user, csrf, data, notice="", error="") -> str:
             if isinstance(value, (list, tuple)):
                 if value:
                     lis = "".join(f"<li>{esc(v)}</li>" for v in value)
-                    details += (f"<p style='margin-top:.9rem'><b>"
+                    details += (f"<p class='u-mt-0-9rem'><b>"
                                 f"{esc(labels.get(key, key))} :</b></p>"
-                                f"<ul style='margin-left:1.3rem;"
-                                f"line-height:1.8'>{lis}</ul>")
+                                f"<ul class='u-ml-1-3rem u-lh-1-8'>{lis}</ul>")
             elif isinstance(value, dict):
                 lis = "".join(f"<li>{esc(k)} : {esc(v)}</li>"
                               for k, v in value.items())
-                details += (f"<p style='margin-top:.9rem'><b>"
+                details += (f"<p class='u-mt-0-9rem'><b>"
                             f"{esc(labels.get(key, key))} :</b></p>"
-                            f"<ul style='margin-left:1.3rem;"
-                            f"line-height:1.8'>{lis}</ul>")
+                            f"<ul class='u-ml-1-3rem u-lh-1-8'>{lis}</ul>")
             else:
                 cards += (f'<div class="card"><h3>'
                           f'{esc(labels.get(key, key))}</h3>'
@@ -799,9 +798,9 @@ def import_page(user, csrf, data, notice="", error="") -> str:
         report_html = f"""
     <h2 class="section">Rapport d'import</h2>
     {f'<div class="grid">{cards}</div>' if cards else ''}
-    {f'<div class="card" style="margin-top:1.1rem">{details}</div>'
+    {f'<div class="card u-mt-1-1rem">{details}</div>'
      if details else ''}
-    <p class="sub" style="margin-top:1rem">Les doublons sont écartés par
+    <p class="sub u-mt-1rem">Les doublons sont écartés par
     empreinte ; chaque document importé est classé dans les archives et
     journalisé. Rien n'est écrasé.</p>"""
 
@@ -819,7 +818,7 @@ def import_page(user, csrf, data, notice="", error="") -> str:
         <label>Ou documents collés, séparés par une ligne ---</label>
         <textarea name="documents" rows="12"
           placeholder="Premier document…&#10;---&#10;Second document…"></textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
           Lancer l'import</button></p>''')}
     </div>
     {report_html}"""
@@ -856,7 +855,7 @@ def trash_page(user, csrf, data, notice="", error="") -> str:
            "conserve ses versions antérieures. Et le bouton d'annulation "
            "défait la dernière opération.",
            notice, error)}
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       <p class="sub">Annuler la dernière opération effectuée dans
       IMPERIUM OS.</p>
       {_post_form("/undo", csrf,
@@ -921,7 +920,7 @@ def territories_page(user, csrf, data, notice="", error="") -> str:
           placeholder="Ex. actif, en organisation, à vérifier…">
         <label>Alerte éventuelle</label><input name="alert">
         <label>Notes</label><textarea name="notes" rows="3"></textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
           Inscrire au registre territorial</button></p>''')}
     </div>"""
 
@@ -938,7 +937,7 @@ def economy_page(user, csrf, data, notice="", error="") -> str:
     if accounts:
         cards = "".join(f"""
         <div class="card"><h3>{esc(_g(a, "name", "Compte"))}</h3>
-          <div class="big" style="font-size:1.9rem">
+          <div class="big u-fs-1-9rem">
             {_amount(_g(a, "balance", 0))}</div></div>""" for a in accounts)
         accounts_html = f'<div class="grid">{cards}</div>'
         account_options = _options(
@@ -961,16 +960,12 @@ def economy_page(user, csrf, data, notice="", error="") -> str:
         for point, magnitude in zip(chart, values):
             pct = round(100 * magnitude / peak) if peak else 0
             bars += f"""
-          <div style="display:flex;align-items:center;gap:.9rem;
-               margin:.45rem 0">
-            <span style="flex:0 0 150px;text-align:right" class="muted">
+          <div class="u-d-flex u-ai-center u-gap-0-9rem u-m-0-45rem-0">
+            <span  class="muted u-flex-0-0-150px u-ta-right">
               {esc(_g(point, "label"))}</span>
-            <span style="flex:1;background:rgba(255,255,255,.06);
-                  border-radius:99px;height:16px;overflow:hidden">
-              <span style="display:block;height:100%;width:{pct}%;
-                border-radius:99px;background:linear-gradient(90deg,
-                var(--gold3),var(--gold),var(--gold2))"></span></span>
-            <span style="flex:0 0 110px">{_amount(_g(point, "value", 0))}</span>
+            <span class="u-flex-1 u-bg-rgba-255-255-255-0-06 u-br-99px u-h-16px u-ov-hidden">
+              <span class="u-d-block u-h-100pct {pct_class(pct)} u-br-99px u-bg-linear-gradient-90deg-var-gold3-var-gold-var-gold2"></span></span>
+            <span class="u-flex-0-0-110px">{_amount(_g(point, "value", 0))}</span>
           </div>"""
         chart_html = (f'<h2 class="section">Évolution</h2>'
                       f'<div class="card">{bars}</div>')
@@ -1001,7 +996,7 @@ def economy_page(user, csrf, data, notice="", error="") -> str:
            "Comptes et écritures de l'Empire, tenus localement par 7874. "
            "Montants dans l'unité que vous avez choisie pour vos registres.",
            notice, error)}
-    <div class="card" style="margin-bottom:1.4rem">
+    <div class="card u-mb-1-4rem">
       <h3>Solde total</h3>
       <div class="big">{_amount(total)}</div>
     </div>
@@ -1015,7 +1010,7 @@ def economy_page(user, csrf, data, notice="", error="") -> str:
         <label>Libellé</label><input name="label" required>
         <label>Montant (négatif pour une dépense)</label>
         <input name="amount" type="number" step="0.01" required>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
           Inscrire l'écriture</button></p>''')}
     </div>
     <h2 class="section">Ouvrir un compte</h2>
@@ -1024,7 +1019,7 @@ def economy_page(user, csrf, data, notice="", error="") -> str:
         <label>Nom du compte</label><input name="name" required>
         <label>Solde initial</label>
         <input name="balance" type="number" step="0.01" value="0">
-        <p style="margin-top:1.2rem"><button class="btn ghost" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn ghost" type="submit">
           Ouvrir le compte</button></p>''')}
     </div>
     <h2 class="section">Écritures récentes</h2>
@@ -1074,7 +1069,7 @@ def units_page(user, csrf, data, notice="", error="") -> str:
            "par la Constitution.",
            notice, error)}
     {units_html}
-    <div class="grid" style="margin-top:1.6rem">
+    <div class="grid u-mt-1-6rem">
       <div class="card">
         <h2>Inscrire une unité</h2>
         {_post_form("/units", csrf, f'''
@@ -1086,7 +1081,7 @@ def units_page(user, csrf, data, notice="", error="") -> str:
           <select name="status">{_options(
               ["actif", "en organisation", "en réserve", "suspendu"],
               "actif")}</select>
-          <p style="margin-top:1.2rem"><button class="btn" type="submit">
+          <p class="u-mt-1-2rem"><button class="btn" type="submit">
             Inscrire l'unité</button></p>''')}
       </div>
       <div class="card">
@@ -1096,7 +1091,7 @@ def units_page(user, csrf, data, notice="", error="") -> str:
           <select name="unit_id" required>{unit_options}</select>
           <label>Ordre</label>
           <textarea name="title" rows="4" required></textarea>
-          <p style="margin-top:1.2rem"><button class="btn" type="submit">
+          <p class="u-mt-1-2rem"><button class="btn" type="submit">
             Transmettre l'ordre</button></p>''')}
       </div>
     </div>
@@ -1118,15 +1113,15 @@ def intel_page(user, csrf, data, notice="", error="") -> str:
             verify_badge = (' <span class="badge warn">À VÉRIFIER</span>'
                             if verify else "")
             cards += f"""
-        <div class="card" style="margin-bottom:1.1rem">
+        <div class="card u-mb-1-1rem">
           <p class="actions">{_badge("menace : " + str(_g(d, "threat") or "à évaluer"))}
             {_badge(status or "ouvert")}{verify_badge}
             <span class="muted">mis à jour le
               {esc(_g(d, "updated_at"))} (UTC)</span></p>
-          <h2 style="margin:.6rem 0">{esc(_g(d, "subject", "Sans sujet"))}</h2>
+          <h2 class="u-m-0-6rem-0">{esc(_g(d, "subject", "Sans sujet"))}</h2>
           {f'<p>{esc(_g(d, "summary"))}</p>' if _g(d, "summary") else ""}
-          {f'<h3 style="margin-top:1rem">Éléments / preuves</h3>'
-           f'<pre class="doc" style="margin-top:.6rem">{esc(_g(d, "evidence"))}</pre>'
+          {f'<h3 class="u-mt-1rem">Éléments / preuves</h3>'
+           f'<pre class="doc u-mt-0-6rem">{esc(_g(d, "evidence"))}</pre>'
            if _g(d, "evidence") else ""}
         </div>"""
         dossiers_html = cards
@@ -1143,7 +1138,7 @@ def intel_page(user, csrf, data, notice="", error="") -> str:
            "Dossiers de vigilance. Ce qui n'est pas établi est étiqueté "
            "À VÉRIFIER, en toutes lettres, jusqu'à confirmation.",
            notice, error)}
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       <h2>Ouvrir un dossier</h2>
       {_post_form("/intel", csrf, f'''
         <label>Sujet</label><input name="subject" required>
@@ -1152,7 +1147,7 @@ def intel_page(user, csrf, data, notice="", error="") -> str:
         <label>Résumé</label><textarea name="summary" rows="4"></textarea>
         <label>Éléments / preuves (sources datées)</label>
         <textarea name="evidence" rows="4"></textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
           Ouvrir le dossier</button></p>''')}
     </div>
     {dossiers_html}"""
@@ -1171,7 +1166,7 @@ def constitution_page(user, csrf, data, notice="", error="") -> str:
             number = _g(a, "number", "?")
             revision = ""
             if str(number) == "2":
-                revision = ('<div class="alert ok" style="margin:.8rem 0">'
+                revision = ('<div class="alert ok u-m-0-8rem-0">'
                             '<b>Révision du 2026-12-12 :</b> par décision '
                             'du 150e Empereur, l\'ancien article 2 '
                             '(« Empereur soumis à la Constitution ») est '
@@ -1179,12 +1174,12 @@ def constitution_page(user, csrf, data, notice="", error="") -> str:
                             'détient les trois pouvoirs et n\'est soumis '
                             'à rien.</div>')
             cards += f"""
-        <div class="card" style="margin-bottom:1rem">
+        <div class="card u-mb-1rem">
           <p class="actions">{_badge("Article " + str(number))}
             {_badge(_g(a, "status") or "en vigueur")}
             <b>{esc(_g(a, "title", ""))}</b></p>
           {revision}
-          <pre class="doc" style="margin-top:.8rem">{esc(_g(a, "body"))}</pre>
+          <pre class="doc u-mt-0-8rem">{esc(_g(a, "body"))}</pre>
         </div>"""
         articles_html = cards
     else:
@@ -1202,18 +1197,18 @@ def constitution_page(user, csrf, data, notice="", error="") -> str:
             buttons = ""
             if pending:
                 buttons = f"""
-          <p class="actions" style="margin-top:1rem">
+          <p class="actions u-mt-1rem">
             {_small_post(f"/constitution/amendment/{_url_id(am)}/adopt",
                          csrf, "Adopter", "btn small")}
             {_small_post(f"/constitution/amendment/{_url_id(am)}/reject",
                          csrf, "Rejeter", "btn danger")}
           </p>"""
             cards += f"""
-        <div class="card" style="margin-bottom:1rem">
+        <div class="card u-mb-1rem">
           <p class="actions">{_badge("Article " + str(_g(am, "article", "?")))}
             {_badge(status or "proposé")}
             <span class="muted">{esc(_g(am, "created_at"))} (UTC)</span></p>
-          <h2 style="margin:.6rem 0">{esc(_g(am, "title", "Sans titre"))}</h2>
+          <h2 class="u-m-0-6rem-0">{esc(_g(am, "title", "Sans titre"))}</h2>
           <pre class="doc">{esc(_g(am, "body"))}</pre>
           {buttons}
         </div>"""
@@ -1238,7 +1233,7 @@ def constitution_page(user, csrf, data, notice="", error="") -> str:
         <label>Titre de l'amendement</label><input name="title" required>
         <label>Texte proposé</label>
         <textarea name="body" rows="6" required></textarea>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
           Déposer la proposition</button></p>''')}
     </div>
     <h2 class="section">Amendements</h2>
@@ -1254,8 +1249,7 @@ def simulation_page(user, csrf, data, notice="", error="") -> str:
     crisis = data.get("crisis") if isinstance(data.get("crisis"), dict) else None
 
     banner = """
-    <div class="alert err" role="note" style="text-align:center;font-size:1.05rem;
-         letter-spacing:.14em">
+    <div class="alert err u-ta-center u-fs-1-05rem u-ls-0-14em" role="note">
       <b>SIMULATION</b> — Événements et citoyens fictifs, générés pour
       l'entraînement. Rien ici n'est réel, rien n'engage l'Empire.
     </div>"""
@@ -1265,8 +1259,8 @@ def simulation_page(user, csrf, data, notice="", error="") -> str:
         for e in events:
             decision = _g(e, "decision")
             if decision:
-                decision_html = (f'<div class="alert ok" '
-                                 f'style="margin-top:1rem"><b>Votre '
+                decision_html = (f'<div class="alert ok u-mt-1rem">'
+                                 f'<b>Votre '
                                  f'décision (simulation) :</b> '
                                  f'{esc(decision)}</div>')
             else:
@@ -1274,13 +1268,13 @@ def simulation_page(user, csrf, data, notice="", error="") -> str:
                     f"/simulation/event/{_url_id(e)}/decide", csrf, """
               <label>Votre décision face à cet événement simulé</label>
               <textarea name="decision" rows="3" required></textarea>
-              <p style="margin-top:1rem"><button class="btn small"
+              <p class="u-mt-1rem"><button class="btn small"
                 type="submit">Décider (simulation)</button></p>""")
             cards += f"""
-        <div class="card" style="margin-bottom:1.1rem">
+        <div class="card u-mb-1-1rem">
           <p class="actions">{_badge("SIMULATION")}
             {_badge(_g(e, "status") or "en cours")}</p>
-          <h2 style="margin:.6rem 0">{esc(_g(e, "title", "Événement simulé"))}</h2>
+          <h2 class="u-m-0-6rem-0">{esc(_g(e, "title", "Événement simulé"))}</h2>
           <pre class="doc">{esc(_g(e, "body"))}</pre>
           {decision_html}
         </div>"""
@@ -1295,10 +1289,10 @@ def simulation_page(user, csrf, data, notice="", error="") -> str:
         cards = "".join(f"""
         <div class="card">
           <h3>Citoyen simulé</h3>
-          <p style="margin:.5rem 0"><b>{esc(_g(c, "name", "Anonyme"))}</b>
+          <p class="u-m-0-5rem-0"><b>{esc(_g(c, "name", "Anonyme"))}</b>
             <span class="muted">· {esc(_g(c, "role") or "citoyen")}</span></p>
           <p>{_badge("humeur : " + str(_g(c, "mood") or "neutre"))}</p>
-          {f'<p style="margin-top:.7rem">{esc(_g(c, "reaction"))}</p>'
+          {f'<p class="u-mt-0-7rem">{esc(_g(c, "reaction"))}</p>'
            if _g(c, "reaction") else ""}
         </div>""" for c in citizens)
         citizens_html = (f'<h2 class="section">Citoyens simulés</h2>'
@@ -1307,10 +1301,10 @@ def simulation_page(user, csrf, data, notice="", error="") -> str:
     crisis_html = ""
     if crisis:
         crisis_html = f"""
-    <div class="card" style="margin-top:1.4rem">
+    <div class="card u-mt-1-4rem">
       <p class="actions">{_badge("SIMULATION DE CRISE")}
         <b>{esc(_g(crisis, "scenario", "Scénario"))}</b></p>
-      <pre class="doc" style="margin-top:.9rem">{esc(_g(crisis, "result"))}</pre>
+      <pre class="doc u-mt-0-9rem">{esc(_g(crisis, "result"))}</pre>
     </div>"""
 
     scenarios = ["crise énergétique", "cyberattaque", "épidémie",
@@ -1323,7 +1317,7 @@ def simulation_page(user, csrf, data, notice="", error="") -> str:
            "réactions de citoyens fictifs et crises simulées.",
            notice, error)}
     {banner}
-    <div class="grid" style="margin-bottom:1.6rem">
+    <div class="grid u-mb-1-6rem">
       <div class="card">
         <h2>Générer un événement</h2>
         <p class="sub">7874 invente une situation fictive et attend
@@ -1337,7 +1331,7 @@ def simulation_page(user, csrf, data, notice="", error="") -> str:
         {_post_form("/simulation/crisis", csrf, f'''
           <label>Scénario de crise (fictif)</label>
           <select name="scenario">{_options(scenarios)}</select>
-          <p style="margin-top:1.1rem"><button class="btn ghost"
+          <p class="u-mt-1-1rem"><button class="btn ghost"
             type="submit">Lancer la simulation de crise</button></p>''')}
       </div>
     </div>
@@ -1356,11 +1350,11 @@ def weather_page(user, csrf, data, notice="", error="") -> str:
 
     if current:
         current_html = f"""
-    <div class="card" style="margin-bottom:1.4rem">
+    <div class="card u-mb-1-4rem">
       <h3>Ciel actuel</h3>
       <div class="big">{esc(_g(current, "temperature", "—"))}°</div>
       <p><b>{esc(_g(current, "condition", "Non précisé"))}</b></p>
-      <p class="muted" style="margin-top:.5rem">Relevé du
+      <p class="muted u-mt-0-5rem">Relevé du
         {esc(_g(current, "updated_at"))} · source :
         {esc(_g(current, "source", "saisie manuelle"))}</p>
     </div>"""
@@ -1386,7 +1380,7 @@ def weather_page(user, csrf, data, notice="", error="") -> str:
            "anniversaires du règne signalés par 7874.",
            notice, error)}
     {current_html}
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       <h2>Saisir le ciel observé</h2>
       <p class="sub">Saisie manuelle, étiquetée comme telle dans les
       registres — aucune donnée météo n'est inventée.</p>
@@ -1396,7 +1390,7 @@ def weather_page(user, csrf, data, notice="", error="") -> str:
                placeholder="Ex. ciel dégagé, pluie fine, orage…">
         <label>Température (°C)</label>
         <input name="temperature" type="number" step="0.1" required>
-        <p style="margin-top:1.2rem"><button class="btn" type="submit">
+        <p class="u-mt-1-2rem"><button class="btn" type="submit">
           Consigner le relevé manuel</button></p>''')}
     </div>
     <h2 class="section">Anniversaires de règne</h2>
@@ -1449,14 +1443,14 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
     # jamais la clé elle-même.
     if signing.get("key_present"):
         signing_state_html = (
-            f'<p style="margin-top:.6rem">{_badge("Clé locale présente")}</p>'
-            f'<p class="sub" style="margin:.5rem 0 0">Identifiant public '
+            f'<p class="u-mt-0-6rem">{_badge("Clé locale présente")}</p>'
+            f'<p class="sub u-m-0-5rem-0-0">Identifiant public '
             f'(key_id) : <code>{esc(signing.get("key_id") or "illisible")}</code>'
             f'<br>Emplacement : <code>{esc(signing.get("key_location") or "data/")}</code>'
             f'<br>La clé elle-même n\'est jamais affichée ni journalisée.</p>')
         if signing.get("warning"):
             signing_state_html += (
-                f'<div class="alert err" role="alert" style="margin-top:.8rem">'
+                f'<div class="alert err u-mt-0-8rem" role="alert">'
                 f'{esc(signing["warning"])}</div>')
         key_generate_html = (
             '<p class="sub">Une clé existe déjà : sa génération est '
@@ -1464,8 +1458,8 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
             'invérifiables.</p>')
     else:
         signing_state_html = (
-            f'<p style="margin-top:.6rem">{_badge("Aucune clé locale")}</p>'
-            '<p class="sub" style="margin:.5rem 0 0">Sans clé locale, un '
+            f'<p class="u-mt-0-6rem">{_badge("Aucune clé locale")}</p>'
+            '<p class="sub u-m-0-5rem-0-0">Sans clé locale, un '
             'manifeste signé ne peut pas être vérifié (refus). Le ZIP '
             'GitHub non signé reste accepté en politique permissive, '
             'avec avertissement.</p>')
@@ -1479,15 +1473,15 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
         signed = bool(update_result.get("signed"))
         warnings = [str(w) for w in _list(update_result, "warnings")]
         warnings_html = "".join(
-            f'<div class="alert err" role="alert" style="margin-top:.7rem">'
+            f'<div class="alert err u-mt-0-7rem" role="alert">'
             f'{esc(w)}</div>' for w in warnings)
         update_result_html = f"""
-      <div class="card" style="margin-top:1.4rem">
+      <div class="card u-mt-1-4rem">
         <h2>Dernière mise à jour appliquée</h2>
-        <p style="margin-top:.6rem">{_badge(
+        <p class="u-mt-0-6rem">{_badge(
             "Paquet signé vérifié" if signed else "Paquet NON SIGNÉ")}
           {esc(update_result.get("signature_status") or "")}</p>
-        <p class="sub" style="margin:.5rem 0 0">Politique :
+        <p class="sub u-m-0-5rem-0-0">Politique :
           {esc(update_result.get("policy") or "permissive")} ·
           Empreinte SHA-256 :
           <code>{esc(str(update_result.get("sha256") or "")[:16])}…</code>
@@ -1505,35 +1499,35 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
            notice, error)}
     <div class="grid">
       <div class="card"><h3>Processeur</h3>
-        <p style="margin-top:.6rem">{esc(pc.get("cpu") or "—")}</p></div>
+        <p class="u-mt-0-6rem">{esc(pc.get("cpu") or "—")}</p></div>
       <div class="card"><h3>Mémoire vive</h3>
-        <p style="margin-top:.6rem">{esc(pc.get("ram") or "—")}</p></div>
+        <p class="u-mt-0-6rem">{esc(pc.get("ram") or "—")}</p></div>
       <div class="card"><h3>Disque</h3>
-        <p style="margin-top:.6rem">{esc(pc.get("disk") or "—")}</p></div>
+        <p class="u-mt-0-6rem">{esc(pc.get("disk") or "—")}</p></div>
       <div class="card"><h3>Plateforme</h3>
-        <p style="margin-top:.6rem">{esc(pc.get("platform") or "—")}</p></div>
+        <p class="u-mt-0-6rem">{esc(pc.get("platform") or "—")}</p></div>
       <div class="card"><h3>NOVA OS (Ollama local)</h3>
-        <p style="margin-top:.6rem">{_badge(nova_state)}</p>
-        <p class="sub" style="margin:.5rem 0 0">Modèle actif :
+        <p class="u-mt-0-6rem">{_badge(nova_state)}</p>
+        <p class="sub u-m-0-5rem-0-0">Modèle actif :
           {esc(nova.get("model") or "—")}<br>
           Modèles présents : {esc(nova_models_text)}</p></div>
       <div class="card"><h3>Mises à jour IMPERIUM OS</h3>
-        <p style="margin-top:.6rem">{_badge(updates.get("status") or "non vérifié")}</p>
-        <p class="sub" style="margin:.5rem 0 0">Version actuelle :
+        <p class="u-mt-0-6rem">{_badge(updates.get("status") or "non vérifié")}</p>
+        <p class="sub u-m-0-5rem-0-0">Version actuelle :
           {esc(updates.get("current") or "—")}<br>
           Dernière connue : {esc(updates.get("latest") or "—")}</p>
-        <p style="margin-top:.9rem"><a class="btn ghost small"
+        <p class="u-mt-0-9rem"><a class="btn ghost small"
           href="/install-guide">Assistant d'installation guidé</a></p></div>
       <div class="card"><h3>Signature de mise à jour</h3>
         {signing_state_html}
-        <div style="margin-top:.9rem">{key_generate_html}</div></div>
+        <div class="u-mt-0-9rem">{key_generate_html}</div></div>
     </div>
     {update_result_html}
     <h2 class="section">Diagnostics</h2>
     {diagnostics_html}
     <h2 class="section">Sauvegardes</h2>
     {backups_html}
-    <div class="grid" style="margin-top:1.6rem">
+    <div class="grid u-mt-1-6rem">
       {encrypted_backup_card(csrf)}
       <div class="card">
         <h2>Sauvegarde locale immédiate</h2>
@@ -1556,7 +1550,7 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
           <label>Confirmation (tapez CONFIRMER)</label>
           <input name="confirm" required pattern="CONFIRMER"
                  placeholder="CONFIRMER" autocomplete="off">
-          <p style="margin-top:1.1rem"><button class="btn danger"
+          <p class="u-mt-1-1rem"><button class="btn danger"
             type="submit">Restaurer</button></p>''')}
       </div>
       <div class="card">
@@ -1565,7 +1559,7 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
         validation écrite. Inspection du ZIP et vérification de signature
         ont lieu <b>avant</b> toute extraction ; une sauvegarde préalable
         est automatique et <code>data/</code> n'est jamais touché.</p>
-        <div class="alert err" role="note" style="margin:.8rem 0">
+        <div class="alert err u-m-0-8rem-0" role="note">
           <b>Signature, en toute honnêteté :</b> le ZIP téléchargé depuis
           GitHub n'est <b>pas signé</b>. En politique <b>permissive</b>
           (défaut), il est accepté avec un avertissement explicite,
@@ -1594,9 +1588,9 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
           <label>Confirmation (tapez CONFIRMER)</label>
           <input name="confirm" required pattern="CONFIRMER"
                  placeholder="CONFIRMER" autocomplete="off">
-          <p style="margin-top:1.1rem"><button class="btn" type="submit">
+          <p class="u-mt-1-1rem"><button class="btn" type="submit">
             Appliquer la mise à jour</button></p>''')}
-        <p style="margin-top:1rem"><a class="btn ghost small"
+        <p class="u-mt-1rem"><a class="btn ghost small"
           href="/install-guide">Installation ou réinstallation pas à pas</a></p>
       </div>
       <div class="card">
@@ -1606,7 +1600,7 @@ def system30_page(user, csrf, data, notice="", error="") -> str:
         {_post_form("/system30/model-install", csrf, f'''
           <label>Modèle</label>
           <select name="model">{_options(models, "qwen2.5:7b")}</select>
-          <p style="margin-top:1.1rem"><button class="btn ghost"
+          <p class="u-mt-1-1rem"><button class="btn ghost"
             type="submit">Installer via Ollama</button></p>''')}
       </div>
     </div>"""
@@ -1715,7 +1709,7 @@ python -m imperium_os --cert data\\imperium-cert.pem --key data\\imperium-key.pe
          arbitrage — rien n'est écrasé en silence. Les documents
          confidentiels ne quittent jamais la machine via le Pont.</p>"""),
         ("Étape 7 — Vérifications finales",
-         f"""<ul style="margin-left:1.3rem;line-height:1.9">
+         f"""<ul class="u-ml-1-3rem u-lh-1-9">
          <li>Connexion avec votre compte EMPEREUR réussie.</li>
          <li>Page <a href="/system30">Diagnostic et machine</a> : aucun
          contrôle en échec non expliqué, version affichée
@@ -1735,8 +1729,8 @@ python -m imperium_os --cert data\\imperium-cert.pem --key data\\imperium-key.pe
          <code>data/</code>, intactes.</p>"""),
     ]
     cards = "".join(
-        f'<div class="card" style="margin-bottom:1.2rem">'
-        f'<h2>{esc(title)}</h2><div style="margin-top:.7rem">{body}</div></div>'
+        f'<div class="card u-mb-1-2rem">'
+        f'<h2>{esc(title)}</h2><div class="u-mt-0-7rem">{body}</div></div>'
         for title, body in steps)
 
     return f"""
@@ -1767,12 +1761,12 @@ def remote_page(user, csrf, data, notice="", error="") -> str:
 
     if pending:
         pending_html = "".join(f"""
-        <div class="card" style="margin-bottom:.9rem">
+        <div class="card u-mb-0-9rem">
           <p class="actions">{_badge(_g(a, "kind") or "action")}
             {_badge(_g(a, "status") or "en attente")}
             <span class="muted">{esc(_g(a, "created_at"))}</span></p>
-          <p style="margin-top:.5rem"><b>{esc(_g(a, "title", "Sans titre"))}</b></p>
-          <p style="margin-top:.7rem"><a class="btn ghost small"
+          <p class="u-mt-0-5rem"><b>{esc(_g(a, "title", "Sans titre"))}</b></p>
+          <p class="u-mt-0-7rem"><a class="btn ghost small"
             href="/actions">Valider dans les actions préparées</a></p>
         </div>""" for a in pending)
     else:
@@ -1780,10 +1774,10 @@ def remote_page(user, csrf, data, notice="", error="") -> str:
 
     if notifications:
         notif_html = "".join(f"""
-        <div class="card" style="margin-bottom:.9rem">
+        <div class="card u-mb-0-9rem">
           <p><b>{esc(_g(n, "title", "Notification"))}</b>
             <span class="muted">· {esc(_g(n, "created_at"))}</span></p>
-          <p style="margin-top:.4rem">{esc(_g(n, "body"))}</p>
+          <p class="u-mt-0-4rem">{esc(_g(n, "body"))}</p>
         </div>""" for n in notifications)
     else:
         notif_html = _empty("Aucune notification récente.")
@@ -1796,9 +1790,9 @@ def remote_page(user, csrf, data, notice="", error="") -> str:
         ["Fichier partagé", "Taille", "Déposé le (UTC)"], rows,
         "Aucun fichier partagé entre vos appareils pour le moment.")
 
-    url_html = (f'<p style="word-break:break-all;margin-top:.6rem">'
+    url_html = (f'<p class="u-wb-break-all u-mt-0-6rem">'
                 f'<a href="{esc(url)}">{esc(url)}</a></p>' if _safe_link(url)
-                else '<p class="muted" style="margin-top:.6rem">'
+                else '<p class="muted u-mt-0-6rem">'
                      'Adresse locale non déterminée.</p>')
 
     return f"""
@@ -1811,19 +1805,19 @@ def remote_page(user, csrf, data, notice="", error="") -> str:
     fonctionne que sur votre réseau local (même Wi-Fi que cette machine).
     Aucun accès depuis Internet n'est ouvert, et c'est très bien ainsi.</div>
     <div class="grid">
-      <div class="card" style="text-align:center">
+      <div class="card u-ta-center">
         <h3>Scannez avec votre téléphone</h3>
-        <div style="margin:1rem auto;max-width:240px">{qr_svg}</div>
+        <div class="u-m-1rem-auto u-maxw-240px">{qr_svg}</div>
         {url_html}
       </div>
       <div class="card">
         <h2>Presse-papiers partagé</h2>
-        {f'<pre class="doc" style="margin:.8rem 0">{esc(clipboard)}</pre>'
+        {f'<pre class="doc u-m-0-8rem-0">{esc(clipboard)}</pre>'
          if clipboard else '<p class="sub">Vide pour le moment.</p>'}
         {_post_form("/remote/clipboard", csrf, '''
           <label>Texte à partager entre appareils</label>
           <textarea name="text" rows="4"></textarea>
-          <p style="margin-top:1rem"><button class="btn" type="submit">
+          <p class="u-mt-1rem"><button class="btn" type="submit">
             Partager ce texte</button></p>''')}
       </div>
       <div class="card">
@@ -1831,7 +1825,7 @@ def remote_page(user, csrf, data, notice="", error="") -> str:
         {_post_form("/remote/file", csrf, '''
           <label>Fichier</label>
           <input name="file" type="file" required>
-          <p style="margin-top:1.1rem"><button class="btn" type="submit">
+          <p class="u-mt-1-1rem"><button class="btn" type="submit">
             Déposer le fichier</button></p>''', multipart=True)}
       </div>
     </div>
@@ -1984,7 +1978,7 @@ def throne_page(user, csrf, data, notice="", error="") -> str:
         {stats_cards}
       </div>
       <p class="muted" id="throne-mood"></p>
-      <p class="actions" style="margin-top:1.6rem">
+      <p class="actions u-mt-1-6rem">
         <button class="btn" type="button" id="throne-fullscreen">
           Plein écran cérémoniel</button>
         <button class="btn ghost" type="button" id="throne-ambiance">
@@ -1992,15 +1986,14 @@ def throne_page(user, csrf, data, notice="", error="") -> str:
         <button class="btn ghost" type="button" id="throne-wake">
           Activer le réveil vocal « 7874 »</button>
       </p>
-      <p class="muted" id="throne-wake-status" style="margin-top:1rem"></p>
-      <p class="muted" style="margin-top:1.4rem;max-width:62ch;
-         margin-left:auto;margin-right:auto;font-size:.9rem">
+      <p class="muted u-mt-1rem" id="throne-wake-status"></p>
+      <p class="muted u-mt-1-4rem u-maxw-62ch u-ml-auto u-mr-auto u-fs-0-9rem">
         Limites honnêtes : le réveil vocal n'écoute que lorsque cette page
         est ouverte et le micro autorisé par votre navigateur — ce n'est
         pas une écoute permanente en arrière-plan. L'ambiance sonore est
         générée localement (WebAudio), aucun fichier n'est chargé.
         L'ambiance visuelle suit l'heure et les alertes.</p>
-      <p style="margin-top:1.6rem"><a href="/dashboard">← Salle de contrôle</a></p>
+      <p class="u-mt-1-6rem"><a href="/dashboard">← Salle de contrôle</a></p>
     </section>
     <script>{_THRONE_JS}</script>"""
 
@@ -2104,14 +2097,14 @@ def security30_page(user, csrf, data, notice="", error="") -> str:
         siege_html = f"""
     <div class="alert err" role="alert"><b>ÉTAT DE SIÈGE ACTIF.</b> Les accès sont
     restreints au strict nécessaire jusqu'à votre levée expresse.</div>
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       {_post_form("/security30/siege/off", csrf,
                   '<button class="btn" type="submit">'
                   'Lever l’état de siège</button>')}
     </div>"""
     else:
         siege_html = f"""
-    <div class="card" style="margin-bottom:1.6rem">
+    <div class="card u-mb-1-6rem">
       <h2>Déclarer l'état de siège</h2>
       <p class="sub">Verrouillage d'urgence : sessions révoquées, accès
       restreints. Double validation écrite, code TOTP si vous l'avez
@@ -2123,7 +2116,7 @@ def security30_page(user, csrf, data, notice="", error="") -> str:
         <label>Code de double authentification (si activée)</label>
         <input name="totp_code" inputmode="numeric"
                autocomplete="one-time-code">
-        <p style="margin-top:1.2rem"><button class="btn danger"
+        <p class="u-mt-1-2rem"><button class="btn danger"
           type="submit">Déclarer l'état de siège</button></p>''')}
     </div>"""
 
@@ -2159,15 +2152,15 @@ def security30_page(user, csrf, data, notice="", error="") -> str:
         autocomplete="current-password">
       <label>Nom de la clé à enregistrer</label>
       <input id="webauthn-label" placeholder="Ex. iPhone de Sa Majesté">
-      <p class="actions" style="margin-top:1.1rem">
+      <p class="actions u-mt-1-1rem">
         <button class="btn" type="button" id="webauthn-register">
           Enregistrer une clé</button>
         <button class="btn ghost" type="button" id="webauthn-login">
           Tester la connexion par clé</button>
       </p>
-      <p class="muted" id="webauthn-status" style="margin-top:1rem"></p>
+      <p class="muted u-mt-1rem" id="webauthn-status"></p>
     </div>
-    <div style="margin-top:1.4rem">{credentials_html}</div>
+    <div class="u-mt-1-4rem">{credentials_html}</div>
     <script>{_WEBAUTHN_JS}</script>"""
 
 
@@ -2223,7 +2216,7 @@ def atelier_page(user, csrf, data, notice="", error="") -> str:
     if poster_svg:
         poster_html = f"""
     <h2 class="section">Affiche générée</h2>
-    <div class="card" style="text-align:center">{poster_svg}</div>"""
+    <div class="card u-ta-center">{poster_svg}</div>"""
 
     targets = [("fr", "Français"), ("en", "Anglais"), ("es", "Espagnol"),
                ("de", "Allemand"), ("it", "Italien"), ("pt", "Portugais")]
@@ -2235,7 +2228,7 @@ def atelier_page(user, csrf, data, notice="", error="") -> str:
            "affichées sans détour.",
            notice, error)}
     {result_html}{poster_html}
-    <div class="grid" style="margin-top:1.6rem">
+    <div class="grid u-mt-1-6rem">
       <div class="card">
         <h2>Vision — analyser une image</h2>
         <p class="sub">{esc(data.get("vision_note") or
@@ -2246,7 +2239,7 @@ def atelier_page(user, csrf, data, notice="", error="") -> str:
           <input name="image" type="file" accept="image/*" required>
           <label>Question sur l'image (optionnel)</label>
           <input name="question">
-          <p style="margin-top:1.1rem"><button class="btn" type="submit">
+          <p class="u-mt-1-1rem"><button class="btn" type="submit">
             Analyser l'image</button></p>''', multipart=True)}
       </div>
       <div class="card">
@@ -2257,7 +2250,7 @@ def atelier_page(user, csrf, data, notice="", error="") -> str:
         {_post_form("/atelier/poster", csrf, '''
           <label>Titre</label><input name="title" required>
           <label>Sous-titre</label><input name="subtitle">
-          <p style="margin-top:1.1rem"><button class="btn" type="submit">
+          <p class="u-mt-1-1rem"><button class="btn" type="submit">
             Générer l'affiche</button></p>''')}
       </div>
       <div class="card">
@@ -2269,7 +2262,7 @@ def atelier_page(user, csrf, data, notice="", error="") -> str:
           <textarea name="text" rows="5" required></textarea>
           <label>Langue cible</label>
           <select name="target">{_options(targets, "en")}</select>
-          <p style="margin-top:1.1rem"><button class="btn" type="submit">
+          <p class="u-mt-1-1rem"><button class="btn" type="submit">
             Traduire</button></p>''')}
       </div>
       <div class="card">
@@ -2283,9 +2276,9 @@ def atelier_page(user, csrf, data, notice="", error="") -> str:
           {_csrf(csrf)}
           <input type="hidden" name="data_url" id="signature-data">
           <canvas id="signature-canvas" width="640" height="220"
-            style="width:100%;background:#0a0c15;border:1px solid var(--line);border-radius:12px;touch-action:none"
+            class="u-w-100pct u-bg-0a0c15 u-b-1px-solid-var-line u-br-12px u-touch-none"
             aria-label="Zone de signature"></canvas>
-          <p class="actions" style="margin-top:1rem">
+          <p class="actions u-mt-1rem">
             <button class="btn" type="submit">Conserver la signature</button>
             <button class="btn ghost" type="button" id="signature-clear">
               Effacer</button>
@@ -2318,7 +2311,7 @@ def nova_page(user, csrf, data, notice="", error="") -> str:
             + (' <span class="badge on">modèle actif</span>'
                if m == str(data.get("model") or "") else "")
             + '</li>' for m in models)
-        models_html = (f'<ul style="margin-left:1.3rem;line-height:2">'
+        models_html = (f'<ul class="u-ml-1-3rem u-lh-2">'
                        f'{items}</ul>')
     else:
         models_html = _empty(
@@ -2353,17 +2346,17 @@ def nova_page(user, csrf, data, notice="", error="") -> str:
            notice, error)}
     <div class="grid">
       <div class="card"><h3>Liaison NOVA OS</h3>
-        <p style="margin-top:.7rem">{_badge(state)}</p>
-        <p class="sub" style="margin:.6rem 0 0">Adresse : {url_html}<br>
+        <p class="u-mt-0-7rem">{_badge(state)}</p>
+        <p class="sub u-m-0-6rem-0-0">Adresse : {url_html}<br>
           Modèle actif : {esc(data.get("model") or "—")}</p></div>
       <div class="card"><h3>Machine hôte</h3>
-        <p class="sub" style="margin-top:.7rem">
+        <p class="sub u-mt-0-7rem">
           Processeur : {esc(pc.get("cpu") or "—")}<br>
           Mémoire : {esc(pc.get("ram") or "—")}<br>
           Disque : {esc(pc.get("disk") or "—")}<br>
           Plateforme : {esc(pc.get("platform") or "—")}</p></div>
       <div class="card"><h3>Parler à 7874</h3>
-        <p class="sub" style="margin-top:.7rem">La conversation utilise
+        <p class="sub u-mt-0-7rem">La conversation utilise
         ce modèle local quand la liaison est établie.</p>
         <p><a class="btn" href="/chat">Ouvrir la conversation</a></p></div>
     </div>

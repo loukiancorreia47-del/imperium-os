@@ -31,6 +31,12 @@ Fonctionnalités :
    existantes, filtrée par permissions, confidentiel exclu sans
    ``archives.confidential``.
 
+V7.5 branchée ici : validation stricte des règles et marqueur
+anti-doublon hardening75, isolation par propriétaire, débits bornés
+(rapports manuels, recherche, règles manuelles), archive froide
+bornée, état d'ordonnanceur sans jeton, quotas/centre/disque alignés
+administrateurs, recherche déléguée à ``search75`` (curseur).
+
 Schéma : ``migrate_v10(conn)`` ci-dessous, additif et idempotent,
 tables ``v70_*`` uniquement. ATTENTION coordinateur : le schéma
 actuel est DÉJÀ en v9 (``db.SCHEMA_VERSION = 9``, V6.5) ; le nom
@@ -54,15 +60,19 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import zipfile
-from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from .db import iso, normalize_text, utcnow
-from .modules import CONFIDENTIAL_CATEGORY
+from .db import iso, utcnow
+from .hardening75 import (Hardening75Error, RateLimiter, csv_cell_safe75,
+                          read_cold_archive_safe, rule_marker75,
+                          rule_spec_is_sound, scheduler_status_public,
+                          validate_rule_spec_strict,
+                          write_restored_db_safe)
 from .scheduler import Scheduler, SchedulerError  # noqa: F401 (ré-export)
 
 # ------------------------------------------------------------ permissions
@@ -252,6 +262,20 @@ MAX_COLD_ROWS_PER_TABLE = 20000
 MAX_COLD_ZIP_BYTES = 64 * 1024 * 1024
 DEFAULT_GLOBAL_QUOTA = 2 * 1024 * 1024 * 1024
 DEFAULT_USER_QUOTA = 100 * 1024 * 1024
+# V7.5 : bornes des appels coûteux répétables (par compte, fenêtre
+# glissante en mémoire partagée par base) et rétention des rapports
+# manuels (les programmes ont leur propre rétention).
+MANUAL_REPORT_LIMIT = 10
+MANUAL_REPORT_WINDOW = 3600.0
+MANUAL_REPORT_RETENTION = 50
+SEARCH_LIMIT = 60
+SEARCH_WINDOW = 60.0
+MANUAL_RULES_LIMIT = 20
+MANUAL_RULES_WINDOW = 60.0
+# Actions de règle exigeant la permission métier correspondante :
+# un AGENT (lecture seule) ne crée ni tâche ni mission Gardien.
+RULE_ACTION_PERMISSIONS = {"tache": "tasks.manage",
+                           "mission_gardien": "guardians.queue.manage"}
 
 RULE_FIELDS = {
     "taches_ouvertes": "Tâches ouvertes",
@@ -372,6 +396,25 @@ class V70Service:
                            "s'il vous plaît.")
         if not cls._can(user, permission):
             raise V70Error("Votre rôle ne vous autorise pas cette action.")
+
+    def _limiter(self, name, limit, window):
+        # Partagé par base : recréer un V70Service ne remet pas les
+        # compteurs à zéro (même principe que l'ordonnanceur partagé).
+        store = getattr(self.db, "_v75_rate_limiters", None)
+        if store is None:
+            store = {}
+            try:
+                self.db._v75_rate_limiters = store
+            except Exception:
+                store = self.__dict__.setdefault("_limiters", {})
+        if name not in store:
+            store[name] = RateLimiter(limit=limit, window_seconds=window)
+        return store[name]
+
+    def _rate_check(self, name, limit, window, user, message):
+        if not self._limiter(name, limit, window).allow(
+                f"{name}:{user.id}"):
+            raise V70Error(message)
 
     def _rows(self, sql, params=()):
         try:
@@ -517,7 +560,9 @@ class V70Service:
         status["recent_runs"] = self._rows(
             "SELECT job_key, slot_key, status, started_at, finished_at,"
             " detail, error FROM v70_job_runs ORDER BY id DESC LIMIT 20")
-        return status
+        # V7.5 : owner_token/persisted ne quittent jamais le service,
+        # quel que soit le rôle (le jeton réclame les créneaux).
+        return scheduler_status_public(status)
 
     def run_scheduler_once(self, user, ip=""):
         """Exécution manuelle immédiate (mêmes créneaux idempotents)."""
@@ -532,75 +577,26 @@ class V70Service:
     @staticmethod
     def validate_rule_spec(spec, actions):
         """Valide conditions (groupes ET/OU) et actions. Aucun eval :
-        champs, opérateurs et actions sont des listes fermées."""
-        if not isinstance(spec, dict):
-            raise V70Error("Spécification de règle mal formée.")
-        total = [0]
+        champs, opérateurs et actions sont des listes fermées.
 
-        def clean_conditions(raw):
-            if not isinstance(raw, list) or not raw:
-                raise V70Error("Au moins une condition est requise.")
-            cleaned = []
-            for condition in raw:
-                if not isinstance(condition, dict):
-                    raise V70Error("Condition mal formée.")
-                field = _clean(condition.get("field"), 40)
-                op = _clean(condition.get("op"), 2)
-                if field not in RULE_FIELDS:
-                    raise V70Error(f"Champ de condition inconnu : {field}.")
-                if op not in RULE_OPS:
-                    raise V70Error(f"Opérateur inconnu : {op}.")
-                try:
-                    value = int(condition.get("value"))
-                except (TypeError, ValueError):
-                    raise V70Error("Valeur de condition : entier attendu.")
-                if not -1_000_000 <= value <= 1_000_000:
-                    raise V70Error("Valeur de condition hors bornes.")
-                if field == "heure" and not 0 <= value <= 23:
-                    raise V70Error("Heure de condition : 0 à 23.")
-                if field == "jour_semaine" and not 0 <= value <= 6:
-                    raise V70Error("Jour de semaine : 0 à 6.")
-                total[0] += 1
-                cleaned.append({"field": field, "op": op, "value": value,
-                                "negate": bool(condition.get("negate"))})
-            return cleaned
+        V7.5 : validation stricte hardening75 (aucun tronquage
+        silencieux, booléens stricts, actions dupliquées refusées,
+        listes bornées avant itération)."""
+        try:
+            return validate_rule_spec_strict(
+                spec, actions, RULE_FIELDS, RULE_OPS, RULE_ACTIONS)
+        except Hardening75Error as exc:
+            raise V70Error(str(exc)) from None
 
-        def clean_group(raw, depth):
-            if depth > 1:
-                raise V70Error("Groupes de conditions trop imbriqués.")
-            if not isinstance(raw, dict):
-                raise V70Error("Groupe de conditions mal formé.")
-            logic = _clean(raw.get("logic"), 3) or "all"
-            if logic not in ("all", "any"):
-                raise V70Error("Logique inconnue (all = ET, any = OU).")
-            group = {"logic": logic,
-                     "conditions": clean_conditions(
-                         raw.get("conditions") or [])}
-            subgroups = raw.get("groups") or []
-            if subgroups:
-                if not isinstance(subgroups, list) or len(subgroups) > 4:
-                    raise V70Error("Groupes de conditions hors bornes.")
-                group["groups"] = [clean_group(g, depth + 1)
-                                   for g in subgroups]
-            return group
-
-        clean_spec = clean_group(spec, 0)
-        if total[0] > MAX_CONDITIONS:
-            raise V70Error(
-                f"Trop de conditions (maximum {MAX_CONDITIONS}).")
-        if not isinstance(actions, list) \
-                or not 1 <= len(actions) <= MAX_ACTIONS:
-            raise V70Error(f"Une règle exige 1 à {MAX_ACTIONS} actions.")
-        clean_actions = []
+    @classmethod
+    def _check_rule_action_permissions(cls, user, actions):
         for action in actions:
-            if not isinstance(action, dict):
-                raise V70Error("Action mal formée.")
-            kind = _clean(action.get("kind"), 30)
-            if kind not in RULE_ACTIONS:
-                raise V70Error(f"Action inconnue : {kind}.")
-            clean_actions.append({"kind": kind,
-                                  "text": _clean(action.get("text"), 300)})
-        return clean_spec, clean_actions
+            permission = RULE_ACTION_PERMISSIONS.get(action.get("kind"))
+            if permission and not user.can(permission):
+                raise V70Error(
+                    "Votre rôle ne vous autorise pas l'action de règle "
+                    f"« {RULE_ACTIONS[action['kind']]} » "
+                    f"(permission {permission} requise).")
 
     @staticmethod
     def evaluate_spec(spec, metrics):
@@ -674,6 +670,7 @@ class V70Service:
         if not name:
             raise V70Error("Le nom de la règle est obligatoire.")
         clean_spec, clean_actions = self.validate_rule_spec(spec, actions)
+        self._check_rule_action_permissions(user, clean_actions)
         if self._count("SELECT COUNT(*) FROM v70_rules WHERE owner_id = ?",
                        (user.id,)) >= MAX_RULES_PER_USER:
             raise V70Error("Nombre maximal de règles atteint "
@@ -735,6 +732,9 @@ class V70Service:
                       rule["name"], ip)
 
     def _apply_rule_action(self, user, action, rule_name, ip=""):
+        # Revérifié à l'exécution : une règle créée avant un
+        # changement de rôle (ou insérée en base) ne contourne rien.
+        self._check_rule_action_permissions(user, [action])
         text = action["text"] or f"Règle « {rule_name} » déclenchée."
         now = iso(utcnow())
         kind = action["kind"]
@@ -765,7 +765,8 @@ class V70Service:
                 " details) VALUES (?, 'regle-v70', ?, ?)",
                 (now, text[:500], rule_name))
         elif kind == "rapport":
-            self.generate_report(user, "synthese", "texte", ip=ip)
+            self.generate_report(user, "synthese", "texte", ip=ip,
+                                 manual=False)
         elif kind == "mission_gardien":
             if not self._table_exists("v55_guardian_queue"):
                 raise V70Error("File des Gardiens indisponible.")
@@ -778,17 +779,27 @@ class V70Service:
                  user.username, now, now))
         return kind
 
-    def run_rules(self, user, ip="", now=None, depth=0):
+    def run_rules(self, user, ip="", now=None, depth=0, manual=True):
         """Évalue vos règles actives. Anti-boucle : profondeur > 0
         refusée (une action ne redéclenche jamais les règles),
         refroidissement et plafond quotidien par règle, marqueur
-        anti-doublon (règle + jour + métriques pertinentes). Chaque
-        évaluation est journalisée dans ``v70_rule_runs``."""
+        anti-doublon V7.5 (métriques volatiles exclues : une action
+        ne peut plus changer son propre marqueur). Une règle au spec
+        corrompu est journalisée et sautée, sans bloquer les autres
+        règles ni les autres propriétaires. Chaque évaluation est
+        journalisée dans ``v70_rule_runs``. ``manual=False`` est
+        réservé au job d'ordonnanceur (pas de limite de débit)."""
         self._require(user, "rules.advanced.use")
         if depth > 0:
             raise V70Error(
                 "Anti-boucle : les règles ne se redéclenchent pas "
                 "depuis leurs propres actions.")
+        if manual:
+            self._rate_check(
+                "regles-manuelles", MANUAL_RULES_LIMIT,
+                MANUAL_RULES_WINDOW, user,
+                "Évaluations manuelles trop fréquentes : patientez "
+                "une minute, s'il vous plaît.")
         moment = now or utcnow()
         metrics = self.rule_metrics(user, moment)
         today = moment.date().isoformat()
@@ -796,9 +807,12 @@ class V70Service:
         for rule in self.list_rules(user):
             if not rule["enabled"]:
                 continue
-            matched = bool(rule["spec"].get("conditions")) and \
-                self.evaluate_spec(rule["spec"], metrics)
-            result_text = ""
+            sound = rule_spec_is_sound(
+                rule["spec"], rule["actions"], RULE_FIELDS, RULE_OPS,
+                RULE_ACTIONS)
+            matched = sound and self.evaluate_spec(
+                rule["spec"], metrics)
+            result_text = "" if sound else "spec-invalide"
             if matched:
                 fired_today = self._count(
                     "SELECT COUNT(*) FROM v70_rule_runs WHERE rule_id = ?"
@@ -826,9 +840,7 @@ class V70Service:
                             relevant[cond["field"]] = metrics.get(
                                 cond["field"], 0)
                         stack += group.get("groups", [])
-                    marker = hashlib.sha256(json.dumps(
-                        [rule["id"], today, relevant],
-                        sort_keys=True).encode()).hexdigest()
+                    marker = rule_marker75(rule["id"], today, relevant)
                     try:
                         with self.db.transaction():
                             self.db.execute(
@@ -857,6 +869,10 @@ class V70Service:
                         continue
                     except sqlite3.IntegrityError:
                         result_text = "deja-declenche"
+                    except V70Error:
+                        # Action refusée (permission, file absente…) :
+                        # transaction annulée, autres règles intactes.
+                        result_text = "action-refusee"
             # Journalisation des évaluations sans action (bornée par
             # un marqueur unique règle+minute+résultat).
             marker = hashlib.sha256(json.dumps(
@@ -883,10 +899,17 @@ class V70Service:
                           f"{len(produced)} déclenchement(s)", ip)
         return produced
 
-    def run_rules_for_all_owners(self, ip=""):
-        """Job de fond : règles de chaque propriétaire actif (borné)."""
+    def run_rules_for_all_owners(self, ip="", actor=None):
+        """Job de fond : règles de chaque propriétaire actif (borné).
+
+        Isolation par propriétaire : l'échec d'un compte (spec
+        corrompu, action refusée) est journalisé et n'empêche pas
+        les autres. Si un acteur humain est fourni, il doit avoir
+        ``scheduler.manage`` (défense en profondeur)."""
+        if actor is not None:
+            self._require(actor, "scheduler.manage")
         from .identity import _to_user
-        fired = 0
+        fired, errors = 0, []
         owner_ids = [r["owner_id"] for r in self._rows(
             "SELECT DISTINCT owner_id FROM v70_rules WHERE enabled = 1"
             " LIMIT 50")]
@@ -896,7 +919,14 @@ class V70Service:
                 (owner_id,))
             if row is None:
                 continue
-            fired += len(self.run_rules(_to_user(row), ip=ip))
+            owner = _to_user(row)
+            try:
+                fired += len(self.run_rules(owner, ip=ip, manual=False))
+            except Exception as exc:  # isolation par propriétaire
+                errors.append(f"{owner.username}: {exc}")
+        if errors:
+            self.db.audit("v70.regles.erreurs", None, "ordonnanceur",
+                          "; ".join(errors)[:500], ip)
         return fired
 
     def rule_runs(self, user, limit=30):
@@ -950,9 +980,11 @@ class V70Service:
             usage = self.disk_usage(user)
             lines = [f"{entry['label']} : {_human_bytes(entry['bytes'])}"
                      for entry in usage["entries"]]
-            lines.append(
-                f"Disque hôte libre : {_human_bytes(usage['host_free'])}"
-                f" / {_human_bytes(usage['host_total'])}")
+            if usage.get("host_total"):
+                lines.append(
+                    f"Disque hôte libre : "
+                    f"{_human_bytes(usage['host_free'])}"
+                    f" / {_human_bytes(usage['host_total'])}")
             for quota in usage["quotas"]:
                 lines.append(
                     f"Quota {quota['scope']} : "
@@ -1024,10 +1056,31 @@ class V70Service:
              period_key, iso(utcnow())))
         return archive_id
 
-    def generate_report(self, user, kind="synthese", fmt="texte", ip=""):
-        """Génère et archive immédiatement un rapport (manuel)."""
+    def generate_report(self, user, kind="synthese", fmt="texte", ip="",
+                        manual=True):
+        """Génère et archive immédiatement un rapport.
+
+        Manuel : débit borné par compte (V7.5) ; rétention des
+        archives manuelles bornée dans tous les cas (une règle
+        « rapport » ne gonfle pas la base sans limite)."""
         self._require(user, "reports.scheduled.use")
+        if kind not in REPORT_KINDS:
+            raise V70Error("Type de rapport inconnu.")
+        if fmt not in ("texte", "pdf"):
+            raise V70Error("Format de rapport inconnu (texte ou pdf).")
+        if manual:
+            self._rate_check(
+                "rapports-manuels", MANUAL_REPORT_LIMIT,
+                MANUAL_REPORT_WINDOW, user,
+                "Générations manuelles trop fréquentes : patientez "
+                "avant de générer un nouveau rapport, s'il vous plaît.")
         archive_id = self._archive_report(user, kind, fmt)
+        self.db.execute(
+            "DELETE FROM v70_report_archives WHERE owner_id = ?"
+            " AND schedule_id IS NULL AND id NOT IN"
+            " (SELECT id FROM v70_report_archives WHERE owner_id = ?"
+            "  AND schedule_id IS NULL ORDER BY id DESC LIMIT ?)",
+            (user.id, user.id, MANUAL_REPORT_RETENTION))
         self.db.audit("v70.rapport.genere", user.id, user.username,
                       f"{kind}/{fmt} archive #{archive_id}", ip)
         return self.get_report_archive(user, archive_id, with_content=False)
@@ -1140,7 +1193,11 @@ class V70Service:
         doublon ; l'échéance avance toujours à la période suivante,
         même en cas de rattrapage (une seule génération par appel et
         par programme, jamais une rafale). Rétention appliquée.
+        V7.5 : l'acteur est contrôlé ici aussi (``scheduler.manage``),
+        pas seulement par la route — un AGENT ne génère pas les
+        rapports des autres propriétaires.
         """
+        self._require(actor, "scheduler.manage")
         from .identity import _to_user
         day = _today(today)
         created, skipped = [], 0
@@ -1241,10 +1298,12 @@ class V70Service:
                     " WHERE enabled = 1"),
                 "total": self._count(
                     "SELECT COUNT(*) FROM v65_recurrence_rules"),
+                # Titres d'autrui : réservés aux administrateurs,
+                # comme automatisations V5 et webhooks ci-dessus.
                 "items": self._rows(
                     "SELECT id, title, target_kind, frequency, enabled,"
                     " last_generated FROM v65_recurrence_rules"
-                    " ORDER BY id DESC LIMIT 20"),
+                    " ORDER BY id DESC LIMIT 20") if admin else [],
             },
             "webhooks": {
                 "active": self._count(
@@ -1269,7 +1328,8 @@ class V70Service:
                 "items": self._rows(
                     "SELECT id, guardian, title, priority, status,"
                     " scheduled_for, attempts, created_at"
-                    " FROM v55_guardian_queue ORDER BY id DESC LIMIT 20"),
+                    " FROM v55_guardian_queue ORDER BY id DESC LIMIT 20")
+                if admin else [],
             },
             "report_schedules": {
                 "total": len(schedules),
@@ -1359,10 +1419,9 @@ class V70Service:
                 cells = []
                 for key in ("id", "created_at", "actor_username",
                             "event", "details", "ip"):
-                    cell = str(row.get(key, ""))
-                    if cell[:1] in ("=", "+", "-", "@", "\t", "\r"):
-                        cell = "'" + cell  # anti-injection de formule
-                    cells.append(cell)
+                    # Anti-injection de formule, espaces de tête
+                    # compris (V7.5).
+                    cells.append(csv_cell_safe75(row.get(key, "")))
                 writer.writerow(cells)
             content = buffer.getvalue().encode("utf-8-sig")
             filename = f"historique-{username}.csv"
@@ -1389,12 +1448,18 @@ class V70Service:
 
     def set_quota(self, user, scope, limit_bytes, warn_percent=80, ip=""):
         self._require(user, "quotas.manage")
-        scope = _clean(scope, 40)
-        if scope != "global" and not (
-                scope.startswith("user:")
-                and scope[5:].isdigit()):
+        # Portée ASCII stricte, sans tronquage ni normalisation :
+        # « user:١٢٣ » (chiffres non ASCII, isdigit() vrai) ou un
+        # scope espacé sont refusés, et le compte doit exister.
+        if not isinstance(scope, str) or not re.fullmatch(
+                r"global|user:[0-9]{1,10}", scope):
             raise V70Error("Portée de quota inconnue "
                            "(global ou user:<id>).")
+        if scope.startswith("user:"):
+            target_id = int(scope[5:])
+            if target_id < 1 or not self._rows(
+                    "SELECT id FROM users WHERE id = ?", (target_id,)):
+                raise V70Error("Portée de quota : compte introuvable.")
         try:
             limit = int(limit_bytes)
         except (TypeError, ValueError):
@@ -1437,13 +1502,20 @@ class V70Service:
             " WHERE owner_id = ?", (user.id,))
         reports_all = self._count(
             "SELECT COALESCE(SUM(size),0) FROM v70_report_archives")
-        try:
-            host = shutil.disk_usage(
-                str(Path(self.db.path).parent)
-                if str(self.db.path) != ":memory:" else ".")
-            host_total, host_free = host.total, host.free
-        except OSError:
-            host_total = host_free = 0
+        # V7.5 : mesures globales (tous comptes, disque hôte, quota
+        # global) réservées aux administrateurs ; un AGENT ne voit
+        # que ses propres postes et son quota.
+        admin = user.role in ("EMPEREUR", "ADMINISTRATEUR") \
+            or self._can(user, "quotas.manage")
+        host_total = host_free = None
+        if admin:
+            try:
+                host = shutil.disk_usage(
+                    str(Path(self.db.path).parent)
+                    if str(self.db.path) != ":memory:" else ".")
+                host_total, host_free = host.total, host.free
+            except OSError:
+                host_total = host_free = 0
 
         def quota_view(scope, used):
             config = self._quota_config(scope)
@@ -1457,35 +1529,47 @@ class V70Service:
                     "warn_percent": int(config["warn_percent"]),
                     "level": level}
 
-        return {
-            "entries": [
-                {"key": "base", "label": "Base SQLite", "bytes": db_bytes},
+        entries = [
+            {"key": "fichiers", "label": "Vos fichiers déposés",
+             "bytes": files_mine},
+            {"key": "rapports", "label": "Vos rapports archivés",
+             "bytes": reports_mine},
+        ]
+        quotas = [quota_view(f"user:{user.id}",
+                             files_mine + reports_mine)]
+        if admin:
+            entries = [
+                {"key": "base", "label": "Base SQLite",
+                 "bytes": db_bytes},
                 {"key": "wal", "label": "Journaux WAL/SHM",
                  "bytes": wal_bytes},
-                {"key": "fichiers", "label": "Vos fichiers déposés",
-                 "bytes": files_mine},
+            ] + entries + [
                 {"key": "fichiers_tous",
                  "label": "Fichiers déposés (tous comptes)",
                  "bytes": files_all},
-                {"key": "rapports", "label": "Vos rapports archivés",
-                 "bytes": reports_mine},
                 {"key": "rapports_tous",
                  "label": "Rapports archivés (tous comptes)",
                  "bytes": reports_all},
-            ],
+            ]
+            quotas.insert(0, quota_view(
+                "global", db_bytes + wal_bytes + reports_all))
+        return {
+            "entries": entries,
+            "admin": admin,
             "host_total": host_total, "host_free": host_free,
             "host_used_percent": round(
                 100 * (host_total - host_free) / host_total, 1)
-            if host_total else 0.0,
-            "quotas": [
-                quota_view("global", db_bytes + wal_bytes + reports_all),
-                quota_view(f"user:{user.id}", files_mine + reports_mine),
-            ],
+            if host_total else None,
+            "quotas": quotas,
         }
 
     def check_quotas(self, actor, ip=""):
-        """Émet au plus une alerte par portée, niveau et jour."""
-        self._require(actor, "quotas.view")
+        """Émet au plus une alerte par portée, niveau et jour.
+
+        V7.5 : exige ``quotas.manage`` (un AGENT ne consomme plus
+        l'alerte du jour) et notifie tous les EMPEREUR /
+        ADMINISTRATEUR actifs, pas seulement l'acteur."""
+        self._require(actor, "quotas.manage")
         usage = self.disk_usage(actor)
         today = _today().isoformat()
         emitted = []
@@ -1502,13 +1586,18 @@ class V70Service:
                         " detail, created_at) VALUES (?, ?, ?, ?, ?)",
                         (quota["scope"], today, quota["level"], detail,
                          iso(utcnow())))
-                    self.db.execute(
-                        "INSERT INTO notifications(user_id, kind, title,"
-                        " body, link, created_at) VALUES (?, 'quota-v70',"
-                        " ?, ?, '/v70/quotas', ?)",
-                        (actor.id,
-                         f"Quota disque : niveau {quota['level']}",
-                         detail, iso(utcnow())))
+                    recipients = [r["id"] for r in self._rows(
+                        "SELECT id FROM users WHERE is_active = 1"
+                        " AND role IN ('EMPEREUR', 'ADMINISTRATEUR')"
+                        " ORDER BY id LIMIT 50")] or [actor.id]
+                    for recipient_id in recipients:
+                        self.db.execute(
+                            "INSERT INTO notifications(user_id, kind,"
+                            " title, body, link, created_at) VALUES"
+                            " (?, 'quota-v70', ?, ?, '/v70/quotas', ?)",
+                            (recipient_id,
+                             f"Quota disque : niveau {quota['level']}",
+                             detail, iso(utcnow())))
             except sqlite3.IntegrityError:
                 continue  # déjà alerté aujourd'hui à ce niveau
             emitted.append({"scope": quota["scope"],
@@ -1585,49 +1674,15 @@ class V70Service:
     @staticmethod
     def _read_cold_archive(data):
         """Vérifie structure, chemins et empreintes. Retourne
-        (manifeste, {table: payload}). Aucune écriture."""
-        if not isinstance(data, (bytes, bytearray)) or not data:
-            raise V70Error("Archive froide vide ou illisible.")
-        if len(data) > MAX_COLD_ZIP_BYTES:
-            raise V70Error("Archive froide trop volumineuse.")
+        (manifeste, {table: payload}). Aucune écriture.
+
+        V7.5 : lecteur borné hardening75 (décompressé par entrée /
+        total / ratio, doublons et liens refusés, payloads validés
+        avant toute écriture)."""
         try:
-            archive = zipfile.ZipFile(io.BytesIO(bytes(data)))
-        except zipfile.BadZipFile:
-            raise V70Error("Archive froide illisible (ZIP invalide).")
-        names = archive.namelist()
-        for name in names:
-            parts = Path(name).parts
-            if name.startswith(("/", "\\")) or ".." in parts \
-                    or "\\" in name:
-                raise V70Error(f"Chemin dangereux dans l'archive : {name}")
-        if "manifest.json" not in names:
-            raise V70Error("Manifeste absent de l'archive froide.")
-        try:
-            manifest = json.loads(archive.read("manifest.json"))
-        except (ValueError, KeyError, zipfile.BadZipFile):
-            raise V70Error("Manifeste illisible.")
-        if manifest.get("format") != "imperium-os-archive-froide-v1":
-            raise V70Error("Format d'archive froide inconnu.")
-        payloads = {}
-        for table, info in (manifest.get("tables") or {}).items():
-            if table not in COLD_TABLES:
-                raise V70Error(f"Table non autorisée : {table}")
-            entry = info.get("entry", "")
-            if entry not in names:
-                raise V70Error(f"Entrée manquante : {entry}")
-            raw = archive.read(entry)
-            if hashlib.sha256(raw).hexdigest() != info.get("sha256"):
-                raise V70Error(
-                    f"Empreinte SHA-256 invalide pour {table} : "
-                    "archive altérée, restauration refusée.")
-            try:
-                payload = json.loads(raw)
-            except ValueError:
-                raise V70Error(f"Contenu illisible pour {table}.")
-            if len(payload.get("rows", [])) != info.get("rows"):
-                raise V70Error(f"Nombre de lignes incohérent : {table}")
-            payloads[table] = payload
-        return manifest, payloads
+            return read_cold_archive_safe(data, COLD_TABLES)
+        except Hardening75Error as exc:
+            raise V70Error(str(exc)) from None
 
     def verify_cold_archive(self, user, data, ip=""):
         self._require(user, "coldarchive.manage")
@@ -1648,54 +1703,16 @@ class V70Service:
     def restore_cold_archive(self, user, data, target_dir, ip=""):
         """Restaure dans une base SQLite SÉPARÉE sous ``target_dir``
         (jamais par-dessus la base vivante), puis vérifie intégrité
-        et comptes ligne à ligne contre le manifeste."""
+        et comptes ligne à ligne contre le manifeste.
+
+        V7.5 : écriture hardening75 — 0600, aucun écrasement,
+        fichier partiel supprimé en cas d'échec, erreurs propres."""
         self._require(user, "coldarchive.manage")
         manifest, payloads = self._read_cold_archive(data)
-        target = Path(target_dir)
-        target.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        restored = target / f"imperium-restaure-{stamp}.db"
-        if restored.exists():
-            raise V70Error("Le fichier de restauration existe déjà : "
-                           "refus d'écraser.")
-        conn = sqlite3.connect(str(restored))
         try:
-            for table, payload in payloads.items():
-                columns = [c for c in payload.get("columns", [])
-                           if c.replace("_", "").isalnum()]
-                if not columns:
-                    continue
-                definitions = ", ".join(f'"{c}"' for c in columns)
-                conn.execute(
-                    f'CREATE TABLE "{table}" ({definitions})')
-                placeholders = ", ".join("?" for _ in columns)
-                rows = []
-                for row in payload["rows"]:
-                    values = []
-                    for column in columns:
-                        value = row.get(column)
-                        if isinstance(value, dict) \
-                                and "__blob_b64__" in value:
-                            value = base64.b64decode(
-                                value["__blob_b64__"])
-                        values.append(value)
-                    rows.append(tuple(values))
-                conn.executemany(
-                    f'INSERT INTO "{table}" VALUES ({placeholders})', rows)
-            conn.commit()
-            integrity = conn.execute(
-                "PRAGMA integrity_check").fetchone()[0]
-            counts = {table: conn.execute(
-                f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-                for table in payloads}
-        finally:
-            conn.close()
-        expected = {t: len(p["rows"]) for t, p in payloads.items()}
-        if integrity != "ok" or counts != expected:
-            restored.unlink(missing_ok=True)
-            raise V70Error(
-                "Restauration non conforme au manifeste : fichier "
-                "supprimé, base vivante intacte.")
+            path, counts = write_restored_db_safe(payloads, target_dir)
+        except Hardening75Error as exc:
+            raise V70Error(str(exc)) from None
         digest = hashlib.sha256(bytes(data)).hexdigest()
         self.db.execute(
             "UPDATE v70_cold_archives SET status = 'restauree',"
@@ -1703,10 +1720,10 @@ class V70Service:
             (iso(utcnow()), digest))
         self.db.audit("v70.archive_froide.restauree", user.id,
                       user.username,
-                      f"{restored.name} : {sum(counts.values())} lignes "
+                      f"{Path(path).name} : {sum(counts.values())} lignes "
                       "vérifiées", ip)
-        return {"path": str(restored), "counts": counts,
-                "integrity": integrity, "manifest": manifest}
+        return {"path": path, "counts": counts,
+                "integrity": "ok", "manifest": manifest}
 
     def list_cold_archives(self, user, limit=20):
         self._require(user, "coldarchive.manage")
@@ -1718,111 +1735,25 @@ class V70Service:
 
     # --------------------------- 7. recherche fédérée à facettes
     def federated_search(self, user, query="", types=None, status="",
-                         date_from="", date_to="", limit=50):
-        """Recherche accent-insensible sur les sources existantes.
+                         date_from="", date_to="", limit=50,
+                         cursor=None):
+        """Recherche fédérée V7.5 (délégation à ``search75``).
 
-        Facettes (type, statut, mois) calculées sur l'ensemble
-        correspondant à la requête, avant filtres de facette.
-        Permissions par source ; catégorie confidentielle exclue sans
-        ``archives.confidential`` ; documents riches et rapports
-        limités au propriétaire (ou partagés pour les documents).
-        """
+        Visibilité/confidentialité filtrées en SQL, facettes exactes,
+        pagination par curseur stable (``next_cursor``), corps scanné
+        borné, délai dur. ``Search75Error`` (affichable) remonte telle
+        quelle ; débit borné par compte avant tout scan."""
         self._require(user, "search.faceted.view")
-        needle = normalize_text(_clean(query, 300))
-        sources = []
-        if self._can(user, "tasks.view"):
-            sources.append(("tache", "Tâche", "/tasks",
-                            "SELECT id, title, status, due_at AS day,"
-                            " notes AS body, updated_at AS stamp FROM tasks"
-                            " WHERE deleted_at IS NULL", ()))
-        if self._can(user, "goals.view"):
-            sources.append(("objectif", "Objectif", "/goals",
-                            "SELECT id, title, status, target_date AS day,"
-                            " description AS body, updated_at AS stamp"
-                            " FROM goals", ()))
-        if self._can(user, "decisions.view"):
-            sources.append(("decision", "Décision", "/decisions",
-                            "SELECT id, title, status,"
-                            " decision_date AS day, body,"
-                            " updated_at AS stamp FROM decisions"
-                            " WHERE deleted_at IS NULL", ()))
-        if self._can(user, "archives.view"):
-            clause, params = "", ()
-            if not user.can("archives.confidential"):
-                clause, params = " AND category != ?", \
-                    (CONFIDENTIAL_CATEGORY,)
-            sources.append(("document", "Archive", "/archives",
-                            "SELECT id, title, status,"
-                            " substr(updated_at,1,10) AS day, content"
-                            " AS body, updated_at AS stamp FROM documents"
-                            " WHERE deleted_at IS NULL" + clause, params))
-        if self._can(user, "notes.view"):
-            sources.append(("note", "Note", "/notes",
-                            "SELECT id, title, category AS status,"
-                            " substr(updated_at,1,10) AS day, body,"
-                            " updated_at AS stamp FROM notes"
-                            " WHERE deleted_at IS NULL", ()))
-        if self._can(user, "calendar.view"):
-            sources.append(("evenement", "Événement", "/calendar",
-                            "SELECT id, title, kind AS status,"
-                            " substr(starts_at,1,10) AS day, notes AS body,"
-                            " starts_at AS stamp FROM calendar_events", ()))
-        if self._can(user, "maintenance.view"):
-            sources.append(("equipement", "Équipement", "/maintenance",
-                            "SELECT id, name AS title, status,"
-                            " next_service AS day, notes AS body,"
-                            " updated_at AS stamp FROM equipment", ()))
-        if self._can(user, "richdocs.use") \
-                and self._table_exists("v55_rich_documents"):
-            sources.append(("document_riche", "Document riche",
-                            "/v55/documents",
-                            "SELECT id, title, visibility AS status,"
-                            " substr(updated_at,1,10) AS day, body_md"
-                            " AS body, updated_at AS stamp"
-                            " FROM v55_rich_documents WHERE owner_id = ?"
-                            " OR visibility = 'partagé'", (user.id,)))
-        if self._can(user, "reports.scheduled.use"):
-            sources.append(("rapport", "Rapport archivé", "/v70/rapports",
-                            "SELECT id, title, format AS status,"
-                            " substr(created_at,1,10) AS day, filename"
-                            " AS body, created_at AS stamp"
-                            " FROM v70_report_archives WHERE owner_id = ?",
-                            (user.id,)))
-
-        matched = []
-        for kind, label, link, sql, params in sources:
-            for row in self._rows(
-                    sql + " ORDER BY stamp DESC LIMIT ?",
-                    params + (MAX_SEARCH_PER_SOURCE,)):
-                haystack = normalize_text(
-                    f"{row['title']} {row['body'] or ''}")
-                if needle and needle not in haystack:
-                    continue
-                day = _clean(row["day"], 10)
-                matched.append({
-                    "type": kind, "type_label": label, "id": row["id"],
-                    "title": row["title"], "status": row["status"] or "",
-                    "date": day, "stamp": row["stamp"] or "",
-                    "excerpt": _clean(row["body"], 180), "link": link})
-        facets = {
-            "types": dict(Counter(m["type"] for m in matched)),
-            "statuses": dict(Counter(m["status"] for m in matched
-                                     if m["status"])),
-            "months": dict(Counter(m["date"][:7] for m in matched
-                                   if len(m["date"]) >= 7)),
-        }
-        wanted_types = {t for t in (types or []) if t}
-        start, end = _clean(date_from, 10), _clean(date_to, 10)
-        filtered = [m for m in matched
-                    if (not wanted_types or m["type"] in wanted_types)
-                    and (not status or m["status"] == status)
-                    and (not start or m["date"] >= start)
-                    and (not end or m["date"] <= end)]
-        filtered.sort(key=lambda m: (m["stamp"], m["id"]), reverse=True)
-        limit = _bounded_int(limit, 50, 1, MAX_SEARCH_RESULTS)
-        return {"query": _clean(query, 300), "total_matched": len(matched),
-                "total": len(filtered), "facets": facets,
-                "results": filtered[:limit]}
+        self._rate_check(
+            "recherche-federee", SEARCH_LIMIT, SEARCH_WINDOW, user,
+            "Recherches trop fréquentes : patientez une minute, "
+            "s'il vous plaît.")
+        # Import paresseux : search75 importe PERMISSIONS_V7 d'ici.
+        from .search75 import federated_search75
+        return federated_search75(
+            self.db, user, query, types=types, status=status,
+            date_from=date_from, date_to=date_to, limit=limit,
+            cursor=cursor)
 
 
 def build_scheduler(db, tick_seconds=30.0):

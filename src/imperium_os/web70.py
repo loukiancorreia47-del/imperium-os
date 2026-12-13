@@ -37,6 +37,7 @@ from urllib.parse import quote
 
 from . import views70
 from .empire70 import PERMISSIONS_V7, V70Error, V70Service
+from .search75 import Search75Error
 
 NAV_ITEMS = (
     ("/v70", "control", "Centre V7", "v70.view"),
@@ -59,12 +60,13 @@ _GET_PERMISSION = {
     "/v70/rapports": "reports.scheduled.use",
     "/v70/automatisations": "automation.center.view",
     "/v70/historique": "history.view",
-    "/v70/historique.csv": "history.export",
-    "/v70/historique.json": "history.export",
+    # Export d'historique : POST uniquement (V7.5, CSRF + pas d'URL
+    # rejouable/partageable pour un téléchargement sensible).
     "/v70/quotas": "quotas.view",
     "/v70/recherche": "search.faceted.view",
 }
 _POST_PERMISSION = {
+    "/v70/historique/export": "history.export",
     "/v70/ordonnanceur/executer": "scheduler.manage",
     "/v70/regles": "rules.advanced.manage",
     "/v70/regles/basculer": "rules.advanced.manage",
@@ -157,16 +159,6 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
                 else "text/plain; charset=utf-8"
             return _send_download(handler, archive["content"],
                                   content_type, archive["filename"])
-        if path in ("/v70/historique.csv", "/v70/historique.json"):
-            export = service.export_history(
-                user, query.get("cible") or None,
-                "csv" if path.endswith(".csv") else "json",
-                event=query.get("evenement", ""),
-                date_from=query.get("depuis", ""),
-                date_to=query.get("jusqua", ""), ip=ip)
-            return _send_download(handler, export["content"],
-                                  export["content_type"],
-                                  export["filename"])
         if path == "/v70":
             body = views70.hub_page(user, csrf, service.hub_summary(user),
                                     notice, error)
@@ -212,14 +204,20 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
                        "status": str(query.get("statut", ""))[:80],
                        "date_from": str(query.get("depuis", ""))[:10],
                        "date_to": str(query.get("jusqua", ""))[:10]}
-            result = service.federated_search(
-                user, filters["q"],
-                types=[filters["type"]] if filters["type"] else None,
-                status=filters["status"],
-                date_from=filters["date_from"],
-                date_to=filters["date_to"])
-            body = views70.search_page(user, csrf, result, filters,
-                                       notice, error)
+            try:
+                result = service.federated_search(
+                    user, filters["q"],
+                    types=[filters["type"]] if filters["type"] else None,
+                    status=filters["status"],
+                    date_from=filters["date_from"],
+                    date_to=filters["date_to"],
+                    cursor=str(query.get("curseur", ""))[:8192] or None)
+            except Search75Error as exc:
+                body = views70.search_page(user, csrf, None, filters,
+                                           notice, str(exc))
+            else:
+                body = views70.search_page(user, csrf, result, filters,
+                                           notice, error)
         else:  # pragma: no cover
             return False
     except V70Error as exc:
@@ -262,7 +260,8 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
     form = form or {}
     files = files or {}
     ip = getattr(handler, "ip", "")
-    back = {"/v70/ordonnanceur/executer": "/v70/ordonnanceur",
+    back = {"/v70/historique/export": "/v70/historique",
+            "/v70/ordonnanceur/executer": "/v70/ordonnanceur",
             "/v70/quotas": "/v70/quotas",
             "/v70/quotas/verifier": "/v70/quotas",
             "/v70/archives-froides": "/v70/quotas",
@@ -270,6 +269,18 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
                 path, "/v70/regles" if path.startswith("/v70/regles")
                 else "/v70/rapports")
     try:
+        if path == "/v70/historique/export":
+            fmt = str(form.get("format", "csv"))
+            if fmt not in ("csv", "json"):
+                raise V70Error("Format d'export inconnu (csv ou json).")
+            export = service.export_history(
+                user, form.get("cible") or None, fmt,
+                event=form.get("evenement", ""),
+                date_from=form.get("depuis", ""),
+                date_to=form.get("jusqua", ""), ip=ip)
+            return _send_download(handler, export["content"],
+                                  export["content_type"],
+                                  export["filename"])
         if path == "/v70/ordonnanceur/executer":
             results = service.run_scheduler_once(user, ip)
             done = sum(1 for r in results if r["status"] == "termine")

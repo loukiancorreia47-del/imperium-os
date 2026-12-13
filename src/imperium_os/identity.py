@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from .db import Database, iso, utcnow
+from .empire75 import PERMISSIONS_V75
 from .hardening60 import ConcurrencyGate, Hardening60Error
 from .security_audit import maybe_detect_anomalies
 from .security import (hash_password, hash_recovery_code, hash_token,
@@ -70,6 +71,22 @@ PERMISSIONS: dict[str, frozenset[str]] = {
         "recurrence.manage", "scheduler.manage", "quotas.manage",
     }),
     "AGENT": frozenset(_READ_MODULES | {"dashboard.view"}),
+}
+
+# V7.5 (domaine B) : fusion de empire75.PERMISSIONS_V75, source unique
+# de vérité pour les permissions /v75/*. Répartition : permissions
+# d'usage (v75.view, notifications.center.use, docversions.*,
+# templates.use, signatures.view/sign, delegations.view,
+# changelog.view, usage.view) pour les trois rôles ; gestion
+# (templates.manage, signatures.create/manage,
+# changelog.global.view, usage.global.view, delegations.create)
+# pour EMPEREUR + ADMINISTRATEUR ; delegations.manage pour
+# l'EMPEREUR seul. La délégation temporaire effective reste
+# vérifiée en base par empire75.can_effective (web75.can75) : elle
+# n'élargit pas cette table statique.
+PERMISSIONS = {
+    role: frozenset(permissions | PERMISSIONS_V75.get(role, frozenset()))
+    for role, permissions in PERMISSIONS.items()
 }
 
 SESSION_LIFETIME = timedelta(hours=12)

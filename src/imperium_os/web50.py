@@ -96,9 +96,13 @@ def _render(app, handler, user, csrf, path, notice="", error="",
         body = views50.focus_page(user, csrf, v5.focus_stats(user),
                                   notice, error)
     elif path == "/wall":
-        body = views50.wall_page(user, csrf, v5.statistics(),
-                                 v5.maintenance_kpis(), v5.list_goals(),
-                                 notice, error)
+        # V7.5 : paramètres d'URL du mural (rotation, intervalle,
+        # panneaux, alertes opt-in, refresh) validés par views50.
+        body = views50.wall_page(
+            user, csrf, v5.statistics(), v5.maintenance_kpis(),
+            v5.list_goals(), notice, error,
+            config=views50.parse_wall_params(
+                query if isinstance(query, dict) else {}))
     elif path == "/fulltext":
         q = (query.get("q") or "") if isinstance(query, dict) else ""
         body = views50.fulltext_page(user, csrf, q, v5.search_fulltext(q, user=user),

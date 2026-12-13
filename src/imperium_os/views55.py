@@ -14,8 +14,8 @@ from urllib.parse import urlencode
 from .empire30 import GUARDIANS
 from .empire55 import (EXPORT_MODULES, FILE_TYPES, PRIORITIES, RULE_ACTIONS,
                        RULE_FIELDS, RULE_OPS, VISIBILITIES, WIDGETS,
-                       svg_bar_chart, svg_line_chart)
-from .views import esc
+                       contrast_ratio, svg_bar_chart, svg_line_chart)
+from .views import esc, pct_class, theme_style_element
 
 
 def _alerts(notice="", error=""):
@@ -112,12 +112,12 @@ def hub_page(user, csrf, summary, layout, theme, theme_css, notice="",
                  "Messagerie, fichiers, documents riches, disposition et "
                  "thème à votre main, règles visuelles, rapports PDF : "
                  "tout est réel, local et vérifié.", notice, error)
-    body += (f'<section class="card" style="{esc(theme_css)};'
-             f'background:var(--v55-surface);color:var(--v55-text);'
-             f'border:1px solid var(--v55-accent)">'
+    body += (theme_style_element(theme_css, "body .v55-theme-hub")
+             + f'<section class="card v55-theme-hub">'
              f'<h2>Votre thème : {esc(theme["name"])}</h2>'
              f'<p>Contraste texte/fond : {esc(theme["contrast"])} '
-             f'(minimum 4,5). <a href="/v55/theme">Personnaliser</a> · '
+             f'(minimum 4,5 en AA, 7 en option stricte AAA). '
+             f'<a href="/v55/theme">Personnaliser</a> · '
              f'<a href="/v55/dashboard">Disposition des widgets</a> · '
              f'<a href="/v55/rules">Règles visuelles '
              f'({summary["rules_active"]} active(s))</a> · '
@@ -237,7 +237,7 @@ def files_page(user, csrf, listing, notice="", error=""):
     <div class="progress" role="progressbar" aria-valuenow="{percent}"
          aria-valuemin="0" aria-valuemax="100"
          aria-label="Quota utilisé {percent} %">
-    <span style="width:{percent}%"></span></div></section>
+    <span class="{pct_class(percent)}"></span></div></section>
     <section class="card"><h2>Déposer un fichier</h2>
     <form method="post" action="/v55/files" enctype="multipart/form-data">
     {_csrf(csrf)}
@@ -245,7 +245,17 @@ def files_page(user, csrf, listing, notice="", error=""):
     <input id="file-upload" type="file" name="upload" required>
     <label for="file-visibility">Visibilité</label>
     <select id="file-visibility" name="visibility">{_options(VISIBILITIES)}</select>
+    <label for="file-passphrase">Phrase secrète (optionnel : chiffre le
+    fichier au repos, privé uniquement)</label>
+    <input id="file-passphrase" type="password" name="passphrase"
+           autocomplete="new-password" maxlength="256">
     <button class="btn" type="submit">Déposer</button></form>
+    <p class="muted">Chiffrement optionnel : phrase perdue = fichier
+    perdu, aucune clé de secours. Le nom, le type et la taille restent
+    visibles ; seul le contenu est chiffré. Construction maison
+    prudente (pas AES-GCM, absent de la bibliothèque standard), sans
+    audit externe : elle protège la base volée, pas un serveur déjà
+    compromis. Un fichier chiffré ne peut pas être partagé.</p>
     <form method="post" action="/v55/files/text">{_csrf(csrf)}
     <h3>Ou créer un fichier texte</h3>
     <label for="file-text-name">Nom (avec extension .txt, .md, .csv, .json)</label>
@@ -256,6 +266,9 @@ def files_page(user, csrf, listing, notice="", error=""):
               maxlength="200000"></textarea>
     <label for="file-text-visibility">Visibilité</label>
     <select id="file-text-visibility" name="visibility">{_options(VISIBILITIES)}</select>
+    <label for="file-text-passphrase">Phrase secrète (optionnel)</label>
+    <input id="file-text-passphrase" type="password" name="passphrase"
+           autocomplete="new-password" maxlength="256">
     <button class="btn ghost" type="submit">Créer le fichier texte</button>
     </form></section>'''
     if not listing["items"]:
@@ -267,24 +280,67 @@ def files_page(user, csrf, listing, notice="", error=""):
                  "<th></th></tr></thead><tbody>")
         for entry in listing["items"]:
             delete = ""
-            if entry["owner_id"] == user.id:
+            encrypted = bool(entry.get("encrypted"))
+            own = entry["owner_id"] == user.id
+            if own:
                 delete = (f'<form method="post" action="/v55/files/delete"'
                           f' class="inline">{_csrf(csrf)}'
                           f'<input type="hidden" name="file_id"'
                           f' value="{entry["id"]}">'
                           f'<button class="btn ghost small" type="submit">'
                           f'Supprimer</button></form>')
+            if encrypted and own:
+                action = (
+                    f'<form method="post" action="/v55/files/download"'
+                    f' class="inline">{_csrf(csrf)}'
+                    f'<input type="hidden" name="file_id"'
+                    f' value="{entry["id"]}">'
+                    f'<label class="sr-only" for="dl-pass-{entry["id"]}">'
+                    f'Phrase secrète</label>'
+                    f'<input id="dl-pass-{entry["id"]}" type="password"'
+                    f' name="passphrase" autocomplete="current-password"'
+                    f' required maxlength="256">'
+                    f'<button class="btn ghost small" type="submit">'
+                    f'Déchiffrer et télécharger</button></form>'
+                    f'<form method="post" action="/v55/files/rotate"'
+                    f' class="inline">{_csrf(csrf)}'
+                    f'<input type="hidden" name="file_id"'
+                    f' value="{entry["id"]}">'
+                    f'<input type="password" name="old_passphrase"'
+                    f' aria-label="Ancienne phrase secrète" required'
+                    f' maxlength="256">'
+                    f'<input type="password" name="new_passphrase"'
+                    f' aria-label="Nouvelle phrase secrète" required'
+                    f' maxlength="256">'
+                    f'<button class="btn ghost small" type="submit">'
+                    f'Changer la phrase</button></form>')
+            elif encrypted:
+                action = "Chiffré (propriétaire seul)"
+            else:
+                action = (f'<a class="btn ghost small" '
+                          f'href="/v55/files/{entry["id"]}/download">'
+                          f'Télécharger</a>')
+                if own and entry["visibility"] != "partagé":
+                    action += (
+                        f' <form method="post" action="/v55/files/encrypt"'
+                        f' class="inline">{_csrf(csrf)}'
+                        f'<input type="hidden" name="file_id"'
+                        f' value="{entry["id"]}">'
+                        f'<input type="password" name="passphrase"'
+                        f' aria-label="Phrase secrète de chiffrement"'
+                        f' required maxlength="256">'
+                        f'<button class="btn ghost small" type="submit">'
+                        f'Chiffrer</button></form>')
             body += (
-                f'<tr><td>{esc(entry["name"])}</td>'
+                f'<tr><td>{esc(entry["name"])}'
+                f'{" " + _badge("chiffré") if encrypted else ""}</td>'
                 f'<td>{_human_size(entry["size"])}</td>'
                 f'<td>{esc(entry["owner_name"])}</td>'
                 f'<td>{_badge(entry["visibility"])}</td>'
                 f'<td><code title="{esc(entry["sha256"])}">'
                 f'{esc(entry["sha256"][:12])}…</code></td>'
                 f'<td>{entry["downloads"]}</td>'
-                f'<td><a class="btn ghost small" '
-                f'href="/v55/files/{entry["id"]}/download">Télécharger</a> '
-                f'{delete}</td></tr>')
+                f'<td>{action} {delete}</td></tr>')
         body += "</tbody></table></div>"
         body += _pagination("/v55/files", listing)
         body += "</section>"
@@ -493,7 +549,7 @@ def dashboard_page(user, csrf, layout, notice="", error=""):
         Ordre de {label}</label>
         <input id="order-{widget_id}" name="order_{widget_id}" type="number"
                min="1" max="{len(WIDGETS)}" value="{position}"
-               style="width:5em"></td>
+               class="u-w-5em"></td>
         <td><label for="visible-{widget_id}">Afficher</label>
         <input id="visible-{widget_id}" name="visible_{widget_id}"
                type="checkbox" value="1"{checked}></td></tr>'''
@@ -504,18 +560,84 @@ def dashboard_page(user, csrf, layout, notice="", error=""):
     return body
 
 
-def theme_page(user, csrf, theme, theme_css, notice="", error=""):
+
+# ------------------------------------------------- thème : contraste AAA
+# V7.5 : option stricte AAA (7:1) en plus du minimum AA historique
+# (4,5:1, imposé par empire55.save_theme). La validation vit ici pour
+# que le coordinateur la branche dans web55/empire55 sans dupliquer le
+# calcul : avant save_theme, si le formulaire porte strict_aaa=1,
+# appeler validate_theme_contrast(fond, texte, strict_aaa=True,
+# surface=surface) et servir le ValueError comme erreur de formulaire.
+
+AA_MINIMUM = 4.5
+AAA_MINIMUM = 7.0
+
+
+def _ratio_fr(ratio) -> str:
+    return f"{ratio:.2f}".replace(".", ",")
+
+
+def validate_theme_contrast(background, text_color, strict_aaa=False,
+                            surface=None):
+    """Valide le contraste d'un thème personnalisé ; retourne le ratio.
+
+    Minimum AA 4,5:1 par défaut ; 7:1 (AAA, texte normal WCAG 1.4.6)
+    si ``strict_aaa``. En mode strict, le texte sur la surface (cartes)
+    est aussi mesuré quand ``surface`` est fournie. Lève ValueError
+    avec le ratio mesuré et le seuil exigé si le thème est illisible,
+    ou si une couleur n'est pas au format #rrggbb.
+    """
+    seuil = AAA_MINIMUM if strict_aaa else AA_MINIMUM
+    niveau = "AAA" if strict_aaa else "AA"
+    try:
+        ratio = contrast_ratio(text_color, background)
+    except ValueError:
+        raise ValueError(
+            "Couleur invalide : format attendu #rrggbb pour le fond "
+            "et le texte.") from None
+    if ratio < seuil:
+        raise ValueError(
+            f"Contraste texte/fond insuffisant : {_ratio_fr(ratio)}:1 "
+            f"mesuré, minimum {niveau} {_ratio_fr(seuil)}:1 exigé. "
+            "Éclaircissez le texte ou foncez le fond (ou l'inverse) "
+            "pour augmenter l'écart.")
+    if strict_aaa and surface:
+        try:
+            ratio_surface = contrast_ratio(text_color, surface)
+        except ValueError:
+            raise ValueError(
+                "Couleur invalide : format attendu #rrggbb pour la "
+                "surface.") from None
+        if ratio_surface < seuil:
+            raise ValueError(
+                f"Contraste texte/surface insuffisant : "
+                f"{_ratio_fr(ratio_surface)}:1 mesuré, minimum AAA "
+                f"{_ratio_fr(seuil)}:1 exigé (le texte des cartes se "
+                "lit sur la surface). Ajustez la surface ou le texte.")
+    return ratio
+
+
+def theme_page(user, csrf, theme, theme_css, notice="", error="",
+               strict_aaa=False):
     body = _head("V5.5 · Thème", "Votre thème personnalisé",
                  "Couleurs #rrggbb, contraste texte/fond calculé et "
-                 "imposé à 4,5 minimum (WCAG).", notice, error)
-    body += f'''<section class="card" style="{esc(theme_css)};
-    background:var(--v55-background);color:var(--v55-text);
-    border:1px solid var(--v55-accent)">
+                 "imposé à 4,5 minimum (AA) ou 7 en option stricte "
+                 "AAA (WCAG).", notice, error)
+    try:
+        ratio = float(theme.get("contrast"))
+    except (TypeError, ValueError):
+        ratio = 0.0
+    niveau = ("AAA atteint (≥ 7:1)" if ratio >= AAA_MINIMUM
+              else "AA seulement (< 7:1)" if ratio >= AA_MINIMUM
+              else "sous le minimum AA")
+    coche = " checked" if strict_aaa else ""
+    body += theme_style_element(theme_css, "body .v55-theme-preview")
+    body += f'''<section class="card v55-theme-preview">
     <h2>Aperçu : {esc(theme['name'])}</h2>
-    <p style="background:var(--v55-surface);padding:.6rem">
+    <p class="u-bg-var-v55-surface u-p-0-6rem">
     Surface et texte de démonstration, accent
-    <span style="color:var(--v55-accent)">impérial</span>.
-    Contraste actuel : {esc(theme['contrast'])}.</p></section>
+    <span class="u-c-var-v55-accent">impérial</span>.
+    Contraste actuel : {esc(theme['contrast'])}:1 — {niveau}.</p></section>
     <section class="card"><h2>Définir le thème</h2>
     <form method="post" action="/v55/theme">{_csrf(csrf)}
     <label for="theme-name">Nom du thème</label>
@@ -533,6 +655,12 @@ def theme_page(user, csrf, theme, theme_css, notice="", error=""):
     <label for="theme-accent">Accent (#rrggbb)</label>
     <input id="theme-accent" name="accent" required
            pattern="#[0-9a-fA-F]{{6}}" value="{esc(theme['accent'])}">
+    <label class="switch" for="theme-strict-aaa">
+      <input id="theme-strict-aaa" name="strict_aaa" type="checkbox"
+             value="1"{coche}>
+      Option stricte AAA : exiger un contraste texte/fond (et
+      texte/surface) d'au moins 7:1, sinon le thème est refusé avec
+      le ratio mesuré.</label>
     <button class="btn" type="submit">Appliquer le thème</button></form>
     <form method="post" action="/v55/theme/reset">{_csrf(csrf)}
     <button class="btn ghost" type="submit">Revenir au noir et or</button>
@@ -825,7 +953,7 @@ def guardians_queue_page(user, csrf, listing, can_manage, status="",
         {_csrf(csrf)}
         <label for="queue-limit">Missions dues à traiter (max 20)</label>
         <input id="queue-limit" name="limit" type="number" min="1" max="20"
-               value="5" style="width:6em">
+               value="5" class="u-w-6em">
         <button class="btn ghost" type="submit">Traiter la file</button>
         </form></section>'''
     body += f'''<form method="get" action="/v55/guardians-queue"

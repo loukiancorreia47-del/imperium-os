@@ -250,7 +250,7 @@ class TestV25(unittest.TestCase):
             conn.commit()
             conn.close()
             db = Database(path)
-            self.assertEqual(db.schema_version(), 10)
+            self.assertEqual(db.schema_version(), 11)
             identity = IdentityService(db)
             emperor = identity.create_emperor(
                 "empereur", "Sa Majesté", PASSWORD)
@@ -258,7 +258,7 @@ class TestV25(unittest.TestCase):
             self.assertEqual(len(control.list_reigns(emperor)), 150)
             # Réouverture : idempotent, pas de doublon de règnes.
             db2 = Database(path)
-            self.assertEqual(db2.schema_version(), 10)
+            self.assertEqual(db2.schema_version(), 11)
             row = db2.query_one("SELECT COUNT(*) AS n FROM reigns")
             self.assertEqual(row["n"], 150)
 

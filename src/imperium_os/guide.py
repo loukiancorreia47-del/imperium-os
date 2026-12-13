@@ -33,6 +33,8 @@ import html
 import unicodedata
 from urllib.parse import quote
 
+from .web75 import HELP_TOPICS as _HELP_TOPICS_V75
+
 MAX_QUERY = 120
 
 
@@ -45,8 +47,9 @@ def _topic(topic_id, category, title, route, keywords, summary, steps,
 
 # ---------------------------------------------------------------- sujets
 # Routes vérifiées dans web.py (/aide, /securite) / web30.py
-# (views30.PAGES) / web50.py / web55.py / web65.py / web3d.py. Ne rien ajouter ici qui ne soit
-# pas branché dans un de ces fichiers.
+# (views30.PAGES) / web50.py / web55.py / web65.py / web3d.py /
+# web75.py (HELP_TOPICS, branché dans web.py). Ne rien ajouter ici
+# qui ne soit pas branché dans un de ces fichiers.
 TOPICS = (
     _topic(
         "premiere-configuration", "Démarrage",
@@ -697,7 +700,7 @@ TOPICS = (
          "Base suspecte : Qualité et intégrité contrôle et répare "
          "sans supprimer de données métier ; votre sauvegarde "
          "data\\ reste le filet ultime.")),
-)
+) + _HELP_TOPICS_V75  # V7.5 : sujets web75.HELP_TOPICS (/v75/*)
 
 TOPICS_BY_ID = {topic["id"]: topic for topic in TOPICS}
 CATEGORIES = tuple(dict.fromkeys(topic["category"] for topic in TOPICS))

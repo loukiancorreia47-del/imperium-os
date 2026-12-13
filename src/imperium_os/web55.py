@@ -71,7 +71,9 @@ GET_ROUTES = {"/v55", "/v55/messages", "/v55/files", "/v55/documents",
               "/v55/transfer/export.json", "/v55/transfer/export.csv",
               "/v55/activity", "/v55/help", "/v55/guardians-queue"}
 POST_ROUTES = {"/v55/messages", "/v55/messages/delete", "/v55/files",
-               "/v55/files/text", "/v55/files/delete", "/v55/documents",
+               "/v55/files/text", "/v55/files/delete",
+               "/v55/files/download", "/v55/files/encrypt",
+               "/v55/files/rotate", "/v55/documents",
                "/v55/documents/update", "/v55/documents/delete",
                "/v55/documents/restore", "/v55/dashboard",
                "/v55/dashboard/reorder", "/v55/theme",
@@ -102,7 +104,9 @@ _GET_PERMISSION = {
 _POST_PERMISSION = {
     "/v55/messages": "messages.use", "/v55/messages/delete": "messages.use",
     "/v55/files": "files.use", "/v55/files/text": "files.use",
-    "/v55/files/delete": "files.use", "/v55/documents": "richdocs.use",
+    "/v55/files/delete": "files.use", "/v55/files/download": "files.use",
+    "/v55/files/encrypt": "files.use", "/v55/files/rotate": "files.use",
+    "/v55/documents": "richdocs.use",
     "/v55/documents/update": "richdocs.use",
     "/v55/documents/delete": "richdocs.use",
     "/v55/documents/restore": "richdocs.use",
@@ -125,6 +129,9 @@ _POST_BACK = {
     "/v55/messages/delete": "/v55/messages",
     "/v55/files": "/v55/files", "/v55/files/text": "/v55/files",
     "/v55/files/delete": "/v55/files",
+    "/v55/files/download": "/v55/files",
+    "/v55/files/encrypt": "/v55/files",
+    "/v55/files/rotate": "/v55/files",
     "/v55/documents": "/v55/documents",
     "/v55/documents/update": "/v55/documents",
     "/v55/documents/delete": "/v55/documents",
@@ -230,9 +237,10 @@ def _render(app, handler, user, csrf, path, query=None, notice="",
                                       notice, error)
     elif path == "/v55/theme":
         theme = service.get_theme(user)
-        body = views55.theme_page(user, csrf, theme,
-                                  _theme_style(service, user, theme),
-                                  notice, error)
+        body = views55.theme_page(
+            user, csrf, theme, _theme_style(service, user, theme),
+            notice, error,
+            strict_aaa=str(query.get("strict_aaa", "")) == "1")
     elif path == "/v55/rules":
         body = views55.rules_page(
             user, csrf, service.list_visual_rules(user),
@@ -294,7 +302,10 @@ def handle_get(app, handler, user, csrf, path, query, cookies) -> bool:
         try:
             download = svc().download_file(user, int(match.group(1)),
                                            handler.ip)
-        except V55Error:
+        except V55Error as exc:
+            if "phrase secrète" in str(exc):
+                return _render(app, handler, user, csrf, "/v55/files",
+                               error=str(exc), query={})
             handler.not_found(user, csrf, cookies)
             return True
         safe_name = re.sub(r'[^A-Za-z0-9._-]', "_", download["name"]) \
@@ -405,19 +416,50 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
             if not upload.get("data"):
                 raise V55Error("Aucun fichier reçu : choisissez un fichier "
                                "à déposer.")
+            passphrase = form.get("passphrase") or None
             service.upload_file(user, upload.get("filename", ""),
                                 upload["data"],
-                                form.get("visibility", "privé"), ip)
-            notice = "Fichier déposé et scellé (SHA-256 consignée)."
+                                form.get("visibility", "privé"), ip,
+                                passphrase=passphrase)
+            notice = ("Fichier déposé, chiffré et scellé (SHA-256 "
+                      "consignée). Gardez votre phrase secrète : sans "
+                      "elle, le fichier est perdu."
+                      if passphrase else
+                      "Fichier déposé et scellé (SHA-256 consignée).")
         elif path == "/v55/files/text":
+            passphrase = form.get("passphrase") or None
             service.upload_file(
                 user, form.get("name", ""),
                 str(form.get("content", "")).encode("utf-8"),
-                form.get("visibility", "privé"), ip)
-            notice = "Fichier texte créé."
+                form.get("visibility", "privé"), ip,
+                passphrase=passphrase)
+            notice = ("Fichier texte créé et chiffré."
+                      if passphrase else "Fichier texte créé.")
         elif path == "/v55/files/delete":
             service.delete_file(user, _int(form, "file_id"), ip)
             notice = "Fichier supprimé, quota libéré."
+        elif path == "/v55/files/download":
+            download = service.download_file(
+                user, _int(form, "file_id"), ip,
+                passphrase=form.get("passphrase") or None)
+            safe_name = re.sub(r'[^A-Za-z0-9._-]', "_",
+                               download["name"]) or "fichier"
+            handler.send_bytes(
+                download["data"], download["content_type"],
+                disposition=f'attachment; filename="{safe_name}"')
+            return True
+        elif path == "/v55/files/encrypt":
+            service.encrypt_existing_file(
+                user, _int(form, "file_id"),
+                form.get("passphrase") or "", ip)
+            notice = ("Fichier chiffré. Gardez votre phrase secrète : "
+                      "sans elle, le fichier est perdu.")
+        elif path == "/v55/files/rotate":
+            service.rotate_file_passphrase(
+                user, _int(form, "file_id"),
+                form.get("old_passphrase") or "",
+                form.get("new_passphrase") or "", ip)
+            notice = "Phrase secrète du fichier changée."
         elif path == "/v55/documents":
             service.create_rich_document(
                 user, form.get("title"), form.get("body_md", ""),
@@ -447,12 +489,24 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
             service.reorder_layout(user, ordered, ip)
             notice = "Ordre des widgets enregistré."
         elif path == "/v55/theme":
+            strict_aaa = str(form.get("strict_aaa", "")) == "1"
+            if strict_aaa:
+                # V7.5 : seuil AAA 7:1 (fond ET surface) vérifié
+                # avant tout enregistrement ; l'erreur porte le
+                # ratio mesuré.
+                try:
+                    views55.validate_theme_contrast(
+                        form.get("background"), form.get("text_color"),
+                        strict_aaa=True, surface=form.get("surface"))
+                except ValueError as exc:
+                    raise V55Error(str(exc)) from None
             theme = service.save_theme(
                 user, form.get("name"), form.get("background"),
                 form.get("surface"), form.get("text_color"),
                 form.get("accent"), ip)
             notice = (f"Thème « {theme['name']} » appliqué "
-                      f"(contraste {theme['contrast']}).")
+                      f"(contraste {theme['contrast']}"
+                      f"{', AAA strict vérifié' if strict_aaa else ''}).")
         elif path == "/v55/theme/reset":
             service.reset_theme(user, ip)
             notice = "Thème noir et or restauré."
@@ -542,8 +596,11 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
         else:  # pragma: no cover
             return False
     except V55Error as exc:
+        query = {}
+        if path == "/v55/theme" and str(form.get("strict_aaa", "")) == "1":
+            query = {"strict_aaa": "1"}
         return _render(app, handler, user, csrf, _POST_BACK[path],
-                       error=str(exc), query={})
+                       error=str(exc), query=query)
     # Post/Redirect/Get (V5.5) : un rechargement ne rejoue pas l'action.
     if hasattr(handler, "redirect"):
         handler.redirect(

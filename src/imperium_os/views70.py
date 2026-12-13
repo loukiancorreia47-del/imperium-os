@@ -74,7 +74,9 @@ def hub_page(user, csrf, summary, notice="", error=""):
         ("Jobs terminés aujourd'hui", summary["jobs_done_today"]),
         ("Ordonnanceur", "en marche" if summary["scheduler"]["running"]
          else "à l'arrêt"),
-        ("Disque hôte libre", _human_bytes(disk["host_free"])),
+        ("Disque hôte libre",
+         _human_bytes(disk["host_free"]) if disk.get("host_free")
+         is not None else "réservé aux administrateurs"),
     ]
     body = "".join(
         f'<section class="card"><h2>{esc(label)}</h2>'
@@ -326,6 +328,10 @@ def center_page(user, csrf, center, notice="", error=""):
         f'<section class="card"><h2>{esc(title)}</h2><ul>'
         + "".join(f"<li>{esc(line)}</li>" for line in lines)
         + "</ul></section>" for title, lines in sections)
+    queue_empty = ("Détails de la file réservés aux administrateurs."
+                   if center["guardian_queue"]["pending"]
+                   and not center["guardian_queue"]["items"]
+                   else "File vide.")
     queue_rows = [[esc(i["guardian"]), esc(i["title"]),
                    esc(i["priority"]), _badge(i["status"]),
                    esc(i["created_at"][:19])]
@@ -340,7 +346,7 @@ def center_page(user, csrf, center, notice="", error=""):
             + f'<div class="grid">{body}</div>'
             + '<section class="card"><h2>File des Gardiens (récent)</h2>'
             + _table(["Gardien", "Mission", "Priorité", "Statut", "Créée"],
-                     queue_rows, "File vide.")
+                     queue_rows, queue_empty)
             + '</section><section class="card"><h2>Webhooks</h2>'
             + _table(["Nom", "Événement", "État", "Dernier statut"],
                      webhook_rows,
@@ -355,14 +361,27 @@ def history_page(user, csrf, history, filters, can_export,
     target = history["target"]
     export_links = ""
     if can_export:
-        query = (f"?cible={target['id']}"
-                 f"&evenement={quote(filters.get('event', ''))}"
-                 f"&depuis={quote(filters.get('date_from', ''))}"
-                 f"&jusqua={quote(filters.get('date_to', ''))}")
-        export_links = (f'<p><a href="/v70/historique.csv{query}">'
-                        "Exporter en CSV</a> · "
-                        f'<a href="/v70/historique.json{query}">'
-                        "Exporter en JSON</a></p>")
+        # Export en POST (V7.5) : jeton CSRF, filtres en champs
+        # cachés, aucune URL de téléchargement rejouable.
+        hidden = (
+            f'<input type="hidden" name="cible" value="{target["id"]}">'
+            f'<input type="hidden" name="evenement" '
+            f'value="{esc(filters.get("event", ""))}">'
+            f'<input type="hidden" name="depuis" '
+            f'value="{esc(filters.get("date_from", ""))}">'
+            f'<input type="hidden" name="jusqua" '
+            f'value="{esc(filters.get("date_to", ""))}">')
+        export_links = (
+            '<form method="post" action="/v70/historique/export" '
+            'class="inline">' + _csrf(csrf) + hidden
+            + '<input type="hidden" name="format" value="csv">'
+              '<button class="btn ghost small" type="submit">'
+              "Exporter en CSV</button></form> "
+            '<form method="post" action="/v70/historique/export" '
+            'class="inline">' + _csrf(csrf) + hidden
+            + '<input type="hidden" name="format" value="json">'
+              '<button class="btn ghost small" type="submit">'
+              "Exporter en JSON</button></form>")
     form = (
         '<form method="get" action="/v70/historique">'
         f'<label>Événement contient <input name="evenement" '
@@ -435,11 +454,14 @@ def quotas_page(user, csrf, usage, cold_archives, can_manage,
             + _table(["Archive", "Créée", "Taille", "Statut", "SHA-256"],
                      cold_rows, "Aucune archive froide créée.")
             + "</section>")
-    return (_head("Quotas et espace disque",
-                  f"Disque hôte : {_human_bytes(usage['host_free'])} "
-                  f"libres sur {_human_bytes(usage['host_total'])} "
-                  f"({usage['host_used_percent']} % utilisés).",
-                  notice, error)
+    host_line = (
+        f"Disque hôte : {_human_bytes(usage['host_free'])} libres sur "
+        f"{_human_bytes(usage['host_total'])} "
+        f"({usage['host_used_percent']} % utilisés)."
+        if usage.get("host_total") else
+        "Vos postes et votre quota ; les mesures globales sont "
+        "réservées aux administrateurs.")
+    return (_head("Quotas et espace disque", host_line, notice, error)
             + '<section class="card"><h2>Mesures réelles</h2>'
             + _table(["Poste", "Taille"], entries, "Aucune mesure.")
             + '</section><section class="card"><h2>Quotas</h2>'
@@ -448,12 +470,21 @@ def quotas_page(user, csrf, usage, cold_archives, can_manage,
             + "</section>" + forms)
 
 
+_TYPE_LABELS = {
+    "tache": "Tâche", "objectif": "Objectif", "decision": "Décision",
+    "document": "Archive", "note": "Note", "evenement": "Événement",
+    "equipement": "Équipement", "document_riche": "Document riche",
+    "fichier": "Fichier géré", "rapport": "Rapport archivé",
+}
+
+
 def search_page(user, csrf, result, filters, notice="", error=""):
     facets = result["facets"] if result else {"types": {}, "statuses": {},
                                               "months": {}}
     type_links = " · ".join(
         f'<a href="/v70/recherche?q={quote(filters.get("q", ""))}'
-        f'&type={quote(kind)}">{esc(kind)} ({count})</a>'
+        f'&type={quote(kind)}">'
+        f'{esc(_TYPE_LABELS.get(kind, kind))} ({count})</a>'
         for kind, count in sorted(facets["types"].items()))
     status_links = " · ".join(
         f'<a href="/v70/recherche?q={quote(filters.get("q", ""))}'
@@ -491,6 +522,18 @@ def search_page(user, csrf, result, filters, notice="", error=""):
                    f'<p class="muted">Types : {type_links or "—"}<br>'
                    f"Statuts : {status_links or '—'}<br>"
                    f"Mois : {month_links or '—'}</p>")
+        if result.get("has_next") and result.get("next_cursor"):
+            params = "&".join(
+                f"{key}={quote(str(filters.get(field, '')))}"
+                for key, field in (("q", "q"), ("type", "type"),
+                                   ("statut", "status"),
+                                   ("depuis", "date_from"),
+                                   ("jusqua", "date_to"))
+                if filters.get(field))
+            href = "/v70/recherche?" + (params + "&" if params else "") \
+                + "curseur=" + quote(result["next_cursor"])
+            summary += (f'<p><a class="btn ghost" href="{esc(href)}">'
+                        "Page suivante</a></p>")
     return (_head("Recherche fédérée",
                   "Toutes les sources du site, facettes par type, "
                   "statut et date, accents facultatifs.", notice, error)

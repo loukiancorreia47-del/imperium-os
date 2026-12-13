@@ -14,7 +14,7 @@ Aucune ressource externe, échappement systématique via esc().
 """
 from __future__ import annotations
 
-from .views import esc
+from .views import esc, pct_class
 
 _STATUS_LABELS = {"ok": ("Conforme", "on"), "alerte": ("À corriger", "warn"),
                   "non_verifie": ("Non vérifié", "muted-b")}
@@ -42,7 +42,7 @@ def encrypted_backup_card(csrf: str) -> str:
         passe que vous choisissez ici : c'est la seule forme à déposer
         hors de cette machine (Drive, clé USB, autre PC). Sans ce mot
         de passe, le fichier est illisible.</p>
-        <div class="alert err" role="note" style="margin:.8rem 0">
+        <div class="alert err u-m-0-8rem-0" role="note">
           <b>Mot de passe perdu = sauvegarde perdue.</b> Il n'existe
           aucune clé de secours, aucun moyen de récupération : notez ce
           mot de passe séparément du fichier (gestionnaire de mots de
@@ -54,7 +54,7 @@ def encrypted_backup_card(csrf: str) -> str:
           <input id="backup-password" name="password" type="password"
                  required minlength="12" autocomplete="new-password"
                  placeholder="Phrase de passe de la sauvegarde">
-          <p style="margin-top:1.1rem"><button class="btn" type="submit">
+          <p class="u-mt-1-1rem"><button class="btn" type="submit">
             Télécharger la sauvegarde chiffrée</button></p>
         </form>
       </div>"""
@@ -140,18 +140,18 @@ def security_audit_page(user, csrf: str, report: dict,
     compté comme conforme. Généré le {esc(report.get('generated_at'))}
     (UTC).</p>
     {alerts}
-    <div class="grid" style="margin-top:1.4rem">
+    <div class="grid u-mt-1-4rem">
       <div class="card"><h3>Score de sécurité</h3>
-        <p class="big" style="margin-top:.6rem">{score}<span
+        <p class="big u-mt-0-6rem">{score}<span
           class="sub"> / 100</span></p>
-        <div class="gauge"><i style="width:{score}%"></i></div>
-        <p style="margin-top:.7rem">{_badge(report.get('grade') or '—')}</p>
-        <p class="sub" style="margin-top:.6rem">Formule :
+        <div class="gauge"><i class="{pct_class(score)}"></i></div>
+        <p class="u-mt-0-7rem">{_badge(report.get('grade') or '—')}</p>
+        <p class="sub u-mt-0-6rem">Formule :
         {esc(report.get('score_formula'))}</p></div>
       <div class="card"><h3>Contrôles</h3>
-        <p class="big" style="margin-top:.6rem">{esc(counts.get('ok', 0))}
+        <p class="big u-mt-0-6rem">{esc(counts.get('ok', 0))}
           <span class="sub">conformes</span></p>
-        <p class="sub" style="margin-top:.6rem">
+        <p class="sub u-mt-0-6rem">
         {esc(counts.get('alerte', 0))} à corriger ·
         {esc(counts.get('non_verifie', 0))} non vérifié(s) ·
         {esc(counts.get('total', 0))} au total.</p></div>
@@ -164,6 +164,6 @@ def security_audit_page(user, csrf: str, report: dict,
     <h2 class="section">Anomalies récentes</h2>
     {events_html}
     <h2 class="section">Limites assumées</h2>
-    <div class="card"><ul style="margin-left:1.3rem;line-height:1.9">
+    <div class="card"><ul class="u-ml-1-3rem u-lh-1-9">
     {limites}</ul></div>
     """

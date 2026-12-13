@@ -4,6 +4,34 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## V7.5 — nuit du 2026-12-13 (profondeur produit)
+
+Détail : `docs/ARCHITECTURE_V7_5.md`. Version 7.5.0, schéma v11
+additif (tables `v75_*`), migration V7.0 → V7.5 sans perte.
+
+- **Profondeur produit `/v75`** : centre de notifications unifié
+  (préférences par catégorie/canal, heures calmes, résumé
+  quotidien idempotent, maintenance horaire sur l'ordonnanceur),
+  versions de documents avec diff et restauration, modèles de
+  documents/décrets à variables, signatures multiples ordonnées
+  (empreinte SHA-256, refus motivé), délégations temporaires de
+  permissions bornées/révocables/auditées, journal des
+  changements par objet, statistiques d'usage agrégées sans
+  contenu.
+- **CSP sans style inline** : vues sans attribut `style=`
+  (classes CSS utilitaires), `style-src-attr 'none'` — plus aucun
+  `'unsafe-inline'` dans la politique ; mural configurable
+  (rotation, panneaux, alertes opt-in) et thème personnalisé avec
+  option stricte AAA 7:1.
+- **Durcissement** : pentest des nouveautés V7 et correctifs
+  `hardening75` testés ; 3D V7.5 (robustesse, qualité adaptative).
+- **Modules livrés** : chiffrement des fichiers gérés
+  (`files_crypto75`, construction maison documentée, pas un
+  algorithme standardisé) et recherche fédérée étendue à curseur
+  (`search75`, au-delà du plafond V7) — branchement applicatif
+  par l'intégrateur parallèle, limites honnêtes dans le document
+  d'architecture.
+
 ## V7.0 — nuit du 2026-12-13 (autonomie et finition produit)
 
 Détail : `docs/ARCHITECTURE_V7.md`.

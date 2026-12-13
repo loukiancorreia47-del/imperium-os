@@ -53,6 +53,9 @@ from datetime import datetime, timezone
 
 from .db import iso, utcnow
 from .empire30 import GUARDIANS
+from .files_crypto75 import (FileCryptoError, decrypt_bytes,
+                             encrypt_bytes, rotate_stream)
+from .security import validate_password_strength
 from .hardening60 import (Hardening60Error, loads_json_bounded,
                           strip_bidi_controls)
 
@@ -77,6 +80,7 @@ CREATE TABLE IF NOT EXISTS v55_files (
     visibility TEXT NOT NULL DEFAULT 'privé'
         CHECK (visibility IN ('privé','partagé')),
     data BLOB NOT NULL, downloads INTEGER NOT NULL DEFAULT 0,
+    encrypted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS v55_rich_documents (
@@ -281,11 +285,19 @@ def _paginate(total, page, per_page):
 
 def ensure_schema(db):
     """Crée les tables v7 (v55_*) si absentes. Idempotent, sans perte,
-    ne touche pas à PRAGMA user_version (voir migrate_v7)."""
+    ne touche pas à PRAGMA user_version (voir migrate_v7).
+
+    V7.5 : ajoute ``v55_files.encrypted`` aux bases existantes
+    (additif, idempotent, défaut 0 = clair historique)."""
     for statement in SCHEMA_V7.split(";"):
         statement = statement.strip()
         if statement:
             db.execute(statement)
+    columns = {row[1] for row in
+               db.query("PRAGMA table_info(v55_files)")}
+    if columns and "encrypted" not in columns:
+        db.execute("ALTER TABLE v55_files ADD COLUMN encrypted"
+                   " INTEGER NOT NULL DEFAULT 0")
 
 
 def migrate_v7(db):
@@ -599,7 +611,7 @@ def svg_bar_chart(data, title="Graphique"):
     bar_w = max(6, slot * 0.62)
     parts = [f'<svg viewBox="0 0 {width} {height}" role="img" '
              f'aria-label="{html.escape(title, quote=True)}" '
-             f'style="max-width:100%;height:auto">',
+             f'class="u-maxw-100pct u-h-auto">',
              f'<text x="10" y="22" fill="currentColor" '
              f'font-size="15" font-weight="bold">{html.escape(title)}</text>',
              f'<line x1="50" y1="{base}" x2="{width - 10}" y2="{base}" '
@@ -637,7 +649,7 @@ def svg_line_chart(data, title="Courbe"):
     polyline = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
     parts = [f'<svg viewBox="0 0 {width} {height}" role="img" '
              f'aria-label="{html.escape(title, quote=True)}" '
-             f'style="max-width:100%;height:auto">',
+             f'class="u-maxw-100pct u-h-auto">',
              f'<text x="10" y="22" fill="currentColor" font-size="15" '
              f'font-weight="bold">{html.escape(title)}</text>',
              f'<line x1="50" y1="{base}" x2="{width - 10}" y2="{base}" '
@@ -1153,13 +1165,46 @@ class V55Service:
                 "files": count, "max_files": MAX_FILES_PER_USER,
                 "percent": round(100 * used / QUOTA_BYTES_PER_USER, 1)}
 
-    def upload_file(self, user, filename, data, visibility="privé", ip=""):
+    # -- chiffrement V7.5 (files_crypto75) ---------------------------
+    # Contexte authentifié lié à l'emplacement : déplacer le chiffré
+    # vers une autre ligne/compte fait échouer le MAC. La phrase
+    # secrète n'est jamais stockée ni journalisée.
+    @staticmethod
+    def _file_context(owner_id, file_id):
+        return f"v55_file:{owner_id}:{file_id}"
+
+    @staticmethod
+    def _validate_passphrase(user, passphrase):
+        try:
+            validate_password_strength(passphrase, user.username)
+        except ValueError as exc:
+            raise V55Error(str(exc)) from None
+
+    def _decrypt_row(self, row, passphrase):
+        try:
+            plain = decrypt_bytes(
+                bytes(row["data"]), passphrase or "",
+                context=self._file_context(row["owner_id"], row["id"]),
+                max_bytes=MAX_FILE_BYTES)
+        except FileCryptoError:
+            # Erreur générique unique : aucun oracle (phrase fausse,
+            # contexte faux, chiffré altéré sont indiscernables).
+            raise V55Error(
+                "Fichier chiffré illisible ou clé incorrecte.") from None
+        if hashlib.sha256(plain).hexdigest() != row["sha256"]:
+            raise V55Error("Fichier chiffré illisible ou clé incorrecte.")
+        return plain
+
+    def upload_file(self, user, filename, data, visibility="privé", ip="",
+                    passphrase=None):
         # V6 : quota vérifié et insertion sérialisés — des dépôts
         # parallèles ne dépassent plus le quota ni le nombre de fichiers.
         with self.db.serialized():
-            return self._upload_file(user, filename, data, visibility, ip)
+            return self._upload_file(user, filename, data, visibility, ip,
+                                     passphrase=passphrase or None)
 
-    def _upload_file(self, user, filename, data, visibility="privé", ip=""):
+    def _upload_file(self, user, filename, data, visibility="privé", ip="",
+                     passphrase=None):
         name = self.sanitize_filename(filename)
         if not name or "." not in name:
             raise V55Error("Nom de fichier invalide (extension requise).")
@@ -1170,6 +1215,14 @@ class V55Service:
                 + ", ".join(sorted(FILE_TYPES)) + ".")
         if visibility not in VISIBILITIES:
             raise V55Error("Visibilité inconnue (privé ou partagé).")
+        if passphrase is not None:
+            if not isinstance(passphrase, str):
+                raise V55Error("Phrase secrète invalide.")
+            if visibility == "partagé":
+                raise V55Error(
+                    "Un fichier chiffré ne peut pas être partagé : "
+                    "déposez-le en privé, ou sans chiffrement.")
+            self._validate_passphrase(user, passphrase)
         if not isinstance(data, (bytes, bytearray)) or not data:
             raise V55Error("Fichier vide : rien à déposer.")
         data = bytes(data)
@@ -1189,14 +1242,47 @@ class V55Service:
             except UnicodeDecodeError:
                 raise V55Error("Fichier texte non UTF-8 : dépôt refusé.")
         digest = hashlib.sha256(data).hexdigest()
+        # Surcoût d'en-tête + MAC files_crypto75 (68 + 32 octets).
+        stored_size = len(data) + (100 if passphrase else 0)
         existing = self.db.query_one(
-            "SELECT id FROM v55_files WHERE owner_id = ? AND sha256 = ?",
+            "SELECT * FROM v55_files WHERE owner_id = ? AND sha256 = ?",
             (user.id, digest))
         if existing:
-            # Anti-doublon : même contenu, même compte. Le nom et la
-            # visibilité demandés sont appliqués (V6 : avant, un dépôt
-            # « partagé » d'un contenu déjà privé restait privé en
-            # silence), sans consommer de quota supplémentaire.
+            # Anti-doublon : même contenu, même compte.
+            if existing["encrypted"] and not passphrase:
+                raise V55Error(
+                    "Ce contenu existe déjà sous forme chiffrée : "
+                    "fournissez sa phrase secrète, ou déposez un "
+                    "contenu différent.")
+            if existing["encrypted"]:
+                self._decrypt_row(existing, passphrase)  # vérifie
+                self.db.execute(
+                    "UPDATE v55_files SET name = ?, visibility = 'privé'"
+                    " WHERE id = ?", (name, existing["id"]))
+                return existing["id"]
+            if passphrase:
+                if self.quota_usage(user)["used_bytes"] + 100 \
+                        > QUOTA_BYTES_PER_USER:
+                    raise V55Error("Quota dépassé : chiffrement refusé.")
+                # Migration en place du clair existant (même ligne,
+                # contexte lié à son id).
+                cipher = encrypt_bytes(
+                    data, passphrase,
+                    context=self._file_context(user.id, existing["id"]),
+                    max_bytes=MAX_FILE_BYTES)
+                self.db.execute(
+                    "UPDATE v55_files SET name = ?, visibility = 'privé',"
+                    " data = ?, size = ?, encrypted = 1 WHERE id = ?",
+                    (name, sqlite3.Binary(cipher), len(cipher),
+                     existing["id"]))
+                self.db.audit("v55.fichier.chiffre", user.id,
+                              user.username,
+                              f"{name} (#{existing['id']}, migration)",
+                              ip)
+                return existing["id"]
+            # Le nom et la visibilité demandés sont appliqués (V6 :
+            # avant, un dépôt « partagé » d'un contenu déjà privé
+            # restait privé en silence), sans quota supplémentaire.
             self.db.execute(
                 "UPDATE v55_files SET name = ?, visibility = ? WHERE id = ?",
                 (name, visibility, existing["id"]))
@@ -1205,19 +1291,40 @@ class V55Service:
         if usage["files"] >= MAX_FILES_PER_USER:
             raise V55Error(f"Nombre maximal de fichiers atteint "
                            f"({MAX_FILES_PER_USER}).")
-        if usage["used_bytes"] + len(data) > QUOTA_BYTES_PER_USER:
+        if usage["used_bytes"] + stored_size > QUOTA_BYTES_PER_USER:
             raise V55Error(
                 "Quota dépassé : "
                 f"{usage['used_bytes']} / {QUOTA_BYTES_PER_USER} octets "
                 "déjà utilisés.")
-        file_id = self.db.execute(
-            "INSERT INTO v55_files(owner_id, name, content_type, size,"
-            " sha256, visibility, data, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (user.id, name, FILE_TYPES[extension], len(data), digest,
-             visibility, sqlite3.Binary(data), iso(utcnow())))
+        if passphrase:
+            # Insertion en deux temps dans une transaction : l'id
+            # (lié au contexte authentifié) est réservé, puis le
+            # chiffré remplace le placeholder ; un échec ne laisse
+            # aucune ligne partielle visible.
+            with self.db.transaction():
+                file_id = self.db.execute(
+                    "INSERT INTO v55_files(owner_id, name, content_type,"
+                    " size, sha256, visibility, data, encrypted,"
+                    " created_at) VALUES (?, ?, ?, 0, ?, 'privé', ?, 1, ?)",
+                    (user.id, name, FILE_TYPES[extension], digest,
+                     sqlite3.Binary(b""), iso(utcnow())))
+                cipher = encrypt_bytes(
+                    data, passphrase,
+                    context=self._file_context(user.id, file_id),
+                    max_bytes=MAX_FILE_BYTES)
+                self.db.execute(
+                    "UPDATE v55_files SET data = ?, size = ? WHERE id = ?",
+                    (sqlite3.Binary(cipher), len(cipher), file_id))
+        else:
+            file_id = self.db.execute(
+                "INSERT INTO v55_files(owner_id, name, content_type, size,"
+                " sha256, visibility, data, encrypted, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                (user.id, name, FILE_TYPES[extension], len(data), digest,
+                 visibility, sqlite3.Binary(data), iso(utcnow())))
         self.db.audit("v55.fichier.depose", user.id, user.username,
-                      f"{name} ({len(data)} octets, {visibility})", ip)
+                      f"{name} ({len(data)} octets, {visibility}"
+                      f"{', chiffré' if passphrase else ''})", ip)
         return file_id
 
     def list_files(self, user, page=1, per_page=PAGE_SIZE_DEFAULT,
@@ -1236,28 +1343,109 @@ class V55Service:
         paging = _paginate(total, page, per_page)
         rows = [dict(r) for r in self.db.query(
             "SELECT f.id, f.owner_id, f.name, f.content_type, f.size,"
-            " f.sha256, f.visibility, f.downloads, f.created_at,"
+            " f.sha256, f.visibility, f.downloads, f.encrypted,"
+            " f.created_at,"
             " u.display_name AS owner_name"
             " FROM v55_files f JOIN users u ON u.id = f.owner_id"
             f" WHERE {where} ORDER BY f.id DESC LIMIT ? OFFSET ?",
             (*params, paging["per_page"], paging["offset"]))]
         return {"items": rows, **paging, "quota": self.quota_usage(user)}
 
-    def download_file(self, user, file_id, ip=""):
+    def download_file(self, user, file_id, ip="", passphrase=None):
         row = self.db.query_one(
             "SELECT * FROM v55_files WHERE id = ?"
             " AND (owner_id = ? OR visibility = 'partagé')",
             (_bounded_int(file_id, 0, 0, 10 ** 9), user.id))
         if not row:
             raise V55Error("Fichier introuvable ou privé.")
+        if row["encrypted"]:
+            # Chiffré = propriétaire seul, même si une ligne ancienne
+            # ou altérée le dit « partagé ».
+            if row["owner_id"] != user.id:
+                raise V55Error("Fichier introuvable ou privé.")
+            if not passphrase:
+                raise V55Error(
+                    "Ce fichier est chiffré : fournissez sa phrase "
+                    "secrète pour le télécharger.")
+            data = self._decrypt_row(row, passphrase)
+        else:
+            data = bytes(row["data"])
         self.db.execute(
             "UPDATE v55_files SET downloads = downloads + 1 WHERE id = ?",
             (row["id"],))
         self.db.audit("v55.fichier.telecharge", user.id, user.username,
-                      f"{row['name']} (#{row['id']})", ip)
+                      f"{row['name']} (#{row['id']}"
+                      f"{', chiffré' if row['encrypted'] else ''})", ip)
         return {"name": row["name"], "content_type": row["content_type"],
-                "data": bytes(row["data"]), "sha256": row["sha256"],
-                "size": row["size"]}
+                "data": data, "sha256": row["sha256"],
+                "size": len(data), "encrypted": bool(row["encrypted"])}
+
+    def _owned_file_row(self, user, file_id):
+        row = self.db.query_one(
+            "SELECT * FROM v55_files WHERE id = ? AND owner_id = ?",
+            (_bounded_int(file_id, 0, 0, 10 ** 9), user.id))
+        if not row:
+            raise V55Error("Fichier introuvable ou ne vous appartenant pas.")
+        return row
+
+    def encrypt_existing_file(self, user, file_id, passphrase, ip=""):
+        """Migration : chiffre en place un fichier clair privé."""
+        with self.db.serialized():
+            row = self._owned_file_row(user, file_id)
+            if row["encrypted"]:
+                raise V55Error("Ce fichier est déjà chiffré.")
+            if row["visibility"] == "partagé":
+                raise V55Error(
+                    "Un fichier partagé ne peut pas être chiffré : "
+                    "re-déposez-le en privé avec une phrase secrète.")
+            if not passphrase or not isinstance(passphrase, str):
+                raise V55Error("Phrase secrète requise.")
+            self._validate_passphrase(user, passphrase)
+            if self.quota_usage(user)["used_bytes"] + 100 \
+                    > QUOTA_BYTES_PER_USER:
+                raise V55Error("Quota dépassé : chiffrement refusé.")
+            plain = bytes(row["data"])
+            cipher = encrypt_bytes(
+                plain, passphrase,
+                context=self._file_context(user.id, row["id"]),
+                max_bytes=MAX_FILE_BYTES)
+            self.db.execute(
+                "UPDATE v55_files SET data = ?, size = ?, encrypted = 1"
+                " WHERE id = ?",
+                (sqlite3.Binary(cipher), len(cipher), row["id"]))
+            self.db.audit("v55.fichier.chiffre", user.id, user.username,
+                          f"{row['name']} (#{row['id']}, migration)", ip)
+            return row["id"]
+
+    def rotate_file_passphrase(self, user, file_id, old_passphrase,
+                               new_passphrase, ip=""):
+        """Rotation : re-chiffre sous une nouvelle phrase (sel et
+        nonce frais, ancien MAC vérifié avant toute écriture)."""
+        with self.db.serialized():
+            row = self._owned_file_row(user, file_id)
+            if not row["encrypted"]:
+                raise V55Error("Ce fichier n'est pas chiffré.")
+            if not new_passphrase or not isinstance(new_passphrase, str):
+                raise V55Error("Nouvelle phrase secrète requise.")
+            self._validate_passphrase(user, new_passphrase)
+            out = io.BytesIO()
+            try:
+                rotate_stream(
+                    io.BytesIO(bytes(row["data"])), out,
+                    old_passphrase or "", new_passphrase,
+                    context=self._file_context(user.id, row["id"]),
+                    max_bytes=MAX_FILE_BYTES)
+            except FileCryptoError:
+                raise V55Error(
+                    "Fichier chiffré illisible ou clé incorrecte."
+                ) from None
+            cipher = out.getvalue()
+            self.db.execute(
+                "UPDATE v55_files SET data = ?, size = ? WHERE id = ?",
+                (sqlite3.Binary(cipher), len(cipher), row["id"]))
+            self.db.audit("v55.fichier.rotation", user.id, user.username,
+                          f"{row['name']} (#{row['id']})", ip)
+            return row["id"]
 
     def delete_file(self, user, file_id, ip=""):
         row = self.db.query_one(
@@ -1882,12 +2070,18 @@ class V55Service:
             items = []
             for row in self.db.query(
                     "SELECT name, content_type, size, sha256, visibility,"
-                    " created_at, data FROM v55_files WHERE owner_id = ?"
+                    " created_at, data, encrypted FROM v55_files"
+                    " WHERE owner_id = ?"
                     " ORDER BY id LIMIT ?", (user.id, MAX_IMPORT_ITEMS)):
                 item = {key: row[key] for key in
                         ("name", "content_type", "size", "sha256",
                          "visibility", "created_at")}
-                if include_data:
+                item["encrypted"] = bool(row["encrypted"])
+                # Un chiffré n'est jamais exporté en données : sans la
+                # phrase il serait inutilisable, et l'export ne doit
+                # pas devenir un canal de contournement. Téléchargez
+                # déchiffré puis re-déposez si besoin.
+                if include_data and not row["encrypted"]:
                     item["data_b64"] = base64.b64encode(
                         bytes(row["data"])).decode("ascii")
                 items.append(item)
@@ -2017,6 +2211,10 @@ class V55Service:
             if item.get("enabled") is False:
                 self.toggle_visual_rule(user, rule_id, ip)
         elif module == "fichiers":
+            if item.get("encrypted"):
+                raise V55Error(
+                    "Fichier chiffré non importable : déposez-le "
+                    "depuis la page Fichiers avec sa phrase secrète.")
             encoded = item.get("data_b64")
             if not encoded:
                 raise V55Error("Fichier sans contenu (data_b64 absent).")
