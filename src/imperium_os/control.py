@@ -111,6 +111,7 @@ class ControlService:
         self.db = db
         self.empire = empire
         self._vault_sessions: dict[str, dict] = {}
+        self._vault_failures: dict[int, list[float]] = {}
         self._api_hits: dict[int, list[float]] = {}
         self._lock = threading.Lock()
 
@@ -196,9 +197,10 @@ class ControlService:
                            "texte": f"{open_polls['n']} vote(s) mondial(aux) "
                                     "en cours.",
                            "lien": "/polls"})
-        events = self.db.query(
+        # Audit détaillé : réservé à audit.view (V5, M3).
+        events = (self.db.query(
             "SELECT created_at, actor_username, event, details FROM audit_log"
-            " ORDER BY id DESC LIMIT 15")
+            " ORDER BY id DESC LIMIT 15") if actor.can("audit.view") else [])
         sessions = []
         if actor.can("overdrive.view"):
             sessions = [dict(r) for r in self.db.query(
@@ -225,9 +227,10 @@ class ControlService:
         """Briefing 7874 : depuis la dernière connexion de ce compte."""
         self._require(actor, "control.view")
         since = actor.previous_login_at or actor.created_at
-        events = self.db.query(
+        events = (self.db.query(
             "SELECT created_at, actor_username, event, details FROM audit_log"
             " WHERE created_at > ? ORDER BY id DESC LIMIT 20", (since,))
+            if actor.can("audit.view") else [])
         pending = self.db.query(
             "SELECT id, title, status, decision_date FROM decisions"
             " WHERE status IN ('À VÉRIFIER', 'PROPOSÉ')"
@@ -403,9 +406,13 @@ class ControlService:
         closes = _clean(closes_at, 40) or None
         if closes:
             try:
-                datetime.fromisoformat(closes.replace("Z", "+00:00"))
+                parsed = datetime.fromisoformat(
+                    closes.replace("Z", "+00:00"))
             except ValueError as exc:
                 raise ControlError("Date de clôture invalide.") from exc
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            closes = iso(parsed.astimezone(timezone.utc))
         poll_id = self.db.execute(
             "INSERT INTO polls(question, description, allow_change, closes_at,"
             " created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
@@ -514,16 +521,32 @@ class ControlService:
         meta = self.db.query_one("SELECT * FROM vault_meta WHERE id = 1")
         if meta is None:
             raise ControlError("Le coffre-fort n'est pas encore initialisé.")
+        now_ts = time.time()
+        with self._lock:
+            failures = [t for t in self._vault_failures.get(actor.id, [])
+                        if now_ts - t < 900]
+            self._vault_failures[actor.id] = failures
+        if len(failures) >= 5:
+            self.db.audit("coffre.bloque", actor.id, actor.username,
+                          "Déverrouillage du coffre temporairement bloqué "
+                          "(trop d'échecs).", ip)
+            raise ControlError(
+                "Trop d'échecs : coffre verrouillé 15 minutes.")
         keys = vault_unlock_keys(password, meta["salt"], meta["verifier"],
                                  meta["iterations"])
         if keys is None:
+            with self._lock:
+                self._vault_failures.setdefault(actor.id, []).append(now_ts)
             self.db.audit("coffre.echec", actor.id, actor.username,
                           "Échec de déverrouillage du coffre-fort.", ip)
             raise ControlError("Mot de passe du coffre incorrect.")
+        with self._lock:
+            self._vault_failures.pop(actor.id, None)
         token = new_token()
         with self._lock:
             self._vault_sessions[hash_token(token)] = {
                 "user_id": actor.id, "keys": keys,
+                "created": time.time(),
                 "expires": time.time() + VAULT_UNLOCK_MINUTES * 60}
         self.db.audit("coffre.deverrouille", actor.id, actor.username,
                       "Coffre-fort déverrouillé (session courte).", ip)
@@ -538,7 +561,10 @@ class ControlService:
                 self._vault_sessions.pop(hash_token(token or ""), None)
                 raise ControlError(
                     "Coffre verrouillé ou session expirée : déverrouillez-le.")
-            session["expires"] = time.time() + VAULT_UNLOCK_MINUTES * 60
+            # Glissant mais plafonné : 30 minutes absolues maximum.
+            session["expires"] = min(
+                time.time() + VAULT_UNLOCK_MINUTES * 60,
+                session.get("created", time.time()) + 1800)
             return session["keys"]
 
     def vault_is_unlocked(self, actor: User, token: str) -> bool:
@@ -548,7 +574,13 @@ class ControlService:
         except ControlError:
             return False
 
+    def seal_vault(self) -> None:
+        """Mode siège : toutes les sessions de coffre sont purgées."""
+        with self._lock:
+            self._vault_sessions.clear()
+
     def vault_lock(self, actor: User, token: str, ip: str = "") -> None:
+        self._require(actor, "vault.manage")
         with self._lock:
             self._vault_sessions.pop(hash_token(token or ""), None)
         self.db.audit("coffre.verrouille", actor.id, actor.username,

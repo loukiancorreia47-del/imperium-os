@@ -14,6 +14,9 @@ Schéma versionné via PRAGMA user_version :
   versions, territoires, économie, unités, renseignement, Constitution
   vivante, simulation étiquetée, presse-papier/fichiers partagés, sauvegardes
   planifiées, WebAuthn, mode siège.
+- v6 (IMPERIUM OS V5) : objectifs, maintenance (équipements/interventions),
+  calendrier, automatisations, journal de qualité, focus, webhooks,
+  recherche plein texte FTS5, index de performance.
 Une base existante est migrée en place, sans perte.
 """
 from __future__ import annotations
@@ -25,7 +28,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS users (
@@ -506,6 +509,100 @@ CREATE INDEX IF NOT EXISTS idx_missions_guardian ON guardian_missions(guardian, 
 CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_actions(status, created_at DESC);
 """
 
+SCHEMA_V6 = """
+CREATE TABLE IF NOT EXISTS goals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT 'Autre',
+    status TEXT NOT NULL DEFAULT 'EN COURS'
+        CHECK (status IN ('EN COURS','EN PAUSE','TERMINÉ','ABANDONNÉ')),
+    progress INTEGER NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+    target_date TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goal_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id INTEGER NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+    position INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS equipment (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL, code TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    criticality TEXT NOT NULL DEFAULT 'Normale',
+    status TEXT NOT NULL DEFAULT 'À vérifier',
+    notes TEXT NOT NULL DEFAULT '',
+    interval_days INTEGER NOT NULL DEFAULT 0,
+    last_service TEXT NOT NULL DEFAULT '',
+    next_service TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS interventions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    equipment_id INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'Préventive',
+    status TEXT NOT NULL DEFAULT 'Planifiée',
+    planned_date TEXT NOT NULL DEFAULT '', done_date TEXT NOT NULL DEFAULT '',
+    duration_min INTEGER NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS calendar_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'Autre', notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS automations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL, trigger_kind TEXT NOT NULL, action_kind TEXT NOT NULL,
+    action_value TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+    last_run TEXT, run_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS quality_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL, kind TEXT NOT NULL,
+    summary TEXT NOT NULL, details TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS focus_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    minutes INTEGER NOT NULL, task TEXT NOT NULL DEFAULT '',
+    completed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webhooks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL, url TEXT NOT NULL, event TEXT NOT NULL DEFAULT 'test',
+    secret TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    last_status TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, target_date);
+CREATE INDEX IF NOT EXISTS idx_goal_steps_goal ON goal_steps(goal_id, position);
+CREATE INDEX IF NOT EXISTS idx_equipment_next ON equipment(next_service);
+CREATE INDEX IF NOT EXISTS idx_interventions_eq ON interventions(equipment_id, status);
+CREATE INDEX IF NOT EXISTS idx_events_start ON calendar_events(starts_at);
+CREATE INDEX IF NOT EXISTS idx_quality_created ON quality_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_focus_user ON focus_sessions(user_id, completed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_log(event, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_user ON chat_messages(user_id, id);
+CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read_at, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_documents_updated ON documents(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_decisions_date ON decisions(decision_date DESC);
+"""
+
+# Index plein texte : créé séparément car FTS5 peut être absent de certains
+# SQLite (Windows anciens) ; l'absence est gérée, jamais fatale.
+SCHEMA_FTS = """
+CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+    kind, ref, title, body, status, tokenize='unicode61 remove_diacritics 2')
+"""
+
 _ROMAN = ("I", "II", "III", "IV", "V", "VI")
 
 
@@ -531,10 +628,17 @@ class Database:
         self.initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        conn = sqlite3.connect(str(self.path), check_same_thread=False,
+                               timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
+        # V5 robustesse : attendre un verrou plutôt qu'échouer, durabilité
+        # équilibrée (WAL + NORMAL = sûr et rapide), cache 8 Mio.
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA cache_size = -8000")
+        conn.execute("PRAGMA temp_store = MEMORY")
         return conn
 
     def initialize(self) -> None:
@@ -551,12 +655,57 @@ class Database:
                     self._migrate_v4(conn)
                 if version < 5:
                     self._migrate_v5(conn)
+                if version < 6:
+                    self._migrate_v6(conn)
                 if version < SCHEMA_VERSION:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                conn.commit()
+                # Hygiène V5 : purges bornées, jamais de données métier.
+                try:
+                    conn.execute(
+                        "DELETE FROM login_attempts WHERE created_at <"
+                        " datetime('now', '-30 days')")
+                    conn.execute(
+                        "DELETE FROM sessions WHERE expires_at <"
+                        " datetime('now')")
+                    conn.execute(
+                        "DELETE FROM login_challenges WHERE expires_at <"
+                        " datetime('now')")
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
             finally:
                 if self._memory is None:
                     conn.close()
+            try:
+                conn2 = self._memory or self._connect()
+                try:
+                    conn2.executescript("""
+CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash);
+CREATE INDEX IF NOT EXISTS idx_personnel_dept ON personnel(department_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_decisions_title ON decisions(title COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_documents_title ON documents(title COLLATE NOCASE);
+""")
+                    conn2.commit()
+                finally:
+                    if self._memory is None:
+                        conn2.close()
+            except Exception:
+                pass
+            self._harden_permissions()
+
+    def _harden_permissions(self) -> None:
+        """Base et journaux WAL en 0600 quand l'OS le permet (V5).
+
+        Windows ignore l'essentiel des bits POSIX : échec silencieux,
+        la protection y repose sur le profil utilisateur."""
+        if str(self.path) == ":memory:":
+            return
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(str(self.path) + suffix, 0o600)
+            except OSError:
+                pass
 
     def _migrate_v2(self, conn: sqlite3.Connection) -> None:
         existing = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
@@ -666,6 +815,34 @@ class Database:
             " 'Source unique : correspondance du Chandelier. Aucun nom d''infiltré livré.', ?, ?"
             " WHERE NOT EXISTS (SELECT 1 FROM intel_dossiers WHERE subject LIKE 'Alejandro Salazar%')",
             (now, now))
+
+    def _migrate_v6(self, conn: sqlite3.Connection) -> None:
+        # Colonnes de durcissement V5 (idempotent).
+        for table, column, definition in (
+                ("login_challenges", "attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("users", "last_totp_counter", "INTEGER NOT NULL DEFAULT -1")):
+            existing = {row[1] for row in conn.execute(
+                f"PRAGMA table_info({table})")}
+            if existing and column not in existing:
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        try:
+            # Un seul EMPEREUR, garanti par la base (anti-course /setup).
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_one_emperor"
+                " ON users(role) WHERE role = 'EMPEREUR'")
+        except sqlite3.Error:
+            pass
+        # Idempotent : tables nouvelles + index, aucune donnée touchée.
+        conn.executescript(SCHEMA_V2)
+        conn.executescript(SCHEMA_V3)
+        conn.executescript(SCHEMA_V4)
+        conn.executescript(SCHEMA_V5)
+        conn.executescript(SCHEMA_V6)
+        try:
+            conn.executescript(SCHEMA_FTS)
+        except sqlite3.Error:
+            pass  # FTS5 absent : la recherche retombe sur LIKE (honnête).
 
     def schema_version(self) -> int:
         row = self.query_one("PRAGMA user_version")

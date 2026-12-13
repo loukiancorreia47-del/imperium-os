@@ -35,8 +35,19 @@ ARCHIVE_CATEGORIES = (
 CONFIDENTIAL_CATEGORY = "11 — Documents confidentiels"
 
 
-def _clean(value: str, limit: int) -> str:
-    return (value or "").strip()[:limit]
+
+def _like(query: str) -> str:
+    """Motif LIKE littéral : %, _ et antislash de la requête ne sont pas des jokers."""
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+def _clean(value, limit: int) -> str:
+    """Texte borné ; un type inattendu (JSON API) est converti, pas planté."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = str(value)
+    return value.strip()[:limit]
 
 
 class ModuleError(IdentityError):
@@ -100,8 +111,9 @@ class EmpireService:
 
     def get_decision(self, actor: User, decision_id: int):
         self._require(actor, "decisions.view")
-        return self.db.query_one("SELECT * FROM decisions WHERE id = ?",
-                                 (decision_id,))
+        return self.db.query_one(
+            "SELECT * FROM decisions WHERE id = ? AND deleted_at IS NULL",
+            (decision_id,))
 
     def _decision_fields(self, title, decision_date, body, status, author):
         title = _clean(title, 200)
@@ -171,8 +183,8 @@ class EmpireService:
             sql += " AND category = ?"
             args.append(category)
         if query.strip():
-            sql += " AND (title LIKE ? OR content LIKE ?)"
-            like = f"%{query.strip()}%"
+            sql += " AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')"
+            like = _like(query.strip())
             args.extend([like, like])
         return self.db.query(sql + " ORDER BY updated_at DESC, id DESC",
                              tuple(args))
@@ -181,8 +193,8 @@ class EmpireService:
         self._require(actor, "archives.view")
         clause, params = self._visible_category_clause(actor)
         return self.db.query_one(
-            "SELECT * FROM documents WHERE id = ?" + clause,
-            (document_id, *params))
+            "SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL"
+            + clause, (document_id, *params))
 
     def _document_fields(self, actor, title, category, status, content):
         title = _clean(title, 200)
@@ -334,25 +346,25 @@ class EmpireService:
                  "departments": []}
         if len(query) < 2:
             return empty
-        like = f"%{query}%"
+        like = _like(query)
         clause, params = self._visible_category_clause(actor)
         return {
             "decisions": self.db.query(
-                "SELECT * FROM decisions WHERE deleted_at IS NULL AND (title LIKE ? OR body LIKE ?"
-                " OR author LIKE ?) ORDER BY decision_date DESC LIMIT 25",
+                "SELECT * FROM decisions WHERE deleted_at IS NULL AND (title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\'"
+                " OR author LIKE ? ESCAPE '\\') ORDER BY decision_date DESC LIMIT 25",
                 (like, like, like)),
             "documents": self.db.query(
-                "SELECT * FROM documents WHERE deleted_at IS NULL AND (title LIKE ? OR content LIKE ?)"
+                "SELECT * FROM documents WHERE deleted_at IS NULL AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')"
                 + clause + " ORDER BY updated_at DESC LIMIT 25",
                 (like, like, *params)),
             "personnel": self.db.query(
                 "SELECT p.*, d.name AS department_name FROM personnel p"
                 " LEFT JOIN departments d ON d.id = p.department_id"
-                " WHERE p.name LIKE ? OR p.function LIKE ? OR p.rank LIKE ?"
+                " WHERE p.name LIKE ? ESCAPE '\\' OR p.function LIKE ? ESCAPE '\\' OR p.rank LIKE ? ESCAPE '\\'"
                 " ORDER BY p.name LIMIT 25", (like, like, like)),
             "departments": self.db.query(
-                "SELECT * FROM departments WHERE name LIKE ? OR director LIKE ?"
-                " OR description LIKE ? ORDER BY position LIMIT 25",
+                "SELECT * FROM departments WHERE name LIKE ? ESCAPE '\\' OR director LIKE ? ESCAPE '\\'"
+                " OR description LIKE ? ESCAPE '\\' ORDER BY position LIMIT 25",
                 (like, like, like)),
         }
 

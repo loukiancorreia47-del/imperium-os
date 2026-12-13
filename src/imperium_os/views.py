@@ -81,7 +81,7 @@ CSS = """
 --bg:#06070c;--bg2:#0b0d17;--panel:#101322;--panel2:#161a2e;--panel3:#1c2138;
 --line:#2b3050;--line-soft:rgba(212,175,55,.16);
 --gold:#d4af37;--gold2:#f3d97b;--gold3:#8a6d1f;
---text:#f0eddf;--muted:#a7adc4;--faint:#6e7592;
+--text:#f0eddf;--muted:#a7adc4;--faint:#8b92ad;
 --danger:#ff5d6c;--ok:#3ddc97;--warn:#ffb84d;--info:#5db9ff;--violet:#b79cff;
 --shadow:0 24px 60px rgba(0,0,0,.55);--radius:18px;
 --serif:Georgia,"Times New Roman","Palatino Linotype",serif;
@@ -337,6 +337,102 @@ code.secret{font-size:1.12rem;letter-spacing:.1em;color:var(--gold2);word-break:
 }
 """
 
+CSS50 = """
+/* ---- V5 : accessibilité et modules ---- */
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;
+ clip:rect(0 0 0 0);white-space:nowrap}
+:focus-visible{outline:3px solid var(--gold2);outline-offset:2px;border-radius:6px}
+.skip-link{position:absolute;left:-9999px;top:0;background:var(--gold);
+ color:#171106;padding:.6rem 1rem;z-index:100;font-weight:800}
+.skip-link:focus{left:0}
+.progress{height:10px;border-radius:99px;background:rgba(255,255,255,.08);
+ overflow:hidden;margin:.6rem 0}
+.progress>span{display:block;height:100%;border-radius:99px;
+ background:linear-gradient(90deg,var(--gold3),var(--gold2));
+ transition:width .4s ease}
+.checklist{list-style:none;margin:.8rem 0;display:grid;gap:.45rem}
+.checklist li{display:flex;align-items:center;gap:.6rem}
+.inline{display:inline}.inline-form{display:flex;gap:.6rem;flex-wrap:wrap;
+ align-items:end;margin-top:.8rem}
+.link-card{display:block;color:inherit}
+.link-card:hover{border-color:var(--gold3);text-decoration:none}
+.stats-grid{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+table.calendar td{vertical-align:top;min-width:110px;height:92px}
+.cal-day{font-weight:800;color:var(--gold2);margin-bottom:.3rem}
+.cal-item{font-size:.8rem;margin:.25rem 0;word-break:break-word}
+.spark{display:flex;align-items:flex-end;gap:3px;height:90px}
+.spark-bar{flex:1;background:linear-gradient(180deg,var(--gold2),var(--gold3));
+ border-radius:3px 3px 0 0;min-height:4px}
+.focus-card{text-align:center}
+.focus-clock{font-family:var(--serif);font-size:4.2rem;color:var(--gold2);
+ letter-spacing:.08em;margin:1rem 0}
+.wall{text-align:center}
+.wall-clock{font-family:var(--serif);font-size:clamp(3rem,12vw,7rem);
+ color:var(--gold2);letter-spacing:.06em;line-height:1.1}
+.wall-date{color:var(--muted);font-size:1.2rem;text-transform:capitalize;
+ margin-bottom:2rem}
+.badge.err-b{background:rgba(255,93,108,.18);color:#ffb3ba;
+ border:1px solid rgba(255,93,108,.5)}
+@media(max-width:920px){
+ table.calendar td{min-width:86px;height:auto}
+ .focus-clock{font-size:3rem}
+ main{overflow-x:hidden}
+}
+/* V5 accessibilité / responsive / impression */
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+img,svg,canvas,video{max-width:100%;height:auto}
+input,select,textarea,button{font:inherit}
+button,.btn{min-height:40px}
+@media(max-width:640px){
+ .grid{grid-template-columns:1fr}
+ .form-grid{grid-template-columns:1fr}
+ h1{font-size:1.7rem}
+ .chat-form{flex-direction:column}
+ .chat-form .btn{align-self:stretch}
+ table{font-size:.88rem}
+}
+@media(prefers-reduced-motion:reduce){
+ *,*::before,*::after{animation-duration:.001s!important;
+  animation-iteration-count:1!important;transition-duration:.001s!important;
+  scroll-behavior:auto!important}
+}
+@media print{
+ .sidebar,.skip-link,.chat-form,form{display:none!important}
+ body{background:#fff;color:#111}
+ main{margin:0;padding:0}
+ .card{border:1px solid #999;break-inside:avoid}
+ a{color:#111;text-decoration:none}
+}
+/* Boucle 4 (audit interface) : navigation défilante, mobile, contrastes */
+.sidebar{overflow-y:auto;scrollbar-width:thin;
+ scrollbar-color:rgba(212,175,55,.4) transparent}
+.sidebar nav{display:flex;flex-direction:column;gap:.4rem;min-height:100%}
+button:disabled,.btn:disabled{opacity:.45;cursor:not-allowed}
+.notif-badge{background:#c81e2b}
+body.theme-clair{--danger:#b4232f;--ok:#0c6b45;--warn:#8a5a00;
+ --info:#0b5cad;--violet:#5b3ea8;--faint:#6d6248}
+body.theme-clair .alert.err{background:rgba(180,35,47,.1);color:#8f1d27;
+ border-color:rgba(180,35,47,.45)}
+body.theme-clair .alert.ok{background:rgba(12,107,69,.1);color:#0a5c3c;
+ border-color:rgba(12,107,69,.45)}
+body.theme-clair .msg.user{background:#efe3bd;color:#241d0e}
+body.theme-clair .empty{background:rgba(255,253,244,.7)}
+body.theme-clair .badge.on{background:rgba(12,107,69,.14);color:#0a5c3c}
+body.theme-clair .badge.off{background:rgba(180,35,47,.12);color:#8f1d27}
+body.theme-clair .badge.warn{background:rgba(138,90,0,.14);color:#7a4e00}
+body.theme-clair .badge.info{background:rgba(11,92,173,.12);color:#0a4d8f}
+body.theme-clair .throne{color:#f0eddf}
+body.theme-clair .throne h1,body.theme-clair .throne .muted{color:#f0eddf}
+@media(max-width:920px){
+ .sidebar{overflow-x:auto;overflow-y:hidden;flex-wrap:nowrap;
+  max-height:76px;scrollbar-width:none}
+ .sidebar nav{flex-direction:row;align-items:center;min-height:0}
+ .navlink{white-space:nowrap;min-height:44px}
+ .sidebar-foot{flex:none}
+ .brand{flex:none}
+}
+"""
+
 INTRO_JS = """
 (function(){
   var intro=document.getElementById('intro');
@@ -395,35 +491,108 @@ CHAT_JS = """
     var body=new URLSearchParams();
     body.set('csrf',form.querySelector('input[name=csrf]').value);
     body.set('message',text);
-    fetch('/chat/message',{method:'POST',
+    function finish(meta,metaClass,replyText){
+      clearInterval(timer);typing.remove();
+      bubble('assistant',meta,metaClass,replyText);
+      if(window.__imperiumSpeak)window.__imperiumSpeak(replyText);
+      input.disabled=false;input.focus();}
+    function fail(msg){clearInterval(timer);typing.remove();
+      bubble('assistant','7874','src-systeme',msg);
+      input.disabled=false;input.focus();}
+    // Flux V5 : la réponse s'écrit en direct (NDJSON chunked).
+    fetch('/chat/stream',{method:'POST',
       headers:{'Content-Type':'application/x-www-form-urlencoded'},
       body:body.toString()})
-    .then(function(r){return r.json().then(function(d){
-      return {ok:r.ok,data:d};});})
-    .then(function(res){
-      clearInterval(timer);typing.remove();
-      if(!res.ok){bubble('assistant','7874','src-systeme',
-        res.data.error||'Requête refusée.');return;}
-      var meta=res.data.source==='ollama'
-        ? '7874 · modèle local '+res.data.model
-        : '7874 · réponse système (sans IA)';
-      bubble('assistant',meta,'src-'+res.data.source,res.data.reply);
-      if(window.__imperiumSpeak)window.__imperiumSpeak(res.data.reply);})
-    .catch(function(){clearInterval(timer);typing.remove();
-      bubble('assistant','7874','src-systeme',
-        'Liaison interrompue avec IMPERIUM OS. Rechargez la page.');})
-    .finally(function(){input.disabled=false;input.focus();});
-  });
+    .then(function(r){
+      if(!r.ok||!r.body||!r.body.getReader){
+        return r.json().then(function(d){
+          fail(d.error||'Requête refusée.');});}
+      var reader=r.body.getReader();
+      var decoder=new TextDecoder();
+      var buffer='';var replyText='';var live=null;var doneEvent=null;
+      function handle(ev){
+        if(ev.type==='delta'){
+          if(ev.replace)replyText=ev.text;else replyText+=ev.text;
+          if(!live){clearInterval(timer);typing.remove();
+            live=bubble('assistant','Ordinateur Impérial 7874','','');}
+          live.lastChild.textContent=replyText;scroll();}
+        else if(ev.type==='done'){doneEvent=ev;}}
+      function pump(){
+        return reader.read().then(function(chunk){
+          if(chunk.done){
+            if(buffer.trim()){try{handle(JSON.parse(buffer));}catch(e){}}
+            if(doneEvent){
+              var meta=doneEvent.source==='ollama'
+                ? '7874 · modèle local '+doneEvent.model
+                : '7874 · réponse système (sans IA)';
+              if(live){live.querySelector('.msg-meta').textContent=meta;
+                live.querySelector('.msg-meta').className=
+                  'msg-meta src-'+doneEvent.source;
+                live.lastChild.textContent=doneEvent.reply||replyText;
+                clearInterval(timer);
+                if(window.__imperiumSpeak)
+                  window.__imperiumSpeak(doneEvent.reply||replyText);
+                input.disabled=false;input.focus();}
+              else finish(meta,'src-'+doneEvent.source,
+                doneEvent.reply||replyText);}
+            else fail('Flux interrompu. Rechargez la page.');
+            return;}
+          buffer+=decoder.decode(chunk.value,{stream:true});
+          var lines=buffer.split('\n');buffer=lines.pop();
+          lines.forEach(function(line){
+            if(line.trim()){try{handle(JSON.parse(line));}catch(e){}}});
+          return pump();});}
+      return pump();})
+    .catch(function(){
+      fail('Liaison interrompue avec IMPERIUM OS. Rechargez la page.');});
 })();
 """
 
+
+
+A11Y_JS = """
+(function(){
+  // Associe chaque label frère à son champ (nom accessible lecteur d'écran).
+  var n=0;
+  document.querySelectorAll('label:not([for])').forEach(function(label){
+    if(label.querySelector('input,select,textarea'))return;
+    var el=label.nextElementSibling;
+    while(el&&!/INPUT|SELECT|TEXTAREA/.test(el.tagName))el=el.nextElementSibling;
+    if(!el)return;
+    if(!el.id)el.id='champ-'+(++n);
+    label.setAttribute('for',el.id);});
+  document.querySelectorAll('input[placeholder],textarea[placeholder]')
+    .forEach(function(el){
+      if(!el.getAttribute('aria-label')&&!el.id)
+        el.setAttribute('aria-label',el.getAttribute('placeholder'));});
+  // Anti-double-soumission + confirmation des actions destructrices.
+  document.querySelectorAll('form[method="post"],form[method="POST"]')
+    .forEach(function(form){
+      form.addEventListener('submit',function(e){
+        var btn=form.querySelector('button[type="submit"],button:not([type])');
+        var label=btn?btn.textContent.trim():'';
+        if(/^(Supprimer|Révoquer|Effacer|Détruire)/.test(label)
+           &&!form.dataset.confirme){
+          if(!window.confirm(label+' — confirmez-vous, Votre Majesté ?')){
+            e.preventDefault();return;}
+          form.dataset.confirme='1';}
+        if(form.dataset.envoi){e.preventDefault();return;}
+        form.dataset.envoi='1';
+        setTimeout(function(){
+          form.querySelectorAll('button[type="submit"]').forEach(
+            function(b){b.disabled=true;});},0);});});
+})();
+"""
 
 def esc(value) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
 def _alert(message: str, kind: str = "err") -> str:
-    return f'<div class="alert {kind}">{esc(message)}</div>' if message else ""
+    if not message:
+        return ""
+    role = "alert" if kind == "err" else "status"
+    return f'<div class="alert {kind}" role="{role}">{esc(message)}</div>' 
 
 
 def _head(title: str) -> str:
@@ -435,7 +604,7 @@ def _head(title: str) -> str:
 <link rel="icon" href="{FAVICON}">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#0b0c14">
-<style>{CSS}{CSS25}</style></head>"""
+<style>{CSS}{CSS25}{CSS50}</style></head>"""
 
 
 def layout(title: str, body: str, user=None, csrf: str = "",
@@ -449,7 +618,7 @@ def layout(title: str, body: str, user=None, csrf: str = "",
             return f'<a class="{cls}" href="{path}">{_icon(icon)}{label}</a>'
 
         sidebar = f"""
-        <aside class="sidebar">
+        <aside class="sidebar"><nav aria-label="Navigation impériale">
           <div class="brand">{CREST_SVG}
             <div><div class="brand-name">IMPERIUM <span class="gold">OS</span></div>
             <div class="brand-sub">ORDINATEUR 7874</div></div>
@@ -495,6 +664,18 @@ def layout(title: str, body: str, user=None, csrf: str = "",
           {link('/throne', 'control', 'Mode trône', 'throne.view')}
           {link('/atelier', 'search', 'Atelier 7874', 'atelier.view')}
           {link('/security30', 'users', "Sécurité d'État", 'security30.manage')}
+          <div class="nav-section">V5</div>
+          {link('/v5', 'control', 'Centre V5', 'v5.view')}
+          {link('/goals', 'decisions', 'Objectifs impériaux', 'goals.view')}
+          {link('/maintenance', 'system', 'Maintenance', 'maintenance.view')}
+          {link('/calendar', 'audit', 'Calendrier impérial', 'calendar.view')}
+          {link('/stats', 'control', 'Statistiques', 'stats.view')}
+          {link('/automations', 'settings', 'Automatisations', 'automations.manage')}
+          {link('/quality', 'vault', 'Qualité et intégrité', 'quality.manage')}
+          {link('/focus', 'chat', 'Concentration', 'focus.view')}
+          {link('/wall', 'globe', 'Écran mural', 'wall.view')}
+          {link('/fulltext', 'search', 'Recherche plein texte', 'search.view')}
+          {link('/webhooks', 'control', 'Webhooks signés', 'webhooks.manage')}
           <div class="nav-section">Système</div>
           {link('/notifications', 'notifications', 'Notifications' + (f' <span class="notif-badge">{unread}</span>' if unread else ''), 'notifications.view')}
           {link('/vault', 'vault', 'Coffre-fort', 'vault.manage')}
@@ -515,16 +696,16 @@ def layout(title: str, body: str, user=None, csrf: str = "",
               <button class="btn ghost small" type="submit">{_icon('logout')}Déconnexion</button>
             </form>
           </div>
-        </aside>"""
+        </nav></aside>"""
     theme = getattr(user, "theme", "noir-or") if user is not None else "noir-or"
     body_class = (f' class="has-sidebar theme-{esc(theme)}"'
                   if user is not None else f' class="theme-{esc(theme)}"')
     palette = PALETTE_HTML if user is not None else ""
     return f"""{_head(title)}
-<body{body_class}>{sidebar}{palette}<div class="main-wrap"><main>{body}</main>
+<body{body_class}><a class="skip-link" href="#contenu">Aller au contenu</a>{sidebar}{palette}<div class="main-wrap"><main id="contenu">{body}</main>
 <footer>IMPERIUM OS v{esc(__version__)} · <span class="gold">« Vie, peuple ensemble »</span> ·
 Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver.</footer>
-</div><script>{PALETTE_JS}</script><script>{SW_JS}</script></body></html>"""
+</div><script>{PALETTE_JS}</script><script>{A11Y_JS}</script><script>{SW_JS}</script></body></html>"""
 
 
 def intro_overlay(setup: bool = False) -> str:
@@ -540,7 +721,7 @@ def intro_overlay(setup: bool = False) -> str:
         f'<div style="animation-delay:{delay}">{text}</div>'
         for text, _cls, delay in lines)
     return f"""
-    <div id="intro" aria-hidden="true">
+    <div id="intro" role="presentation">
       {CREST_SVG}
       <div>
         <div class="intro-title">IMPERIUM <span class="gold">OS</span></div>
@@ -1481,7 +1662,7 @@ def chat_page(user, csrf: str, history, liaison: dict,
         </div>
         {clear}
       </div>
-      <div class="chat-log" id="chat-log">{log_html}</div>
+      <div class="chat-log" id="chat-log" role="log" aria-live="polite" aria-label="Conversation avec 7874">{log_html}</div>
       <form class="chat-form" id="chat-form" method="post" action="/chat">
         <input type="hidden" name="csrf" value="{esc(csrf)}">
         <textarea id="chat-input" name="message" rows="2" maxlength="2000"

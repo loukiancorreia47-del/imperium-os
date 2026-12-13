@@ -4,6 +4,38 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## V5 — livrée localement (nuit du 2026-12-13)
+
+Sur ordre de Sa Majesté : nouvelles fonctionnalités, stabilisation et
+boucles d'audit → correction → vérification jusqu'au matin, objectif
+dépasser un logiciel d'entreprise. Détail : `docs/ARCHITECTURE_V5.md`,
+installation : `docs/INSTALLATION_WINDOWS.md`.
+
+- **Nouveaux modules** : Centre V5, **objectifs impériaux** (étapes,
+  progression calculée), **maintenance** réelle (équipements,
+  interventions, préventif par échéance, KPI — registre vide au départ,
+  rien d'inventé), **calendrier impérial** + export `.ics`,
+  **statistiques** et exports CSV, **automatisations** si → alors
+  anti-doublon, **qualité et intégrité** (auto-réparation sûre, journal
+  de qualité), **concentration**, **écran mural**, **recherche plein
+  texte FTS5**, **webhooks signés HMAC**.
+- **Chat 7874 en flux** : la réponse du modèle local s'écrit en direct
+  dans le navigateur (NDJSON), repli système étiqueté en cas d'échec.
+- **Sécurité durcie** (audit complet) : anti-force-brute TOTP + anti-rejeu,
+  renseignement fermé aux AGENT, mise à jour ZIP bornée et confinée,
+  Pont Impérial **signé HMAC** (clé partagée, confidentiel exclu),
+  en-tête Host validé anti DNS-rebinding, liaison Ollama locale
+  uniquement, coffre bloqué après 5 échecs, mode siège étendu, API
+  expurgée, bornes anti-DoS partout, page d'erreur 500 propre.
+- **Robustesse** : `busy_timeout`, index de performance, auto-vérification
+  d'intégrité au démarrage, base en `0600`, purges bornées,
+  sauvegarde/restauration et concurrence testées, fuzzing 3 600 entrées
+  sans crash.
+- **Installation** : `INSTALLER.bat` (vérifications + raccourci bureau),
+  lanceur renforcé, HTTPS local optionnel (`--cert/--key`),
+  avertissement explicite hors loopback en HTTP clair.
+- Migration automatique v3.0 → V5 (schéma v6) sans perte, testée.
+
 ## v3.0 — MAXIMALE, livrée localement (2026-12-13)
 
 Sur ordre de Sa Majesté (« je veux tout vraiment dans la V3, et même des

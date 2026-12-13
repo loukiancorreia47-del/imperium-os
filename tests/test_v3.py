@@ -82,11 +82,16 @@ class TestMemoryBridge(V3Base):
         payload["decisions"][0]["body"] = "Texte distant différent."
         payload["notes"].append({"title": "Note distante", "body": "Bonjour",
                                   "category": "Pont"})
-        # hash volontairement recalculé comme le ferait l'autre côté
-        import hashlib
-        check = {k: v for k, v in payload.items() if k != "hash"}
-        payload["hash"] = hashlib.sha256(json.dumps(
-            check, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        # hash + signature recalculés comme le ferait l'autre côté,
+        # avec la clé partagée du Pont (V5)
+        import hashlib, hmac
+        check = {k: v for k, v in payload.items()
+                 if k not in ("hash", "signature")}
+        canonical = json.dumps(check, ensure_ascii=False, sort_keys=True)
+        payload["hash"] = hashlib.sha256(canonical.encode()).hexdigest()
+        payload["signature"] = hmac.new(
+            self.v3.bridge_key(self.emperor).encode(), canonical.encode(),
+            hashlib.sha256).hexdigest()
         result = self.v3.bridge_import(self.emperor, json.dumps(payload))
         self.assertEqual(result["conflicts"], 1)
         self.assertEqual(result["added"], 1)
@@ -322,14 +327,14 @@ class TestMigration(unittest.TestCase):
             """)
             conn.commit(); conn.close()
             db = Database(path)
-            self.assertEqual(db.schema_version(), 5)
+            self.assertEqual(db.schema_version(), 6)
             row = db.query_one("SELECT title FROM decisions")
             self.assertEqual(row["title"], "Ancienne décision")
             self.assertEqual(
                 db.query_one("SELECT COUNT(*) AS n FROM constitution_articles")["n"],
                 22)
             db2 = Database(path)  # réouverture idempotente
-            self.assertEqual(db2.schema_version(), 5)
+            self.assertEqual(db2.schema_version(), 6)
 
 
 class TestOllamaFieldFailure(V3Base):

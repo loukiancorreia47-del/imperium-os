@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -64,7 +65,11 @@ class V3Error(IdentityError):
 
 
 def _clean(value, limit=500):
-    return (value or "").strip()[:limit] if isinstance(value, str) else value
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = str(value)
+    return value.strip()[:limit]
 
 
 def _norm(text: str) -> str:
@@ -116,9 +121,10 @@ def extract_pdf_text(data: bytes) -> tuple[str, str]:
     """
     texts = []
     for m in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
-        raw = m.group(1)
+        raw = m.group(1)[:2_000_000]
         try:
-            raw = zlib.decompress(raw)
+            # Décompression bornée : une bombe zlib ne sature pas la mémoire.
+            raw = zlib.decompressobj().decompress(raw, 5_000_000)
         except zlib.error:
             pass
         for s in re.findall(rb"\((?:[^()\\]|\\.)*\)\s*Tj", raw):
@@ -257,7 +263,10 @@ class V3Service:
                                 date=(r["updated_at"] or "")[:10],
                                 link="/constitution",
                                 source="Constitution reconstituée"))
-        for r in self.db.query("SELECT * FROM intel_dossiers"):
+        # Renseignement : réservé aux détenteurs de intel.view (V5, H2).
+        intel_rows = (self.db.query("SELECT * FROM intel_dossiers")
+                      if actor.can("intel.view") else [])
+        for r in intel_rows:
             entries.append(dict(kind="Renseignement", title=r["subject"],
                                 body=r["summary"] + " " + r["evidence"],
                                 status=r["status"], date=(r["updated_at"] or "")[:10],
@@ -276,8 +285,9 @@ class V3Service:
             qtokens = _tokens(query)
             qnorm = _norm(query)
             for e in entries:
-                hay = _norm(e["title"] + " " + e["body"])
-                score = sum(3 if t in _norm(e["title"]) else 1
+                title_norm = _norm(e["title"])
+                hay = title_norm + " " + _norm((e["body"] or "")[:4000])
+                score = sum(3 if t in title_norm else 1
                             for t in qtokens if t in hay)
                 if qnorm and qnorm in hay:
                     score += 5
@@ -328,6 +338,18 @@ class V3Service:
             if str(self.db.path) != ":memory:" else ""
         return self.setting("bridge_folder", default)
 
+    def bridge_key(self, actor: User) -> str:
+        """Clé HMAC partagée du Pont : générée localement, à transmettre
+        une fois à l'Ordinateur Impérial externe par Sa Majesté. Sans elle,
+        un tiers écrivant dans le dossier synchronisé ne peut pas signer."""
+        self._require(actor, "bridge.manage")
+        key = self.setting("bridge_key")
+        if not key:
+            import secrets as _secrets
+            key = _secrets.token_hex(32)
+            self.set_setting(actor, "bridge_key", key)
+        return key
+
     def bridge_export_payload(self, actor: User) -> dict:
         self._require(actor, "bridge.manage")
         def rows(sql):
@@ -336,17 +358,28 @@ class V3Service:
             "format": BRIDGE_FORMAT, "version": __version__,
             "exported_at": iso(utcnow()), "exported_by": actor.username,
             "decisions": rows("SELECT title, decision_date, body, status, author FROM decisions WHERE deleted_at IS NULL"),
-            "documents": rows("SELECT title, category, status, content FROM documents WHERE deleted_at IS NULL"),
+            # Documents confidentiels exclus de l'export (V5) : ils ne
+            # quittent jamais la machine via le dossier synchronisé.
+            "documents": rows(
+                "SELECT title, category, status, content FROM documents"
+                " WHERE deleted_at IS NULL AND category != '"
+                + CONFIDENTIAL_CATEGORY + "'"),
             "personnel": rows("SELECT name, function, rank, status, notes FROM personnel"),
             "departments": rows("SELECT position, name, director, description, status FROM departments ORDER BY position"),
             "tasks": rows("SELECT title, category, due_at, priority, status, notes FROM tasks WHERE deleted_at IS NULL"),
             "notes": rows("SELECT title, body, category FROM notes WHERE deleted_at IS NULL"),
             "journal": rows("SELECT day, title, body FROM journal_entries ORDER BY day"),
             "reigns": rows("SELECT number, name, facts, status FROM reigns"),
-            "audit_recent": rows("SELECT created_at, actor_username, event, details FROM audit_log ORDER BY id DESC LIMIT 200"),
+            "audit_recent": rows(
+                "SELECT created_at, actor_username, event, details"
+                " FROM audit_log WHERE details NOT LIKE '%Documents confidentiels%'"
+                " ORDER BY id DESC LIMIT 200"),
         }
         canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         payload["hash"] = hashlib.sha256(canonical.encode()).hexdigest()
+        payload["signature"] = hmac.new(
+            self.bridge_key(actor).encode(), canonical.encode(),
+            hashlib.sha256).hexdigest()
         return payload
 
     def bridge_export(self, actor: User, ip: str = "") -> dict:
@@ -387,10 +420,45 @@ class V3Service:
             raise V3Error(f"Format inconnu : « {BRIDGE_FORMAT} » attendu "
                           "(voir docs/PONT_IMPERIAL.md).")
         claimed = payload.get("hash", "")
-        check = {k: v for k, v in payload.items() if k != "hash"}
-        actual = hashlib.sha256(json.dumps(
-            check, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-        hash_ok = bool(claimed) and claimed == actual
+        check = {k: v for k, v in payload.items()
+                 if k not in ("hash", "signature")}
+        canonical = json.dumps(check, ensure_ascii=False, sort_keys=True)
+        actual = hashlib.sha256(canonical.encode()).hexdigest()
+        hash_ok = bool(claimed) and hmac.compare_digest(claimed, actual)
+        if not hash_ok:
+            raise V3Error(
+                "Import refusé : empreinte du Pont absente ou invalide. "
+                "Le fichier a été modifié ou ne vient pas du Pont Impérial.")
+        signature = payload.get("signature", "")
+        expected_sig = hmac.new(self.bridge_key(actor).encode(),
+                                canonical.encode(), hashlib.sha256).hexdigest()
+        if not signature or not hmac.compare_digest(signature, expected_sig):
+            raise V3Error(
+                "Import refusé : signature du Pont absente ou invalide. "
+                "L'émetteur doit signer avec la clé partagée du Pont "
+                "(visible sur la page Pont Impérial).")
+        # Validation typée AVANT toute écriture (audit V5) : un payload
+        # malformé est refusé en bloc, jamais importé à moitié.
+        for section in ("decisions", "documents", "tasks", "notes",
+                        "journal", "personnel", "departments", "reigns",
+                        "audit_recent"):
+            value = payload.get(section)
+            if value is None:
+                continue
+            if not isinstance(value, list) or len(value) > 500:
+                raise V3Error(
+                    f"Import refusé : section « {section} » invalide.")
+            for item in value:
+                if not isinstance(item, dict):
+                    raise V3Error(
+                        f"Import refusé : élément invalide dans "
+                        f"« {section} ».")
+                for field_value in item.values():
+                    if field_value is not None and not isinstance(
+                            field_value, (str, int, float, bool)):
+                        raise V3Error(
+                            f"Import refusé : valeur invalide dans "
+                            f"« {section} ».")
         added = duplicates = conflicts = 0
         now = iso(utcnow())
 
@@ -490,7 +558,7 @@ class V3Service:
                 conflict(f"Chronique du {day}", local["body"], item.get("body", ""))
         summary = (f"Import Pont : {added} ajout(s), {duplicates} doublon(s) "
                    f"ignoré(s), {conflicts} conflit(s) à arbitrer. "
-                   f"Hash {'vérifié' if hash_ok else 'ABSENT OU INVALIDE — prudence'}.")
+                   "Empreinte et signature vérifiées.")
         self.db.execute(
             "INSERT INTO bridge_exchanges(direction, summary, payload_hash,"
             " created_at, created_by) VALUES ('import', ?, ?, ?, ?)",
@@ -506,13 +574,23 @@ class V3Service:
         folder = self.bridge_folder()
         if not folder or not Path(folder).is_dir():
             raise V3Error("Dossier du Pont introuvable : configurez-le d'abord.")
-        files = sorted(Path(folder).glob("*.json"))
+        files = sorted(Path(folder).glob("*.json"))[:50]
         if not files:
             raise V3Error("Aucun fichier JSON dans le dossier du Pont.")
-        total = {"added": 0, "duplicates": 0, "conflicts": 0, "files": 0}
+        total = {"added": 0, "duplicates": 0, "conflicts": 0, "files": 0,
+                 "refused": 0}
         for file in files:
-            result = self.bridge_import(
-                actor, file.read_text(encoding="utf-8"), ip)
+            try:
+                if file.is_symlink() or file.stat().st_size > 5_000_000:
+                    total["refused"] += 1
+                    continue
+                result = self.bridge_import(
+                    actor, file.read_text(encoding="utf-8",
+                                          errors="replace"), ip)
+            except (OSError, V3Error):
+                # Un fichier fautif n'avorte plus tout le lot.
+                total["refused"] += 1
+                continue
             for key in ("added", "duplicates", "conflicts"):
                 total[key] += result[key]
             total["files"] += 1
@@ -531,7 +609,9 @@ class V3Service:
         last = {d: next((e["created_at"] for e in exchanges
                          if e["direction"] == d), None)
                 for d in ("export", "import")}
-        return {"folder": self.bridge_folder(), "exchanges": exchanges,
+        return {"folder": self.bridge_folder(),
+                "bridge_key": self.bridge_key(actor),
+                "exchanges": exchanges,
                 "conflicts": conflicts, "last_export": last["export"],
                 "last_import": last["import"], "export_json": ""}
 
@@ -563,7 +643,8 @@ class V3Service:
     # A3. JOURNAL DE BORD / CHRONIQUE DU RÈGNE
     # =====================================================================
     def generate_journal(self, actor: User, day: str = "", ip: str = "") -> dict:
-        self._require(actor, "journal.view")
+        # Écriture depuis l'audit complet : réservée aux gestionnaires (V5).
+        self._require(actor, "journal.manage")
         day = day or date.today().isoformat()
         events = self.db.query(
             "SELECT created_at, actor_username, event, details FROM audit_log"
@@ -931,6 +1012,7 @@ class V3Service:
                       f"Tâche terminée : {row['title']}", ip)
 
     def delete_task(self, actor, task_id, ip="") -> None:
+        self._require(actor, "tasks.manage")
         self._trash(actor, "tache", task_id, ip)
 
     def create_note(self, actor, title, body="", category="Note", ip="") -> int:
@@ -1082,7 +1164,10 @@ class V3Service:
             raise V3Error("Dossier d'import introuvable sur cette machine.")
         documents = []
         for file in sorted(path.rglob("*")):
-            if file.is_file() and file.suffix.lower() in (".md", ".txt"):
+            if file.is_symlink():
+                continue  # jamais suivre un lien hors du dossier (V5)
+            if file.is_file() and file.suffix.lower() in (".md", ".txt") \
+                    and file.stat().st_size <= 2_000_000:
                 try:
                     documents.append({
                         "title": file.stem.replace("_", " ").replace("-", " "),
@@ -1678,9 +1763,29 @@ class V3Service:
         source = self._backup_dir() / Path(name).name
         if not source.is_file():
             raise V3Error("Sauvegarde introuvable.")
+        # Validation de la sauvegarde avant préparation (audit V5).
+        try:
+            import sqlite3 as _sq
+            probe = _sq.connect(f"file:{source}?mode=ro", uri=True)
+            try:
+                ok = probe.execute(
+                    "PRAGMA integrity_check").fetchone()[0] == "ok"
+            finally:
+                probe.close()
+        except Exception:
+            ok = False
+        if not ok:
+            raise V3Error(
+                "Sauvegarde corrompue ou illisible : restauration refusée, "
+                "votre base actuelle est intacte.")
         safety = self.backup_now(actor, kind="avant-restauration", ip=ip)
         pending = Path(self.db.path).parent / "imperium.db.restore-pending"
-        pending.write_bytes(source.read_bytes())
+        tmp_pending = pending.with_name(pending.name + ".tmp")
+        tmp_pending.write_bytes(source.read_bytes())
+        with open(tmp_pending, "rb+") as handle:
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_pending.replace(pending)
         self.db.audit("sauvegarde.restauration_preparee", actor.id,
                       actor.username,
                       f"Restauration préparée depuis {source.name} ; copie de "
@@ -1720,7 +1825,7 @@ class V3Service:
                     url, headers={"Accept": "application/vnd.github+json",
                                   "User-Agent": "IMPERIUM-OS"})
                 with urllib.request.urlopen(request, timeout=10) as response:
-                    data = json.loads(response.read().decode())
+                    data = json.loads(response.read(1_000_000).decode())
             latest = str(data.get("sha", ""))[:12]
             message = ((data.get("commit") or {}).get("message") or "")[:200]
             status = (f"Dernier commit GitHub : {latest} — {message}. "
@@ -1749,7 +1854,7 @@ class V3Service:
                 request = urllib.request.Request(
                     url, headers={"User-Agent": "IMPERIUM-OS"})
                 with urllib.request.urlopen(request, timeout=60) as response:
-                    zip_bytes = response.read()
+                    zip_bytes = response.read(50 * 1024 * 1024 + 1)
             except Exception as exc:
                 raise V3Error(
                     "Téléchargement impossible (GitHub injoignable ou dépôt "
@@ -1767,24 +1872,59 @@ class V3Service:
         if root is None:
             raise V3Error("Archive inattendue (src/imperium_os absent) : "
                           "installation inchangée.")
+        # Bornes anti zip-bomb (V5) et périmètre strict.
+        if len(zip_bytes) > 50 * 1024 * 1024:
+            raise V3Error("Archive trop volumineuse : installation inchangée.")
+        total = sum(i.file_size for i in archive.infolist())
+        if total > 200 * 1024 * 1024 or any(
+                i.file_size > 20 * 1024 * 1024 for i in archive.infolist()):
+            raise V3Error("Archive décompressée trop volumineuse : "
+                          "installation inchangée.")
+        allowed_prefixes = ("src/", "docs/", "tests/", "architecture/",
+                            "notes/")
+        allowed_files = {"README.md", "ROADMAP.md", "CADRAGE.md",
+                         "DEMARRER_IMPERIUM_OS.bat", ".gitignore",
+                         "INSTALLER.bat", "install.ps1"}
+        planned = []
+        for name in names:
+            rel = name[len(root) + 1:]
+            if not rel or name.endswith("/"):
+                continue
+            parts = rel.replace("\\", "/").split("/")
+            if ".." in parts or "" in parts or rel.startswith("/"):
+                raise V3Error("Archive suspecte (chemin anormal) : "
+                              "installation inchangée.")
+            if parts[0] == "data" or "__pycache__" in parts:
+                continue
+            if not (rel.startswith(allowed_prefixes) or rel in allowed_files):
+                continue
+            planned.append((name, rel))
+        if not planned:
+            raise V3Error("Aucun fichier de mise à jour reconnu : "
+                          "installation inchangée.")
         safety = self.backup_now(actor, kind="avant-mise-a-jour", ip=ip)
         staging = self.project_root / "data" / "mise-a-jour"
         if staging.exists():
             shutil.rmtree(staging)
         staging.mkdir(parents=True)
+        root_resolved = self.project_root.resolve()
+        # 1) Extraction complète en zone tampon, vérifiée.
+        for name, rel in planned:
+            staged = (staging / rel).resolve()
+            if not staged.is_relative_to(staging.resolve()):
+                raise V3Error("Archive suspecte : installation inchangée.")
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(archive.read(name))
+        # 2) Bascule vers l'installation (data/ jamais touché).
         copied = 0
-        for name in names:
-            rel = name[len(root) + 1:]
-            if not rel or rel.startswith("data/") or "/__pycache__/" in rel:
-                continue
+        for name, rel in planned:
             target = (self.project_root / rel).resolve()
-            if not str(target).startswith(str(self.project_root.resolve())):
-                continue
-            if name.endswith("/"):
+            if not target.is_relative_to(root_resolved):
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(archive.read(name))
+            shutil.copyfile(staging / rel, target)
             copied += 1
+        shutil.rmtree(staging, ignore_errors=True)
         self.db.audit("systeme.mise_a_jour", actor.id, actor.username,
                       f"Mise à jour appliquée : {copied} fichier(s), sauvegarde "
                       f"{safety['name']}. Redémarrage requis.", ip)
@@ -2005,6 +2145,8 @@ class V3Service:
         self._double_validation(actor, confirm, "MODE SIÈGE", totp_code)
         self.set_setting(actor, "siege_mode", "1")
         self.db.execute("DELETE FROM sessions WHERE user_id != ?", (actor.id,))
+        if self.control is not None:
+            self.control.seal_vault()
         self._notify("MODE SIÈGE ACTIVÉ",
                      "Sessions non-EMPEREUR coupées, coffre scellé.", "alerte",
                      "/security30")

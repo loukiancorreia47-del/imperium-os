@@ -127,7 +127,10 @@ def parse_multipart(handler) -> tuple[dict, dict]:
     """Parse multipart/form-data minimal (champs + un fichier)."""
     content_type = handler.headers.get("Content-Type", "")
     m = re.search(r"boundary=(.+)$", content_type)
-    length = int(handler.headers.get("Content-Length") or 0)
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        return {}, {}
     if not m or length <= 0 or length > 10 * 1024 * 1024:
         return {}, {}
     boundary = m.group(1).strip().strip('"').encode()
@@ -137,7 +140,10 @@ def parse_multipart(handler) -> tuple[dict, dict]:
         if b"\r\n\r\n" not in part:
             continue
         head, body = part.split(b"\r\n\r\n", 1)
-        body = body.rstrip(b"\r\n-")
+        # Retirer uniquement le CRLF final du multipart, jamais les octets
+        # du fichier lui-même (V5 : corruption binaire corrigée).
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
         name_m = re.search(rb'name="([^"]+)"', head)
         if not name_m:
             continue
@@ -377,10 +383,23 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
         elif path == "/settings/models":
             if not user.can("settings.manage"):
                 handler.forbidden(user); return True
+            import re as _re
+            model_re = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-:/]{0,79}$")
             for key in ("ollama_model_fast", "ollama_model_write",
-                        "ollama_model_vision", "ollama_timeout"):
-                if f(key) is not None:
-                    v3.set_setting(user, key, f(key, "").strip())
+                        "ollama_model_vision"):
+                value = f(key, "").strip()
+                if value and not model_re.match(value):
+                    raise V3Error(f"Nom de modèle invalide : {value}")
+                v3.set_setting(user, key, value)
+            timeout_value = f("ollama_timeout", "").strip()
+            if timeout_value:
+                try:
+                    seconds = int(timeout_value)
+                except ValueError:
+                    raise V3Error("Délai Ollama invalide (secondes).")
+                if not 30 <= seconds <= 1800:
+                    raise V3Error("Délai Ollama : 30 à 1800 secondes.")
+                v3.set_setting(user, "ollama_timeout", str(seconds))
             handler.redirect("/settings")
         # -- Télécommande -------------------------------------------------------------
         elif path == "/remote/clipboard":
@@ -452,6 +471,10 @@ def handle_post(app, handler, user, csrf, path, form, files=None) -> bool:
 def _challenge(app, handler, purpose: str) -> str:
     token = secrets.token_urlsafe(32)
     challenge = b64url_encode(secrets.token_bytes(32))
+    # Purge des défis expirés (> 10 min) : pas de gonflement de la base.
+    app.db.execute(
+        "DELETE FROM settings WHERE key LIKE 'webauthn_%'"
+        " AND updated_at < datetime('now', '-10 minutes')")
     app.v3.set_setting(_SystemActor(), f"webauthn_{purpose}_{hash_token(token)}",
                        challenge)
     handler._webauthn_cookie = token

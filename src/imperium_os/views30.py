@@ -120,6 +120,8 @@ def _url_id(item) -> str:
 def _safe_link(link) -> str:
     """Lien interne ou http(s) uniquement ; sinon aucun lien."""
     text = str(link or "").strip()
+    if text.startswith("//"):
+        return ""  # URL protocol-relative : jamais
     if text.startswith("/") or text.startswith(("http://", "https://")):
         return text
     return ""
@@ -334,6 +336,13 @@ def bridge_page(user, csrf, data, notice="", error="") -> str:
                placeholder="C:\\Imperium\\pont">
         <p style="margin-top:1.1rem"><button class="btn ghost" type="submit">
           Enregistrer le dossier</button></p>''')}
+    </div>
+    <h2 class="section">Clé partagée du Pont (signature V5)</h2>
+    <div class="card">
+      <p class="sub">Transmettez cette clé <b>une seule fois</b> à
+      l'Ordinateur Impérial externe : sans elle, aucun import n'est accepté.
+      Ne la partagez avec personne d'autre.</p>
+      <p style="word-break:break-all"><code>{esc(data.get("bridge_key") or "—")}</code></p>
     </div>
     <h2 class="section">Journal des échanges</h2>
     {exchanges_html}"""

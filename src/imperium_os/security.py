@@ -9,12 +9,20 @@ import secrets
 
 PBKDF2_ITERATIONS = 600_000
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{3,40}$")
+_COMMON_PASSWORDS = frozenset({
+    "motdepasse", "motdepasse123", "password123", "1234567890", "azertyuiop",
+    "qwertyuiop", "administrateur", "imperium123", "empereur123", "changeme123",
+})
 
 
 def hash_password(password: str) -> str:
     """Hache un mot de passe avec PBKDF2-HMAC-SHA256 et un sel aléatoire."""
     if not isinstance(password, str) or len(password) < 10:
         raise ValueError("Le mot de passe doit contenir au moins 10 caractères.")
+    if len(password) > 256:
+        raise ValueError("Le mot de passe est trop long (256 caractères maximum).")
+    if password.lower() in _COMMON_PASSWORDS:
+        raise ValueError("Ce mot de passe est trop courant : choisissez-en un unique.")
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
     return "pbkdf2_sha256${}${}${}".format(
@@ -32,8 +40,11 @@ def verify_password(password: str, encoded: str) -> bool:
             return False
         salt = base64.b64decode(salt_b64.encode("ascii"), validate=True)
         expected = base64.b64decode(digest_b64.encode("ascii"), validate=True)
+        rounds = int(iterations)
+        if not 100_000 <= rounds <= 2_000_000:
+            return False  # borne anti-DoS si la base a été altérée
         candidate = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), salt, int(iterations)
+            "sha256", password.encode("utf-8"), salt, rounds
         )
     except (ValueError, TypeError, AttributeError):
         return False
@@ -95,11 +106,25 @@ def verify_totp(secret: str, code: str, timestamp: float | None = None,
         return False
     ts = _time.time() if timestamp is None else timestamp
     counter = int(ts) // 30
+    return totp_counter_for(secret, code, timestamp, window) is not None
+
+
+def totp_counter_for(secret: str, code: str, timestamp: float | None = None,
+                     window: int = 1) -> int | None:
+    """Compteur TOTP correspondant au code, ou None. Permet l'anti-rejeu :
+    un compteur déjà consommé ne doit plus jamais être accepté."""
+    code = (code or "").strip().replace(" ", "")
+    if not secret or not code.isdigit() or len(code) != 6:
+        return None
+    ts = _time.time() if timestamp is None else timestamp
+    counter = int(ts) // 30
     try:
-        return any(hmac.compare_digest(_totp_at(secret, counter + d), code)
-                   for d in range(-window, window + 1))
+        for d in range(-window, window + 1):
+            if hmac.compare_digest(_totp_at(secret, counter + d), code):
+                return counter + d
     except Exception:
-        return False
+        return None
+    return None
 
 
 def totp_uri(secret: str, username: str, issuer: str = "IMPERIUM OS") -> str:
@@ -113,7 +138,7 @@ def new_recovery_codes(count: int = 8) -> list[str]:
     """Codes de secours à usage unique, affichés une seule fois en clair."""
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     return ["-".join("".join(secrets.choice(alphabet) for _ in range(4))
-                      for _ in range(2)) for _ in range(count)]
+                      for _ in range(3)) for _ in range(count)]
 
 
 def hash_recovery_code(code: str) -> str:

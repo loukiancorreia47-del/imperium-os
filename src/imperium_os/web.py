@@ -11,8 +11,9 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, views, views25, web30
+from . import __version__, views, views25, web30, web50
 from .empire30 import V3Service
+from .empire50 import V5Service
 from .assistant import AssistantError, AssistantService
 from .control import ControlError, ControlService
 from .db import Database
@@ -29,8 +30,20 @@ INTRO_COOKIE = "imperium_intro"  # "off" = intro désactivée (préférence comp
 MAX_BODY = 10 * 1024 * 1024
 
 
+_ICON_CACHE: dict[int, bytes] = {}
+
+
 def _png_icon(size: int) -> bytes:
-    """Icône PWA PNG générée en bibliothèque standard (losange doré)."""
+    """Icône PWA PNG générée en bibliothèque standard (losange doré),
+    mise en cache : le calcul pixel par pixel ne se fait qu'une fois."""
+    if size in _ICON_CACHE:
+        return _ICON_CACHE[size]
+    data = _png_icon_compute(size)
+    _ICON_CACHE[size] = data
+    return data
+
+
+def _png_icon_compute(size: int) -> bytes:
     bg = (11, 12, 20)
     gold = (212, 175, 55)
     rows = []
@@ -66,18 +79,52 @@ class Application:
             from pathlib import Path as _Path
             pending = _Path(db_path).parent / "imperium.db.restore-pending"
             if pending.is_file():
+                # Validation AVANT bascule (audit robustesse V5) : une
+                # sauvegarde corrompue ne doit jamais bricker le démarrage.
+                valid = False
+                try:
+                    import sqlite3 as _sq
+                    probe = _sq.connect(f"file:{pending}?mode=ro", uri=True)
+                    try:
+                        integrity = probe.execute(
+                            "PRAGMA integrity_check").fetchone()[0]
+                        version = probe.execute(
+                            "PRAGMA user_version").fetchone()[0]
+                        tables = probe.execute(
+                            "SELECT COUNT(*) FROM sqlite_master"
+                            " WHERE type='table' AND name='users'"
+                        ).fetchone()[0]
+                        valid = (integrity == "ok" and tables == 1
+                                 and version <= 6)
+                    finally:
+                        probe.close()
+                except Exception:
+                    valid = False
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
                 current = _Path(db_path)
-                if current.is_file():
-                    current.replace(
-                        current.with_name(f"imperium-avant-restauration-{stamp}.db"))
-                pending.replace(current)
+                if valid:
+                    if current.is_file():
+                        current.replace(current.with_name(
+                            f"imperium-avant-restauration-{stamp}.db"))
+                    # WAL/SHM de l'ancienne base : jamais rejoués sur la
+                    # base restaurée.
+                    for suffix in ("-wal", "-shm"):
+                        try:
+                            _Path(str(current) + suffix).unlink()
+                        except OSError:
+                            pass
+                    pending.replace(current)
+                else:
+                    # Rejetée et conservée pour examen, base actuelle intacte.
+                    pending.replace(pending.with_name(
+                        f"restauration-refusee-{stamp}.db"))
         self.db = Database(db_path)
         self.identity = IdentityService(self.db)
         self.empire = EmpireService(self.db)
         self.assistant = AssistantService(self.db)
         self.control = ControlService(self.db, self.empire)
         self.v3 = V3Service(self.db, self.empire, self.control, self.assistant)
+        self.v5 = V5Service(self.db)
         self.db_path = db_path
 
 
@@ -85,6 +132,7 @@ def make_handler(app: Application):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"IMPERIUM-OS/{__version__}"
         protocol_version = "HTTP/1.1"
+        timeout = 120  # anti-slowloris : une requête ne pend pas éternellement
 
         def log_message(self, fmt, *args):  # silence : l'audit fait foi
             pass
@@ -132,10 +180,20 @@ def make_handler(app: Application):
                     ConnectionResetError, TimeoutError):
                 self.close_connection = True
 
+        def _maybe_gzip(self, data: bytes) -> tuple[bytes, bool]:
+            if len(data) > 2048 and "gzip" in (
+                    self.headers.get("Accept-Encoding") or ""):
+                import gzip as _gzip
+                return _gzip.compress(data, compresslevel=6), True
+            return data, False
+
         def send_html(self, body: str, status=HTTPStatus.OK, extra_cookies=()):
-            data = body.encode("utf-8")
+            data, gzipped = self._maybe_gzip(body.encode("utf-8"))
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            if gzipped:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data)))
             self._security_headers()
             for cookie in extra_cookies:
@@ -157,9 +215,37 @@ def make_handler(app: Application):
             return (f"{name}={value}; Path=/; Max-Age={max_age}; "
                     f"HttpOnly; SameSite=Lax")
 
+        def _content_length(self) -> int:
+            try:
+                return max(0, int(self.headers.get("Content-Length") or 0))
+            except (TypeError, ValueError):
+                return -1
+
+        def _host_ok(self) -> bool:
+            """Anti DNS-rebinding (V5) : seuls loopback, IP privées,
+            localhost et noms .local sont acceptés comme Host."""
+            import ipaddress
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return False
+            hostname = host.rsplit(":", 1)[0].strip("[]") \
+                if host.count(":") <= 1 else host.strip("[]")
+            if hostname in ("localhost",) or hostname.endswith(".local"):
+                return True
+            try:
+                addr = ipaddress.ip_address(hostname)
+                return addr.is_loopback or addr.is_private
+            except ValueError:
+                return False
+
         def form(self) -> dict:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > MAX_BODY:
+            length = self._content_length()
+            if length < 0 or length > MAX_BODY:
+                # Corps non consommé : fermer pour ne pas désynchroniser
+                # le keep-alive HTTP/1.1 (audit robustesse V5).
+                self.close_connection = True
+                return {}
+            if length == 0:
                 return {}
             raw = self.rfile.read(length).decode("utf-8", "replace")
             return {k: v[0] for k, v in parse_qs(raw).items()}
@@ -175,7 +261,10 @@ def make_handler(app: Application):
                            "/personnel", "/nominations", "/official",
                            "/polls", "/search", "/notifications", "/vault",
                            "/users", "/audit", "/system", "/api-keys",
-                           "/overdrive", "/settings", "/account"):
+                           "/overdrive", "/settings", "/account", "/v5", "/goals",
+                           "/maintenance", "/calendar", "/stats",
+                           "/automations", "/quality", "/focus", "/wall",
+                           "/fulltext"):
                 if active == prefix or active.startswith(prefix + "/"):
                     active = prefix
                     break
@@ -186,9 +275,13 @@ def make_handler(app: Application):
                 status, cookies)
 
         def send_json(self, payload: dict, status=HTTPStatus.OK):
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            data, gzipped = self._maybe_gzip(
+                json.dumps(payload, ensure_ascii=False).encode("utf-8"))
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if gzipped:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data)))
             self._security_headers()
             self.end_headers()
@@ -252,7 +345,8 @@ def make_handler(app: Application):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             if disposition:
-                self.send_header("Content-Disposition", disposition)
+                safe = disposition.replace("\r", "").replace("\n", "")
+                self.send_header("Content-Disposition", safe)
             self.send_header("Content-Length", str(len(data)))
             self._security_headers()
             self.end_headers()
@@ -361,6 +455,10 @@ def make_handler(app: Application):
                           if "Limite" in str(exc) else HTTPStatus.FORBIDDEN)
                 self.send_json({"error": str(exc)}, status)
                 return True
+            if app.v3.siege_active():
+                self.send_json({"error": "Mode siège : API suspendue."},
+                               HTTPStatus.FORBIDDEN)
+                return True
             actor = self._api_actor()
             if actor is None:
                 self.send_json({"error": "Empire non initialisé."},
@@ -371,6 +469,9 @@ def make_handler(app: Application):
             try:
                 if path == "/api/v1/etat":
                     state = app.control.control_state(actor)
+                    # Vue API expurgée : ni audit détaillé, ni sessions.
+                    state.pop("evenements", None)
+                    state.pop("sessions", None)
                     self.send_json({"version": __version__, **state})
                 elif path == "/api/v1/departements":
                     self.send_json({"departements": [
@@ -379,8 +480,12 @@ def make_handler(app: Application):
                     self.send_json({"decisions": [
                         dict(d) for d in app.empire.list_decisions(actor)]})
                 elif path == "/api/v1/personnel" and method == "GET":
-                    self.send_json({"personnel": [
-                        dict(p) for p in app.empire.list_personnel(actor)]})
+                    people = []
+                    for person in app.empire.list_personnel(actor):
+                        entry = dict(person)
+                        entry.pop("notes", None)  # notes internes hors API
+                        people.append(entry)
+                    self.send_json({"personnel": people})
                 elif path == "/api/v1/decisions":
                     payload = self._json_body()
                     decision = app.empire.create_decision(
@@ -388,7 +493,7 @@ def make_handler(app: Application):
                         payload.get("decision_date", ""),
                         payload.get("body", ""),
                         payload.get("status", "PROPOSÉ"),
-                        payload.get("author", f"API {key['name']}"),
+                        f"API {key['name']}",  # auteur forcé, jamais usurpable
                         ip=self.ip)
                     self.send_json({"decision": dict(decision)},
                                    HTTPStatus.CREATED)
@@ -408,7 +513,7 @@ def make_handler(app: Application):
             return True
 
         def _json_body(self) -> dict:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = self._content_length()
             if length <= 0 or length > MAX_BODY:
                 return {}
             try:
@@ -418,7 +523,63 @@ def make_handler(app: Application):
             return data if isinstance(data, dict) else {}
 
         # -- GET ---------------------------------------------------------------
+
+        def _server_error(self, exc):
+            """V5 : une exception ne coupe plus la connexion en silence.
+            Page d'erreur propre, détail journalisé dans l'audit (sans
+            données sensibles), code 500 honnête."""
+            try:
+                app.db.audit("systeme.erreur_500", None, "",
+                             f"{type(exc).__name__}: {str(exc)[:300]}", self.ip)
+            except Exception:
+                pass
+            try:
+                self.send_html(
+                    views.layout(
+                        "Erreur interne",
+                        "<h1>Incident <span class='gold'>interne</span></h1>"
+                        "<p class='sub'>7874 a rencontré une erreur inattendue. "
+                        "Elle est journalisée ; vos données sont intactes. "
+                        "Rechargez la page, ou consultez Qualité et intégrité "
+                        "si le problème persiste.</p>"
+                        "<p><a href='/dashboard'>Retour à la salle de contrôle</a></p>"),
+                    HTTPStatus.INTERNAL_SERVER_ERROR)
+            except Exception:
+                self.close_connection = True
+
         def do_GET(self):
+            if not self._host_ok():
+                return self.send_html(
+                    views.layout("Hôte refusé",
+                                 "<h1>Hôte <span class='gold'>refusé</span></h1>"
+                                 "<p class='sub'>IMPERIUM OS ne répond qu'en "
+                                 "local (127.0.0.1, réseau privé, .local).</p>"),
+                    HTTPStatus.FORBIDDEN)
+            try:
+                self._do_GET()
+            except (ConnectionAbortedError, BrokenPipeError,
+                    ConnectionResetError):
+                self.close_connection = True
+            except Exception as exc:  # filet de sécurité V5
+                self._server_error(exc)
+
+        def do_POST(self):
+            if not self._host_ok():
+                return self.send_html(
+                    views.layout("Hôte refusé",
+                                 "<h1>Hôte <span class='gold'>refusé</span></h1>"
+                                 "<p class='sub'>IMPERIUM OS ne répond qu'en "
+                                 "local (127.0.0.1, réseau privé, .local).</p>"),
+                    HTTPStatus.FORBIDDEN)
+            try:
+                self._do_POST()
+            except (ConnectionAbortedError, BrokenPipeError,
+                    ConnectionResetError):
+                self.close_connection = True
+            except Exception as exc:  # filet de sécurité V5
+                self._server_error(exc)
+
+        def _do_GET(self):
             parsed = urlparse(self.path)
             path = parsed.path
             query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -783,6 +944,63 @@ def make_handler(app: Application):
                     app.db.size_bytes(), app.db.schema_version(), csrf,
                     user.can("backup.export"),
                     liaison=app.assistant.probe()), cookies=cookies)
+            if path == "/chat/stream":
+                if not user.can("chat.view"):
+                    return self.send_json(
+                        {"error": "Votre rôle ne vous autorise pas cette "
+                                  "conversation."}, HTTPStatus.FORBIDDEN)
+                # Flux NDJSON en chunked : la réponse de 7874 s'écrit en
+                # direct dans le navigateur (V5).
+                context, sources = app.v3.knowledge_context(
+                    user, form.get("message", ""))
+                try:
+                    events = app.assistant.ask_stream(
+                        user, form.get("message", ""),
+                        stats=self.chat_stats(user), ip=self.ip,
+                        knowledge=context, sources=sources)
+                    first = next(events, None)
+                except AssistantError as exc:
+                    return self.send_json({"error": str(exc)},
+                                          HTTPStatus.BAD_REQUEST)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type",
+                                 "application/x-ndjson; charset=utf-8")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Cache-Control", "no-store")
+                self._security_headers()
+                self.end_headers()
+
+                def emit(event):
+                    line = (json.dumps(event, ensure_ascii=False)
+                            + "\n").encode("utf-8")
+                    self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
+                    self.wfile.flush()
+
+                try:
+                    pending = first
+                    while pending is not None:
+                        event = pending
+                        if event.get("type") == "done" and sources:
+                            suffix = ("\n\nSources (mémoire unifiée) : "
+                                      + "; ".join(
+                                          f"{x['kind']} « {x['title']} » "
+                                          f"[{x['status']}, {x['date']}]"
+                                          for x in sources))
+                            emit({"type": "delta", "text": suffix})
+                            event = dict(event)
+                            event["reply"] = event.get("reply", "") + suffix
+                        emit(event)
+                        pending = next(events, None)
+                except (BrokenPipeError, ConnectionResetError,
+                        ConnectionAbortedError):
+                    return
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError,
+                        ConnectionAbortedError):
+                    pass
+                return
             if path == "/chat":
                 if not user.can("chat.view"):
                     return self.forbidden(user)
@@ -797,17 +1015,19 @@ def make_handler(app: Application):
                     app.assistant.probe()), cookies=cookies)
             if web30.handle_get(app, self, user, csrf, path, query, cookies):
                 return
+            if web50.handle_get(app, self, user, csrf, path, query, cookies):
+                return
             return self.not_found(user, csrf, cookies)
 
         # -- POST --------------------------------------------------------------
-        def do_POST(self):
+        def _do_POST(self):
             path = urlparse(self.path).path
             self._active = path
             if self._api("POST", path):
                 return
             content_type = self.headers.get("Content-Type", "")
             if path.startswith("/webauthn/"):
-                length = int(self.headers.get("Content-Length") or 0)
+                length = self._content_length()
                 raw = self.rfile.read(length) if 0 < length <= MAX_BODY else b"{}"
                 try:
                     payload = json.loads(raw.decode("utf-8", "replace") or "{}")
@@ -821,6 +1041,15 @@ def make_handler(app: Application):
                         self.cookies().get(CSRF_COOKIE, "")):
                     return self.send_json(
                         {"error": "Jeton de sécurité invalide."},
+                        HTTPStatus.FORBIDDEN)
+                if user is not None and user.must_change_password:
+                    return self.send_json(
+                        {"error": "Changez d'abord votre mot de passe temporaire."},
+                        HTTPStatus.FORBIDDEN)
+                if user is not None and app.v3.siege_active() \
+                        and user.role != "EMPEREUR":
+                    return self.send_json(
+                        {"error": "Mode siège : accès EMPEREUR seul."},
                         HTTPStatus.FORBIDDEN)
                 if web30.handle_webauthn(app, self, user, path, payload):
                     return
@@ -838,6 +1067,8 @@ def make_handler(app: Application):
                 user = self.current_user()
                 if user is None:
                     return self.redirect("/login")
+                if user.must_change_password:
+                    return self.redirect("/account")
                 if app.v3.siege_active() and user.role != "EMPEREUR":
                     return self.forbidden(user)
                 if web30.handle_post(app, self, user, csrf, path, form, files):
@@ -1469,6 +1700,8 @@ def make_handler(app: Application):
 
             if web30.handle_post(app, self, user, csrf, path, form):
                 return
+            if web50.handle_post(app, self, user, csrf, path, form):
+                return
             return self.not_found(user, csrf)
 
         def _account(self, user, csrf, error="", notice="", totp_setup=None,
@@ -1538,4 +1771,6 @@ class _Server(ThreadingHTTPServer):
 
 def serve(host: str, port: int, db_path: str) -> ThreadingHTTPServer:
     app = Application(db_path)
-    return _Server((host, port), make_handler(app))
+    server = _Server((host, port), make_handler(app))
+    server.app = app  # accès pour l'auto-vérification au démarrage
+    return server

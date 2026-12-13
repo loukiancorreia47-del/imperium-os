@@ -17,61 +17,82 @@ peut différer, les faits non.
 - Chaque échange est journalisé (page Pont + audit). Les conflits sont
   **présentés pour arbitrage impérial**, jamais tranchés en silence.
 
-## Format JSON
+## Format JSON (tel qu'implémenté)
 
 ```json
 {
   "format": "imperium-pont/1",
-  "version": "3.0.0",
+  "version": "5.0.0",
   "exported_at": "2026-12-13T00:30:00+00:00",
-  "source": "IMPERIUM OS (site local)",
-  "decisions":  [{"title": "...", "body": "...", "status": "VALIDÉ",
-                  "decided_at": "...", "updated_at": "..."}],
-  "documents":  [{"title": "...", "category": "10-rapports",
-                  "content": "...", "status": "ARCHIVÉ",
-                  "created_at": "..."}],
-  "personnel":  [{"display_name": "...", "title": "...", "status": "..."}],
-  "departments":[{"name": "...", "status": "..."}],
+  "exported_by": "empereur",
+  "decisions":  [{"title": "...", "decision_date": "2026-12-12",
+                  "body": "...", "status": "VALIDÉ", "author": "..."}],
+  "documents":  [{"title": "...", "category": "10 — Rapports",
+                  "status": "ARCHIVÉ", "content": "..."}],
+  "personnel":  [{"name": "...", "function": "...", "rank": "...",
+                  "status": "Actif", "notes": "..."}],
+  "departments":[{"position": 1, "name": "...", "director": "...",
+                  "description": "...", "status": "..."}],
   "tasks":      [{"title": "...", "category": "...", "due_at": "...",
                   "priority": "...", "status": "...", "notes": "..."}],
   "notes":      [{"title": "...", "body": "...", "category": "..."}],
   "journal":    [{"day": "2026-12-13", "title": "...", "body": "..."}],
-  "reigns":     [{"number": 150, "name": "...", "status": "VALIDÉ"}],
-  "audit_recent":[{"created_at": "...", "action": "...", "summary": "..."}],
-  "sha256": "<empreinte hexadécimale>"
+  "reigns":     [{"number": 150, "name": "...", "facts": "...",
+                  "status": "VALIDÉ"}],
+  "audit_recent":[{"created_at": "...", "actor_username": "...",
+                   "event": "...", "details": "..."}],
+  "hash": "<sha256 hexadécimal>",
+  "signature": "<hmac-sha256 hexadécimal>"
 }
 ```
 
-Toutes les sections sont optionnelles à l'import sauf `format`.
-Les documents de la catégorie confidentielle (11) ne sont **jamais**
-exportés.
+Toutes les sections sont optionnelles à l'import sauf `format`, `hash`
+et `signature`. Les documents de la catégorie confidentielle (11) ne sont
+**jamais** exportés, et leurs traces sont retirées de `audit_recent`.
 
-## Empreinte (intégrité)
+## Empreinte et signature (V5)
 
-`sha256` = SHA-256 du JSON canonique du payload **sans** le champ `sha256`
-lui-même : clés triées, séparateurs compacts `(",", ":")`, encodage UTF-8,
-`ensure_ascii=false`. À l'import, si l'empreinte est présente et ne
-correspond pas, le fichier est **refusé** (altéré ou tronqué).
+- JSON canonique : le payload **sans** les champs `hash` et `signature`,
+  clés triées, `ensure_ascii=false`, encodage UTF-8.
+- `hash` = SHA-256 du JSON canonique (intégrité).
+- `signature` = HMAC-SHA256 du même JSON canonique, avec la **clé
+  partagée du Pont** : générée localement par le site, visible sur la page
+  Pont Impérial, à transmettre **une fois** à l'Ordinateur Impérial
+  externe par Sa Majesté.
+- À l'import, empreinte ou signature absente ou invalide = **refus**
+  explicite. Un tiers écrivant dans le dossier synchronisé ne peut donc
+  pas injecter de contenu sans la clé.
+
+Exemple de signature côté externe (Python) :
+
+```python
+import hashlib, hmac, json
+check = {k: v for k, v in payload.items() if k not in ("hash", "signature")}
+canonical = json.dumps(check, ensure_ascii=False, sort_keys=True)
+payload["hash"] = hashlib.sha256(canonical.encode()).hexdigest()
+payload["signature"] = hmac.new(CLE_DU_PONT.encode(), canonical.encode(),
+                                hashlib.sha256).hexdigest()
+```
 
 ## Règles d'import
 
 - **Ajouts** : décisions, documents, tâches, notes et journal absents sont
-  ajoutés (documents dédoublonnés par empreinte de contenu).
+  ajoutés (500 entrées maximum par section et par fichier).
 - **Doublons** : même titre et même contenu = ignoré, compté.
 - **Conflits** : même titre, contenu différent = conflit créé, **aucun
-  écrasement**. Sa Majesté arbitre dans la page Pont (garder la version du
-  site ou celle du Pont) ; l'arbitrage est consigné en note sourcée, les
-  registres d'origine ne sont pas réécrits en silence.
+  écrasement**. Sa Majesté arbitre dans la page Pont.
 - Personnel, départements, règnes et audit sont exportés à titre
-  d'information (lecture externe) et ne sont pas réimportés : le site reste
-  la source de vérité pour ces registres.
+  d'information et ne sont pas réimportés : le site reste la source de
+  vérité pour ces registres.
+- Statuts importés limités à VALIDÉ / EN COURS / PROPOSÉ / À VÉRIFIER /
+  ARCHIVÉ ; toute autre valeur devient PROPOSÉ.
 
 ## Procédure côté Ordinateur Impérial externe (Muse)
 
 1. Lire le dernier `imperium-export-*.json` du dossier d'échange.
 2. Répondre à Sa Majesté en citant ces entrées (source, date, statut).
 3. Pour transmettre un rapport ou une décision préparée à l'extérieur,
-   déposer un JSON au même format (sections voulues + empreinte) dans le
+   déposer un JSON au même format, signé avec la clé du Pont, dans le
    dossier ; Sa Majesté l'importe depuis la page Pont en un clic.
 4. Ne jamais inventer un statut VALIDÉ : une proposition externe arrive en
    PROPOSÉ ou À VÉRIFIER, l'arbitrage appartient à Sa Majesté.
@@ -80,5 +101,6 @@ correspond pas, le fichier est **refusé** (altéré ou tronqué).
 
 - Le Pont ne synchronise rien tout seul : pas de démon, pas de cloud.
   L'import/export est un geste explicite, journalisé.
-- L'empreinte garantit l'intégrité, pas l'authenticité (pas de signature
-  cryptographique d'identité en v3.0).
+- La signature garantit l'authenticité de l'émetteur possédant la clé,
+  pas le chiffrement du contenu : le dossier d'échange doit rester un
+  espace de confiance.

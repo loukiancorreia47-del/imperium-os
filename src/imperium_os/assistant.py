@@ -134,15 +134,17 @@ class AssistantService:
     probe_transport(url, timeout) -> dict JSON de /api/tags.
     """
 
-    def __init__(self, db: Database, transport=None, probe_transport=None):
+    def __init__(self, db: Database, transport=None, probe_transport=None, stream_transport=None):
         self.db = db
         self._transport = transport or self._http_post_json
         self._probe_transport = probe_transport or self._http_get_json
+        self._stream_transport = stream_transport or self._http_post_stream
         self._probe_cache: tuple[float, dict] | None = None
 
     # -- réglages (EMPEREUR) ---------------------------------------------------
     def settings(self) -> dict:
-        rows = self.db.query("SELECT key, value FROM settings")
+        rows = self.db.query(
+            "SELECT key, value FROM settings WHERE key LIKE 'ollama_%'")
         values = {r["key"]: r["value"] for r in rows}
         return {
             "ollama_url": values.get("ollama_url") or DEFAULT_OLLAMA_URL,
@@ -166,6 +168,23 @@ class AssistantService:
             raise AssistantError(
                 "URL Ollama invalide : http(s)://hôte:port attendu, "
                 "sans identifiants (ex. http://127.0.0.1:11434).")
+        # NOVA OS est local par doctrine : loopback, LAN privé ou .local
+        # uniquement — jamais un hôte public (anti-SSRF, V5).
+        import ipaddress as _ip
+        host = (parsed.hostname or "").lower()
+        local_ok = host in ("localhost",) or host.endswith(".local")
+        if not local_ok:
+            try:
+                addr = _ip.ip_address(host)
+                local_ok = (addr.is_loopback or addr.is_private) and not (
+                    addr.is_link_local or addr.is_reserved
+                    or addr.is_multicast or addr.is_unspecified)
+            except ValueError:
+                local_ok = False
+        if not local_ok:
+            raise AssistantError(
+                "URL Ollama refusée : la liaison NOVA OS reste locale "
+                "(127.0.0.1, réseau privé ou nom .local).")
         model = (ollama_model or "").strip()
         if not _MODEL_RE.match(model):
             raise AssistantError(
@@ -186,10 +205,17 @@ class AssistantService:
 
     # -- liaison Ollama ---------------------------------------------------------
     @staticmethod
+    def _opener():
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        return urllib.request.build_opener(_NoRedirect())
+
+    @staticmethod
     def _http_get_json(url: str, timeout: float) -> dict:
         request = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+        with AssistantService._opener().open(request, timeout=timeout) as response:
+            return json.loads(response.read(5_000_001).decode("utf-8"))
 
     @staticmethod
     def _http_post_json(url: str, payload: dict, timeout: float) -> dict:
@@ -197,8 +223,39 @@ class AssistantService:
         request = urllib.request.Request(
             url, data=data, method="POST",
             headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+        with AssistantService._opener().open(request, timeout=timeout) as response:
+            return json.loads(response.read(5_000_001).decode("utf-8"))
+
+    @staticmethod
+    def _http_post_stream(url: str, payload: dict, timeout: float):
+        """Flux NDJSON Ollama (stream=True) : génère les fragments de texte.
+
+        Bornes V5 : ligne 64 Kio max, total 20 000 caractères, redirections
+        refusées comme les autres appels."""
+        data = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            url, data=data, method="POST",
+            headers={"Content-Type": "application/json"})
+        total = 0
+        with AssistantService._opener().open(request, timeout=timeout) as response:
+            for raw in response:
+                if len(raw) > 65536:
+                    continue
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                try:
+                    chunk = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                text = ((chunk.get("message") or {}).get("content") or "")
+                if text:
+                    total += len(text)
+                    yield text[:max(0, 20000 - (total - len(text)))]
+                    if total >= 20000:
+                        return
+                if chunk.get("done"):
+                    return
 
     def probe(self) -> dict:
         """État de la liaison, sans jamais lever d'exception.
@@ -257,7 +314,10 @@ class AssistantService:
         config = self.settings()
         key = {"rapide": "ollama_model_fast", "redaction": "ollama_model_write",
                "vision": "ollama_model_vision"}.get(kind, "")
-        return (config.get(key) or config["ollama_model"]) if key else config["ollama_model"]
+        candidate = (config.get(key) or "") if key else ""
+        if candidate and _MODEL_RE.match(candidate):
+            return candidate
+        return config["ollama_model"]
 
     def chat_timeout(self) -> float:
         try:
@@ -345,8 +405,10 @@ class AssistantService:
         if not actor.can("settings.manage"):
             raise AssistantError("Seul l'EMPEREUR peut installer un modèle.")
         model = (model or "").strip()
-        if not _MODEL_RE.match(model):
-            raise AssistantError("Nom de modèle invalide (ex. qwen2.5:7b).")
+        if not _MODEL_RE.match(model) or "/" in model:
+            raise AssistantError(
+                "Nom de modèle invalide : bibliothèque Ollama uniquement "
+                "(ex. qwen2.5:7b, sans namespace de registre).")
         config = self.settings()
         try:
             data = self._transport(
@@ -423,6 +485,79 @@ class AssistantService:
         return {"reply": reply, "source": source,
                 "model": config["ollama_model"], "url": config["ollama_url"],
                 "sources": sources or [], "error_detail": result_error}
+
+    def ask_stream(self, user: User, message: str, stats: dict | None = None,
+                   ip: str = "", knowledge: str = "",
+                   sources: list | None = None):
+        """Comme ask(), mais génère les fragments au fil de l'eau (V5).
+
+        Événements : {"type": "delta", "text": ...} puis
+        {"type": "done", "reply", "source", "model", "sources", "error_detail"}.
+        En cas d'échec Ollama, le repli système part en un seul fragment,
+        étiqueté comme tel. L'historique et l'audit sont tenus comme ask().
+        """
+        if not user.can("chat.view"):
+            raise AssistantError("Votre rôle ne vous autorise pas cette conversation.")
+        message = (message or "").strip()
+        if not message:
+            raise AssistantError("Message vide.")
+        if len(message) > MAX_MESSAGE_CHARS:
+            raise AssistantError(
+                f"Message trop long ({MAX_MESSAGE_CHARS} caractères maximum).")
+        self._store(user, "user", "utilisateur", message)
+        config = self.settings()
+        parts: list[str] = []
+        source, result_error = "ollama", ""
+        try:
+            recent = self.history(user, HISTORY_CONTEXT)
+            prompt = system_prompt(user, stats)
+            if knowledge:
+                prompt += ("\n\nBase de connaissance impériale unifiée "
+                           "(sources à citer, ne rien inventer au-delà) :\n"
+                           + knowledge[:6000])
+            messages = [{"role": "system", "content": prompt}]
+            messages += [{"role": r["role"], "content": r["content"]}
+                         for r in recent]
+            for fragment in self._stream_transport(
+                    config["ollama_url"] + "/api/chat",
+                    {"model": config["ollama_model"], "messages": messages,
+                     "stream": True, "keep_alive": KEEP_ALIVE,
+                     "options": {"num_ctx": 8192}},
+                    self.chat_timeout()):
+                if fragment:
+                    parts.append(fragment)
+                    yield {"type": "delta", "text": fragment}
+            if not "".join(parts).strip():
+                raise AssistantError(
+                    "Réponse vide du modèle local : modèle peut-être encore "
+                    "en chargement, réessayez.")
+        except Exception as exc:
+            detail = describe_ollama_error(exc)
+            self._record_error(detail)
+            self.db.audit("chat.erreur_ollama", user.id, user.username,
+                          f"Échec génération (flux) modèle "
+                          f"{config['ollama_model']} : {detail}", ip)
+            partial = "".join(parts).strip()
+            reply = self.fallback_reply(user, message, stats)
+            if partial:
+                reply = (partial + "\n\n[Flux interrompu — repli système] "
+                         + reply)
+            if user.role == "EMPEREUR":
+                reply += ("\n\nCause technique (diagnostic EMPEREUR) : "
+                          + detail
+                          + " Détail aussi dans Diagnostic et machine.")
+            source, result_error = "systeme", detail
+            parts = [reply]
+            yield {"type": "delta", "text": reply, "replace": True}
+        reply = "".join(parts)[:20000]
+        self._store(user, "assistant", source, reply)
+        self.db.audit("chat.message", user.id, user.username,
+                      f"Échange avec 7874 (flux) : question de "
+                      f"{len(message)} caractères, réponse source "
+                      f"« {source} » ({len(reply)} caractères).", ip)
+        yield {"type": "done", "reply": reply, "source": source,
+               "model": config["ollama_model"], "url": config["ollama_url"],
+               "sources": sources or [], "error_detail": result_error}
 
     # -- repli système (sans IA, et il le dit) -------------------------------------
     def fallback_reply(self, user: User, message: str,

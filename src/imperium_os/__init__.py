@@ -1,15 +1,11 @@
-"""IMPERIUM OS — environnement informatique impérial modulaire.
+"""IMPERIUM OS V5 — environnement informatique impérial.
 
-v3.0 MAXIMALE : mémoire unifiée et Pont Impérial (mêmes informations,
-sources citées, conflits arbitrés), six Gardiens et Salle du Conseil,
-actions préparées validées par Sa Majesté, Bureau de l'Empereur, notes,
-boîte de réception, import en masse, corbeille/versions/annulation,
-carte territoriale, économie, unités, renseignement, Constitution
-vivante, simulation étiquetée, diagnostic/sauvegardes/mise à jour,
-télécommande QR, mode trône, atelier 7874, sécurité d'État et WebAuthn
-— en plus de la v2.5 (salle de contrôle), v2.0 (intro, chat Ollama) et
-v1.0 (IMPERIAL IDENTITY, modules métier).
-Python, bibliothèque standard uniquement, stockage local SQLite.
+V5 : objectifs, maintenance, calendrier, statistiques, automatisations,
+qualité et intégrité, concentration, écran mural, recherche plein texte,
+chat 7874 en flux, Pont Impérial signé, durcissement sécurité complet.
+Python bibliothèque standard uniquement, SQLite locale, aucune ressource
+externe. Ordinateur Impérial 7874 — « Comprendre. Analyser. Organiser.
+Exécuter. Vérifier. Archiver. »
 """
 
-__version__ = "3.0.0"
+__version__ = "5.0.0"

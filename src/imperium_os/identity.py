@@ -6,8 +6,8 @@ from datetime import timedelta
 
 from .db import Database, iso, utcnow
 from .security import (hash_password, hash_recovery_code, hash_token, new_recovery_codes,
-                       new_token, new_totp_secret, totp_uri, validate_username,
-                       verify_password, verify_totp)
+                       new_token, new_totp_secret, totp_counter_for, totp_uri,
+                       validate_username, verify_password, verify_totp)
 
 ROLES = ("EMPEREUR", "ADMINISTRATEUR", "AGENT")
 
@@ -20,7 +20,9 @@ _READ_MODULES = {"departments.view", "decisions.view", "archives.view",
                  "council.view", "tasks.view", "notes.view", "inbox.view",
                  "territories.view", "economy.view", "units.view",
                  "constitution.view", "simulation.view", "weather.view",
-                 "remote.view", "throne.view", "atelier.view", "nova.view"}
+                 "throne.view", "atelier.view", "nova.view",
+                 "goals.view", "maintenance.view", "calendar.view",
+                 "stats.view", "focus.view", "wall.view", "v5.view"}
 PERMISSIONS: dict[str, frozenset[str]] = {
     "EMPEREUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "users.create", "users.revoke",
@@ -35,18 +37,27 @@ PERMISSIONS: dict[str, frozenset[str]] = {
         "territories.manage", "economy.manage", "units.manage",
         "intel.view", "intel.manage", "constitution.manage",
         "simulation.manage", "weather.manage", "system30.manage",
-        "security30.manage", "remote.manage",
+        "security30.manage", "remote.manage", "goals.manage",
+        "maintenance.manage", "calendar.manage", "automations.manage",
+        "quality.manage", "webhooks.manage", "export.manage",
+        "journal.manage", "remote.view",
     }),
     "ADMINISTRATEUR": frozenset(_READ_MODULES | {
         "dashboard.view", "users.view", "audit.view", "system.view",
         "decisions.manage", "archives.manage", "archives.confidential",
         "personnel.manage", "tasks.manage", "notes.manage", "inbox.manage",
         "guardians.manage", "council.manage", "intel.view",
+        "goals.manage", "maintenance.manage", "calendar.manage",
+        "journal.manage", "remote.view",
     }),
     "AGENT": frozenset(_READ_MODULES | {"dashboard.view"}),
 }
 
 SESSION_LIFETIME = timedelta(hours=12)
+# Hash factice au format valide, pour égaliser les temps de réponse.
+_DUMMY_HASH = ("pbkdf2_sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$"
+               "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+MAX_TOTP_ATTEMPTS = 5
 MAX_FAILURES = 5
 FAILURE_WINDOW = timedelta(minutes=15)
 
@@ -115,7 +126,13 @@ class IdentityService:
         """Crée le compte EMPEREUR, uniquement lors de la première initialisation."""
         if self.is_initialized():
             raise IdentityError("L'Empire est déjà initialisé.")
-        user = self._create_user(username, display_name, password, "EMPEREUR", None)
+        try:
+            user = self._create_user(username, display_name, password, "EMPEREUR", None)
+        except Exception as exc:
+            # Index unique partiel : une requête concurrente a gagné la course.
+            if self.is_initialized():
+                raise IdentityError("L'Empire est déjà initialisé.") from exc
+            raise
         self.db.audit("empereur.cree", user.id, user.username,
                       "Initialisation d'IMPERIUM OS : compte EMPEREUR créé.", ip)
         return user
@@ -199,8 +216,13 @@ class IdentityService:
             raise IdentityError(
                 "Trop de tentatives. Veuillez réessayer dans quelques minutes.")
         row = self.db.query_one("SELECT * FROM users WHERE username = ?", (username,))
-        ok = bool(row) and bool(row["is_active"]) and verify_password(
-            password or "", row["password_hash"])
+        if row is None or not row["is_active"]:
+            # PBKDF2 factice : le temps de réponse ne révèle pas si le
+            # compte existe (anti-énumération par timing).
+            verify_password(password or "", _DUMMY_HASH)
+            ok = False
+        else:
+            ok = verify_password(password or "", row["password_hash"])
         self.db.execute(
             "INSERT INTO login_attempts(username, ip, success, created_at)"
             " VALUES (?, ?, ?, ?)",
@@ -260,13 +282,36 @@ class IdentityService:
         if row is None or not row["is_active"] or not row["totp_enabled"]:
             raise IdentityError("Session de connexion expirée, veuillez recommencer.")
         user = self.get_user(row["user_id"])
-        if verify_totp(row["totp_secret"], code or ""):
+        attempts = row["attempts"] if "attempts" in row.keys() else 0
+        ip_mismatch = bool(row["ip"]) and bool(ip) and row["ip"] != ip
+        if attempts >= MAX_TOTP_ATTEMPTS or ip_mismatch:
+            self.db.execute(
+                "DELETE FROM login_challenges WHERE token_hash = ?",
+                (hash_token(challenge),))
+            self.db.audit("connexion.totp_bloquee", user.id, user.username,
+                          "Trop de codes incorrects ou adresse différente : "
+                          "session de connexion annulée.", ip)
+            raise IdentityError(
+                "Trop de tentatives. Veuillez recommencer la connexion.")
+        counter = totp_counter_for(row["totp_secret"], code or "")
+        last_counter = -1
+        full = self.db.query_one(
+            "SELECT last_totp_counter FROM users WHERE id = ?", (user.id,))
+        if full is not None and "last_totp_counter" in full.keys():
+            last_counter = full["last_totp_counter"]
+        if counter is not None and counter > last_counter:
+            self.db.execute(
+                "UPDATE users SET last_totp_counter = ? WHERE id = ?",
+                (counter, user.id))
             method = "code TOTP"
         elif self._consume_recovery_code(user.id, code or ""):
             method = "code de secours"
             self.db.audit("compte.code_secours_utilise", user.id, user.username,
                           "Un code de secours a été utilisé (usage unique).", ip)
         else:
+            self.db.execute(
+                "UPDATE login_challenges SET attempts = attempts + 1"
+                " WHERE token_hash = ?", (hash_token(challenge),))
             self.db.audit("connexion.totp_echec", user.id, user.username,
                           "Code de double authentification incorrect.", ip)
             raise IdentityError("Code incorrect.")
@@ -364,6 +409,7 @@ class IdentityService:
             "UPDATE users SET password_hash = ?, must_change_password = 1"
             " WHERE id = ?", (password_hash, user_id))
         self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        self._revoke_webauthn(user_id)
         self.db.audit("compte.mot_de_passe_reinitialise", actor.id, actor.username,
                       f"Mot de passe de {target.username} réinitialisé "
                       "(temporaire, changement obligatoire à la connexion).", ip)
@@ -425,9 +471,19 @@ class IdentityService:
             (user_id,))
         self.db.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
         self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        self._revoke_webauthn(user_id)
         self.db.audit("compte.totp_reinitialise", actor.id, actor.username,
                       f"Double authentification de {target.username} réinitialisée.", ip)
         return self.get_user(user_id)
+
+    def _revoke_webauthn(self, user_id: int) -> None:
+        """Les clés biométriques ne survivent pas à une réinitialisation :
+        sinon une clé enregistrée par un attaquant resterait valable."""
+        try:
+            self.db.execute(
+                "DELETE FROM webauthn_credentials WHERE user_id = ?", (user_id,))
+        except Exception:
+            pass
 
     def set_intro_preference(self, user: User, enabled: bool,
                              ip: str = "") -> User:

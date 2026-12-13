@@ -496,7 +496,9 @@ def b64url_decode(text: str) -> bytes:
         raise ValueError("Valeur base64url invalide.") from None
 
 
-def _cbor_decode_at(data: bytes, offset: int) -> tuple[object, int]:
+def _cbor_decode_at(data: bytes, offset: int, depth: int = 0) -> tuple[object, int]:
+    if depth > 32:
+        raise ValueError("CBOR trop profondément imbriqué.")
     if offset >= len(data):
         raise ValueError("Données CBOR tronquées.")
     initial = data[offset]
@@ -552,14 +554,14 @@ def _cbor_decode_at(data: bytes, offset: int) -> tuple[object, int]:
     if major == 4:
         items = []
         for _ in range(argument):
-            item, offset = _cbor_decode_at(data, offset)
+            item, offset = _cbor_decode_at(data, offset, depth + 1)
             items.append(item)
         return items, offset
     if major == 5:
         mapping: dict = {}
         for _ in range(argument):
-            key, offset = _cbor_decode_at(data, offset)
-            value, offset = _cbor_decode_at(data, offset)
+            key, offset = _cbor_decode_at(data, offset, depth + 1)
+            value, offset = _cbor_decode_at(data, offset, depth + 1)
             try:
                 mapping[key] = value
             except TypeError:
