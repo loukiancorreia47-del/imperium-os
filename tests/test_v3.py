@@ -327,14 +327,14 @@ class TestMigration(unittest.TestCase):
             """)
             conn.commit(); conn.close()
             db = Database(path)
-            self.assertEqual(db.schema_version(), 12)
+            self.assertEqual(db.schema_version(), 14)
             row = db.query_one("SELECT title FROM decisions")
             self.assertEqual(row["title"], "Ancienne décision")
             self.assertEqual(
                 db.query_one("SELECT COUNT(*) AS n FROM constitution_articles")["n"],
                 22)
             db2 = Database(path)  # réouverture idempotente
-            self.assertEqual(db2.schema_version(), 12)
+            self.assertEqual(db2.schema_version(), 14)
 
 
 class TestOllamaFieldFailure(V3Base):

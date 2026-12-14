@@ -799,6 +799,23 @@ class ControlService:
         """Recherche de la palette de commande : pages permises + résultats."""
         self._require(actor, "search.view")
         pages = [
+            ("Centre final V10 — Le Trône achevé", "/v10", "v10.view"),
+            ("Audit de préparation V10", "/v10/audit", "v10.view"),
+            ("Sceaux de version", "/v10/sceaux", "v10.view"),
+            ("Manifeste final", "/v10/manifeste", "v10.view"),
+            ("Aujourd'hui — vie courante", "/v10/aujourdhui", "v10.view"),
+            ("Modules vie & Empire V10", "/v10/modules", "v10.view"),
+            ("Graphiques V10", "/v10/graphiques", "v10.view"),
+            ("Outils & calculateurs V10", "/v10/outils", "v10.view"),
+            ("Flashcards V10", "/v10/flashcards", "v10.view"),
+            ("Calendrier unifié V10", "/v10/calendrier", "v10.view"),
+            ("Kanban projets V10", "/v10/kanban", "v10.view"),
+            ("Matrice d'Eisenhower", "/v10/eisenhower", "v10.view"),
+            ("Recherche globale V10", "/v10/recherche", "v10.view"),
+            ("Rapport hebdomadaire V10", "/v10/rapport", "v10.view"),
+            ("Thèmes & préférences V10", "/v10/preferences", "v10.view"),
+            ("Nouveautés V10", "/v10/nouveautes", "v10.view"),
+            ("Mise en route V10", "/v10/demarrage", "v10.view"),
             ("Salle de contrôle", "/dashboard", "control.view"),
             ("Parler à 7874", "/chat", "chat.view"),
             ("Globe impérial", "/globe", "control.view"),

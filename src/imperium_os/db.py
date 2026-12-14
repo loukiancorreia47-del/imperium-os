@@ -41,6 +41,12 @@ de santé, onboarding, demandes de confidentialité), créées par
 ``empire80_core.ensure_schema`` + ``empire80_admin.ensure_schema``
 dans ``initialize`` quand ``user_version < 12``, sans perte ni
 modification des tables existantes. Migration V7.5 → V8.0 testée.
+
+Schéma v13 (IMPERIUM OS V10.0, version finale) : tables ``v100_*``
+additives (historique des audits de préparation et sceaux de version
+chaînés), créées par ``empire100.ensure_schema`` dans ``initialize``
+quand ``user_version < 13``, sans perte ni modification des tables
+existantes. Migration V8.0.2 → V10.0 testée.
 """
 from __future__ import annotations
 
@@ -56,7 +62,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 12  # v7..v12 additifs, voir empire55/60/65/70/75/80
+SCHEMA_VERSION = 14  # v7..v14 additifs, voir empire55/60/65/70/75/80/100/101
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS users (
@@ -932,6 +938,12 @@ class Database:
                     from .empire80_core import ensure_schema as _ensure_v80_core
                     _ensure_v80_core(conn)   # schéma v12 (v80_* cœur)
                     _ensure_v80_admin(conn)  # schéma v12 (v80_* admin)
+                if version < 13:
+                    from .empire100 import ensure_schema as _ensure_v100
+                    _ensure_v100(conn)  # schéma v13 (v100_*), sans perte
+                if version < 14:
+                    from .empire101 import ensure_schema as _ensure_v101
+                    _ensure_v101(conn)  # schéma v14 (v101_*), sans perte
                 if version < SCHEMA_VERSION:
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 # Hygiène V5 : purges bornées, jamais de données métier.

@@ -7,7 +7,7 @@ sans unsafe-inline, permissions serveur par rôle, gate maintenance
 (503 non-EMPEREUR, liste blanche statut/mentions), POST PRG
 (mural persisté, onboarding, délégation, rétention simulée),
 téléchargements (export personnel, archive froide chiffrée),
-migration schéma v11 -> v12 sans perte, version 8.0.2.
+migration schéma v11 -> v13 sans perte (V8 puis V10), version 10.0.0.
 """
 import http.client
 import json
@@ -336,8 +336,8 @@ class WebV8Test(unittest.TestCase):
     def test_version_et_schema(self):
         status, _h, body = self.req("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "8.0.2")
-        self.assertEqual(self.app.db.schema_version(), 12)
+        self.assertEqual(json.loads(body)["version"], "10.0.0")
+        self.assertEqual(self.app.db.schema_version(), 14)
 
 
 class MigrationV12Test(unittest.TestCase):
@@ -366,7 +366,7 @@ class MigrationV12Test(unittest.TestCase):
             conn.commit()
             conn.close()
             migrated = Database(path)
-            self.assertEqual(migrated.schema_version(), 12)
+            self.assertEqual(migrated.schema_version(), 14)
             rows = migrated.query(
                 "SELECT title FROM decisions WHERE title = ?",
                 ("Décision V7.5",))
@@ -378,7 +378,7 @@ class MigrationV12Test(unittest.TestCase):
             self.assertIn("v80_maintenance_windows", tables)
             # Idempotent : rouvrir ne casse rien.
             again = Database(path)
-            self.assertEqual(again.schema_version(), 12)
+            self.assertEqual(again.schema_version(), 14)
 
 
 if __name__ == "__main__":

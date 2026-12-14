@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
-title IMPERIUM OS V5 - Installation
+title IMPERIUM OS V10 - Version finale - Installation
 cd /d "%~dp0"
 echo.
 echo   ============================================================
-echo     IMPERIUM OS V5 - Ordinateur Imperial 7874
+echo     IMPERIUM OS V10 - Version finale - Ordinateur Imperial 7874
 echo     Verification de l'installation
 echo   ============================================================
 echo.
@@ -52,7 +52,7 @@ echo   [OK] Dossier data pret ^(votre base y vivra, en local^).
 
 rem --- 5. Test de demarrage a blanc (base temporaire)
 set PYTHONPATH=src
-%PY% -c "from imperium_os.db import Database; from imperium_os.empire50 import V5Service; d=Database(':memory:'); print('  [OK] Base et modules V5 operationnels, schema v' + str(d.schema_version()))"
+%PY% -c "from imperium_os import __version__; from imperium_os.db import Database; from imperium_os.empire100 import V100Service; from imperium_os.empire101 import V101Service, FEATURES; d=Database(':memory:'); V100Service(d); V101Service(d); print('  [OK] IMPERIUM OS v' + __version__ + ' Edition souveraine, schema v' + str(d.schema_version()) + ', ' + str(len(FEATURES)) + ' nouveautes')"
 if errorlevel 1 (
     echo   [X] Le test interne a echoue. Notez le message ci-dessus.
     pause

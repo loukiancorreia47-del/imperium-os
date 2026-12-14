@@ -66,7 +66,7 @@ class WebV5(unittest.TestCase):
 
     def test_version_55(self):
         _, html = self.get("/health")
-        self.assertIn('"8.0.2"', html)
+        self.assertIn('"10.0.0"', html)
 
     def test_creation_objectif_et_equipement(self):
         _, html = self.get("/goals")

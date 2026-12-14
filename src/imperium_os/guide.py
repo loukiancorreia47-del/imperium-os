@@ -35,6 +35,8 @@ from urllib.parse import quote
 
 from .web75 import HELP_TOPICS as _HELP_TOPICS_V75
 from .web80 import HELP_TOPICS as _HELP_TOPICS_V80
+from .web100 import HELP_TOPICS as _HELP_TOPICS_V100
+from .web101 import HELP_TOPICS as _HELP_TOPICS_V101
 
 MAX_QUERY = 120
 
@@ -701,7 +703,7 @@ TOPICS = (
          "Base suspecte : Qualité et intégrité contrôle et répare "
          "sans supprimer de données métier ; votre sauvegarde "
          "data\\ reste le filet ultime.")),
-) + _HELP_TOPICS_V75 + _HELP_TOPICS_V80  # V7.5/V8 : sujets web75/web80
+) + _HELP_TOPICS_V75 + _HELP_TOPICS_V80 + _HELP_TOPICS_V100 + _HELP_TOPICS_V101  # V7.5/V8/V10
 
 TOPICS_BY_ID = {topic["id"]: topic for topic in TOPICS}
 CATEGORIES = tuple(dict.fromkeys(topic["category"] for topic in TOPICS))

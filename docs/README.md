@@ -4,6 +4,7 @@ Index de la documentation. Pour Sa Majesté, dans l'ordre d'utilité :
 
 ## Utiliser
 
+- [GUIDE_UTILISATEUR_V10.md](GUIDE_UTILISATEUR_V10.md) — guide utilisateur complet V10 : installation, création de compte, vie courante, outils, sauvegardes, dépannage.
 - [GUIDE_UTILISATEUR.md](GUIDE_UTILISATEUR.md) — chaque module, pas à
   pas, en français simple. Même aide intégrée au site : page `/aide`
   (cherchable) et centre d'aide V5.5 `/v55/help` (favoris).
@@ -16,7 +17,25 @@ Index de la documentation. Pour Sa Majesté, dans l'ordre d'utilité :
   `imperium-pont/1`, signature, conflits.
 - [API.md](API.md) — API REST locale, clés, scopes, limites.
 
+## Développer / reprendre le projet
+
+- [DEVELOPPEUR.md](DEVELOPPEUR.md) — documentation développeur complète : architecture, inventaire des 61 modules, schéma et migrations, sécurité, conventions de code, recettes d'extension, tests, livraison, check-list de reprise.
+
 ## Comprendre (architecture par version)
+
+- [ARCHITECTURE_V10.md](ARCHITECTURE_V10.md) — V10.0 version finale
+- [DEVELOPPEUR.md](DEVELOPPEUR.md) — documentation développeur et reprise complète du projet
+- [GUIDE_UTILISATEUR_V10.md](GUIDE_UTILISATEUR_V10.md) — guide utilisateur complet V10 (compte, vie courante, sauvegardes, dépannage)
+  « Le Trône achevé » : centre final, audit de préparation, sceaux
+  chaînés, manifeste vérifiable ; Édition souveraine : 100 nouveautés, 44 modules vie courante, refonte graphique (schéma v14).
+- [ARCHITECTURE_V8.md](ARCHITECTURE_V8.md) — V8.0 graphique total
+  « Obsidienne & or liquide » (schéma v12), [SECURITE_V8.md](SECURITE_V8.md),
+  [GUIDE_V8.md](GUIDE_V8.md), [LISIBILITE_V8_0_2.md](LISIBILITE_V8_0_2.md),
+  [GUIDE_LECTURE_CODE.md](GUIDE_LECTURE_CODE.md) — comprendre le code
+  en 30 minutes.
+- [ARCHITECTURE_V7_5.md](ARCHITECTURE_V7_5.md) — V7.5 profondeur
+  produit (schéma v11). [ARCHITECTURE_V7.md](ARCHITECTURE_V7.md) —
+  V7.0 autonomie (schéma v10).
 
 - [ARCHITECTURE_V65.md](ARCHITECTURE_V65.md) — V6.5 intelligence, 3D, sécurité maximale (schéma v9).
 - [SECURITE_V65.md](SECURITE_V65.md) — audit de sécurité, durcissement, limites.

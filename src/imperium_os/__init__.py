@@ -1,4 +1,9 @@
-"""IMPERIUM OS V8.0 — graphique total « Obsidienne & or liquide »
+"""IMPERIUM OS V10.0 — version finale « Le Trône achevé »
+(centre final /v10 réunissant toutes les générations, audit de
+préparation mesuré à score transparent, sceaux de version chaînés
+par SHA-256 réservés à l'EMPEREUR, manifeste final vérifiable en
+liste blanche, schéma v13 additif). V8.0 — graphique total
+« Obsidienne & or liquide »
 (intro d'allumage cinématique, blason et 75 icônes déclinés,
 scènes 3D trône/réseau/règnes, hub /v80, centre d'administration,
 archive froide chiffrée, délégations multi-permissions, journal
@@ -30,4 +35,4 @@ externe. Ordinateur Impérial 7874 — « Comprendre. Analyser. Organiser.
 Exécuter. Vérifier. Archiver. »
 """
 
-__version__ = "8.0.2"
+__version__ = "10.0.0"

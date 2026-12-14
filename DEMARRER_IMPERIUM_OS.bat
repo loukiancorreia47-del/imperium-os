@@ -1,10 +1,11 @@
 @echo off
 chcp 65001 >nul
-title IMPERIUM OS - Ordinateur Imperial 7874
+title IMPERIUM OS V10 - Version finale - Ordinateur Imperial 7874
 cd /d "%~dp0"
 set PYTHONPATH=src
 echo.
-echo   Ordinateur Imperial 7874 en ligne.
+echo   Ordinateur Imperial 7874 en ligne - version finale V10.
+echo   Centre final : http://127.0.0.1:8787/v10
 echo   Ouverture de http://127.0.0.1:8787/ des que le serveur repond.
 echo   Laissez cette fenetre ouverte pendant l'utilisation.
 echo   Fermez-la (ou Ctrl+C) pour arreter IMPERIUM OS.

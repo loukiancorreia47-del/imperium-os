@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (__version__, guide, views, views25, views80_intro,
                views_security, web3d, web30, web50, web55, web60,
-               web65, web70, web75, web80)
+               web65, web70, web75, web80, web100, web101)
 from .security_audit import run_security_audit
 from .empire30 import V3Service
 from .empire50 import V5Service
@@ -181,6 +181,8 @@ class Application:
         web70.register(self)  # schéma v10 additif (tables v70_*)
         web75.register(self)  # schéma v11 additif (tables v75_*)
         web80.register(self)  # V8.0 : schéma v12, admin, graphique
+        web100.register(self)  # V10.0 finale : schéma v13, centre final
+        web101.register(self)  # V10 Édition souveraine : schéma v14, vie courante
         from .empire70 import build_scheduler as _build_scheduler
         self.scheduler = _build_scheduler(self.db)
         # V7.5 : maintenance notifications horaire sur l'ordonnanceur
@@ -519,7 +521,7 @@ def make_handler(app: Application):
                 # Hors-ligne impérial uniquement : aucune donnée authentifiée
                 # n'est mise en cache (réseau d'abord, repli /offline).
                 sw = (
-                    "const CACHE='imperium-os-v5.5';"
+                    "const CACHE='imperium-os-v10';"
                     "const SHELL=['/offline','/icon.svg','/icon-192.png',"
                     "'/icon-512.png','/manifest.webmanifest'];"
                     "self.addEventListener('install',e=>{"
@@ -1289,6 +1291,10 @@ def make_handler(app: Application):
                 return
             if web75.handle_get(app, self, user, csrf, path, query, cookies):
                 return
+            if web101.handle_get(app, self, user, csrf, path, query, cookies):
+                return
+            if web100.handle_get(app, self, user, csrf, path, query, cookies):
+                return
             if web80.handle_get(app, self, user, csrf, path, query, cookies):
                 return
             if web3d.handle_get(app, self, user, csrf, path, query, cookies):
@@ -1378,6 +1384,10 @@ def make_handler(app: Application):
                         user, csrf, "Maintenance en cours",
                         web80.maintenance_blocked_body(message),
                         HTTPStatus.SERVICE_UNAVAILABLE)
+                if web101.handle_post(app, self, user, csrf, path, form, files):
+                    return
+                if web100.handle_post(app, self, user, csrf, path, form, files):
+                    return
                 if web80.handle_post(app, self, user, csrf, path, form, files):
                     return
                 if web30.handle_post(app, self, user, csrf, path, form, files):
@@ -2047,6 +2057,10 @@ def make_handler(app: Application):
             if web75.handle_post(app, self, user, csrf, path, form):
                 return
             if web80.handle_post(app, self, user, csrf, path, form):
+                return
+            if web101.handle_post(app, self, user, csrf, path, form):
+                return
+            if web100.handle_post(app, self, user, csrf, path, form):
                 return
             return self.not_found(user, csrf)
 

@@ -4,6 +4,35 @@ Environnement informatique impérial modulaire de Sa Majesté Impériale Loukian
 Responsable : Gardien des Systèmes (G-002), sous l'Ordinateur Impérial 7874.
 Devises : « Vie, peuple ensemble » · « Comprendre. Analyser. Organiser. Exécuter. Vérifier. Archiver. »
 
+## V10.0 — version finale « Le Trône achevé », Édition souveraine (2026-12-14)
+
+Ordres de Sa Majesté du 14 décembre au soir : « la version finale,
+le boss de fin, le vrai logiciel, le truc fini », puis « 50
+nouveautés et des vraies fonctionnalités utiles », « des systèmes
+qui m'aideraient dans ma vie courante », « une refonte graphique
+totale comme un vrai logiciel » et « des effets spéciaux, des
+animations, des transitions, des vrais trucs chouettes et classe ».
+
+Livré : **100 nouveautés** listées une à une dans `/v10/nouveautes` —
+**44 modules de vie courante et d'Empire** (habitudes, routines,
+plan de journée, frigo anti-gaspi, factures, véhicule, congés,
+horaires de travail, pièces détachées, abonnements, trésor,
+ambassades…), page **Aujourd'hui** qui assemble la journée réelle,
+semaine et calendrier unifiés, **flashcards Leitner**, calculateurs
+industriels (MTBF/MTTR, TRS, électricité), convertisseur d'unités,
+mots de passe, QR code, horloge mondiale, moniteur système réel,
+**graphiques SVG sur données réelles**, kanban, matrice
+d'Eisenhower, recherche globale, rapport hebdomadaire, import/export
+CSV, pack de démarrage, **4 thèmes**, accessibilité persistée,
+**refonte graphique totale** (verre, or liquide, cartes modernes)
+et **effets spéciaux** (entrées décalées, particules dorées,
+reflets, compteurs animés — coupables par « mouvement réduit »).
+Le tout couronne les générations précédentes : centre final
+`/v10`, audit de préparation à score transparent, sceaux chaînés
+SHA-256 (EMPEREUR seul), manifeste final vérifiable. Schéma v14
+additif, migration V8.0.2 → V10.0 sans perte, données de modules
+bornées à chaque compte. Détail : `docs/ARCHITECTURE_V10.md`.
+
 ## V8.0.2 — code contrôlé, beau et compréhensible (2026-12-13)
 
 Ordre de Sa Majesté : « Contrôle tout ton code, regarde les

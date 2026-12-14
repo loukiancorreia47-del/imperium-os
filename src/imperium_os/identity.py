@@ -19,6 +19,8 @@ from .db import Database, iso, utcnow
 from .empire75 import PERMISSIONS_V75
 from .empire80_admin import PERMISSIONS_V80_ADMIN
 from .empire80_core import PERMISSIONS_V80
+from .empire100 import PERMISSIONS_V100
+from .empire101 import PERMISSIONS_V101
 from .hardening60 import ConcurrencyGate, Hardening60Error
 from .security_audit import maybe_detect_anomalies
 from .security import (hash_password, hash_recovery_code, hash_token,
@@ -114,6 +116,23 @@ PERMISSIONS = {
                     | PERMISSIONS_V80.get(role, frozenset())
                     | PERMISSIONS_V80_ADMIN.get(role, frozenset())
                     | {"v80.view"})
+    for role, permissions in PERMISSIONS.items()
+}
+
+# V10.0 (version finale) : fusion PERMISSIONS_V100 (centre final en
+# lecture pour les trois rôles, audit historisable EMPEREUR +
+# ADMINISTRATEUR, sceau et manifeste EMPEREUR seul). Les actes de
+# souveraineté sont en outre revérifiés par rôle dans empire100 :
+# aucune délégation temporaire ne peut les ouvrir.
+PERMISSIONS = {
+    role: frozenset(permissions | PERMISSIONS_V100.get(role, frozenset()))
+    for role, permissions in PERMISSIONS.items()
+}
+
+# V10 Édition souveraine : modules de vie courante et outils pour les
+# trois rôles, données bornées au compte dans empire101 (owner_id).
+PERMISSIONS = {
+    role: frozenset(permissions | PERMISSIONS_V101.get(role, frozenset()))
     for role, permissions in PERMISSIONS.items()
 }
 

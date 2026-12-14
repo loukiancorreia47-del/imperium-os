@@ -47,7 +47,7 @@ un `views*.py` ; « qui a le droit d'y accéder », dans un `web*.py`.
 |---|---|
 | `__init__.py` | Version du logiciel (`__version__`) et résumé des versions. |
 | `__main__.py` | Point d'entrée : arguments `--host/--port/--db/--cert/--key`, démarrage du serveur. |
-| `db.py` | Base SQLite : création, migrations versionnées (schéma v12), helpers de requêtes. |
+| `db.py` | Base SQLite : création, migrations versionnées (schéma v14), helpers de requêtes. |
 | `identity.py` | IMPERIAL IDENTITY : comptes, rôles (EMPEREUR/ADMINISTRATEUR/AGENT), permissions, sessions. |
 | `security.py` | Mots de passe (PBKDF2), TOTP, CSRF, en-têtes, échappement HTML. |
 | `security_audit.py` | Audit de sécurité intégré scoré (page `/securite`, EMPEREUR seul). |
@@ -70,6 +70,9 @@ un `views*.py` ; « qui a le droit d'y accéder », dans un `web*.py`.
 | `empire75.py` | V7.5 : notifications unifiées, versions/diff, signatures multiples, délégations. |
 | `empire80_core.py` | V8 cœur : graphiques d'activité, journal instrumenté chaîné, délégations multi-permissions, archive froide chiffrée. |
 | `empire80_admin.py` | V8 admin : statut, alertes, métriques, rétention, maintenance planifiée, confidentialité. |
+| `empire100.py` | V10 finale : centre final, audit de préparation mesuré, sceaux chaînés SHA-256, manifeste vérifiable. |
+| `empire101.py` | V10 Édition souveraine : 44 modules vie courante/Empire bornés au compte, Aujourd'hui, flashcards, calculateurs, graphiques data. |
+| `design100.py` | Refonte graphique V10 : CSS100, effets spéciaux, thèmes, graphiques SVG serveur. |
 | `empire3d.py` | Données des scènes 3D (globe, hiérarchie, 150 règnes, trône) — données réelles ou étiquetées. |
 | `assistant.py` | « Parler à 7874 » : liaison Ollama locale, repli honnête sans IA, flux. |
 | `control.py` | Salle de contrôle : état système, briefing, palette. |
@@ -80,7 +83,7 @@ un `views*.py` ; « qui a le droit d'y accéder », dans un `web*.py`.
 
 `web.py` (serveur + routes de base), puis `web30.py`, `web50.py`,
 `web55.py`, `web60.py`, `web65.py`, `web70.py`, `web75.py`,
-`web80.py`, `web3d.py`. Chaque fichier expose une fonction
+`web80.py`, `web100.py` (V10 finale), `web101.py` (V10 Édition souveraine), `web3d.py`. Chaque fichier expose une fonction
 d'enregistrement des routes de sa version ; les gardes
 (authentification, permission, CSRF) sont appliquées avant le
 handler, jamais dedans par oubli.
@@ -93,6 +96,7 @@ V8 graphique : `views80_design.py` (direction artistique
 « Obsidienne & or liquide », jetons, CSS), `views80_intro.py`
 (allumage cinématique), `views80_art.py` (blason, icônes, motifs),
 `views80_core.py`, `views80_admin.py`.
+V10 finale : `views100.py` (centre final, audit, sceaux, manifeste) et `views101.py` (vie courante, modules, outils, graphiques).
 
 ## 4. Conventions du code
 

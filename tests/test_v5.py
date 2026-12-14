@@ -166,7 +166,7 @@ class TestMigration(unittest.TestCase):
                                 "motdepasse-tres-long-1")
         db.execute("PRAGMA user_version = 5")
         db2 = Database(path)  # réouverture = migration v6
-        self.assertEqual(db2.schema_version(), 12)
+        self.assertEqual(db2.schema_version(), 14)
         users = db2.query("SELECT username FROM users")
         self.assertEqual(users[0]["username"], "empereur")
         v5 = V5Service(db2)

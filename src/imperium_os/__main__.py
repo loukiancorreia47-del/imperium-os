@@ -184,6 +184,7 @@ def main() -> None:
 
     print(f"IMPERIUM OS v{__version__} — Ordinateur Impérial 7874 en ligne.")
     print(f"Interface : {scheme}://{args.host}:{args.port}/  (base : {args.db})")
+    print(f"Centre final V10 : {scheme}://{args.host}:{args.port}/v10")
     print("Ctrl+C pour arrêter.")
     # Auto-vérification d'intégrité (V5) en parallèle du service :
     # lecture seule, Database est thread-safe (connexion par

@@ -818,6 +818,7 @@ def indent_class(rem) -> str:
 # ressource externe, aucun style inline (CSP à marqueur, D1).
 from . import views80_art as _art80
 from . import views80_design as _design80
+from . import design100 as _design100
 
 FAVICON = _art80.crest_favicon_data_uri()
 CREST_SVG = _art80.crest("complet", 92, title="Blason impérial",
@@ -1988,7 +1989,7 @@ def _head(title: str) -> str:
 <link rel="icon" href="{FAVICON}">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#0b0c14">
-<style nonce="__IMPERIUM_CSP_NONCE__">{CSS}{CSS25}{CSS50}{CSS55}{CSS60}{_art80.CSS_ART}{_design80.CSS80}</style></head>"""
+<style nonce="__IMPERIUM_CSP_NONCE__">{CSS}{CSS25}{CSS50}{CSS55}{CSS60}{_art80.CSS_ART}{_design80.CSS80}{_design100.CSS100}</style></head>"""
 
 
 def layout(title: str, body: str, user=None, csrf: str = "",
@@ -2013,6 +2014,19 @@ def layout(title: str, body: str, user=None, csrf: str = "",
             <div><div class="brand-name">IMPERIUM <span class="gold">OS</span></div>
             <div class="brand-sub">ORDINATEUR 7874</div></div>
           </div>
+          <div class="nav-section">V10 — Version finale</div>
+          {link('/v10/aujourdhui', 'calendrier', "Aujourd'hui — vie courante", 'v10.view')}
+          {link('/v10/demarrage', 'etoile', 'Mise en route V10', 'v10.view')}
+          {link('/v10', 'trone', 'Centre final — Le Trône achevé', 'v10.view')}
+          {link('/v10/modules', 'archives', 'Modules vie & Empire', 'v10.view')}
+          {link('/v10/graphiques', 'statistiques', 'Graphiques V10', 'v10.view')}
+          {link('/v10/outils', 'atelier', 'Outils & calculateurs', 'v10.view')}
+          {link('/v10/flashcards', 'aide', 'Flashcards', 'v10.view')}
+          {link('/v10/calendrier', 'calendrier', 'Calendrier unifié', 'v10.view')}
+          {link('/v10/audit', 'audit', 'Audit de préparation', 'v10.view')}
+          {link('/v10/sceaux', 'vault', 'Sceaux de version', 'v10.view')}
+          {link('/v10/manifeste', 'archives', 'Manifeste final', 'v10.view')}
+          {link('/v10/preferences', 'parametres', 'Thèmes & préférences V10', 'v10.view')}
           {link('/dashboard', 'control', 'Salle de contrôle', 'control.view')}
           {link('/chat', 'chat', 'Parler à 7874', 'chat.view')}
           {link('/globe', 'globe', 'Globe impérial', 'control.view')}
@@ -2430,6 +2444,20 @@ def dashboard(user, stats: dict, module_stats: dict, departments, events,
       </div>
       <div class="clock"><small>Heure impériale</small><span id="imperial-clock">--:--:--</span></div>
     </div>
+    <section class="v10-hero">
+      <p class="kicker">V10 — Édition souveraine · vie courante</p>
+      <h1>Votre journée, <span class="v10-or">en un coup d'œil</span></h1>
+      <p class="v10-lead">84 nouveautés : 44 modules de vie courante
+      et d'Empire, outils industriels, flashcards, graphiques sur
+      données réelles, refonte graphique totale et effets spéciaux.</p>
+      <div class="v10-actions">
+        <a class="btn" href="/v10/aujourdhui">Aujourd'hui</a>
+        <a class="btn ghost" href="/v10/modules">Modules</a>
+        <a class="btn ghost" href="/v10/outils">Outils</a>
+        <a class="btn ghost" href="/v10/graphiques">Graphiques</a>
+        <a class="btn ghost" href="/v10/demarrage">Mise en route</a>
+      </div>
+    </section>
     {briefing_html}{alerts_html}
     <div class="grid">
       <div class="card hoverable"><h3>Départements</h3>

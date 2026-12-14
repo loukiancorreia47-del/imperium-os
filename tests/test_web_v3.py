@@ -94,11 +94,11 @@ class TestWebV3(unittest.TestCase):
     def test_a_health_and_all_pages(self):
         c = self.emperor()
         status, _h, body = c.request("GET", "/health")
-        self.assertEqual(json.loads(body)["version"], "8.0.2")
+        self.assertEqual(json.loads(body)["version"], "10.0.0")
         for page in PAGES:
             status, _h, body = c.request("GET", page)
             self.assertEqual(status, 200, f"{page} -> {status}")
-            self.assertIn("IMPERIUM OS v8.0.2", body, page)
+            self.assertIn("IMPERIUM OS v10.0.0", body, page)
 
     def test_b_daily_flow_and_bridge(self):
         c = self.emperor()
